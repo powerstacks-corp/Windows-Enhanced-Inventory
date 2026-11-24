@@ -124,7 +124,7 @@ When App Usage is off, or fails on a run, these fields are blank. An executable 
 |---|---|
 | `Used` | Someone used one of the app's executables since the device's watching-since date, the earliest usage App Usage has for the device. |
 | `RanNotUsed` | One of the app's executables ran since then, but nobody used it: for example, it ran only in the background or only under SYSTEM. Not a reclamation candidate on its own. |
-| `Ambiguous` | Nothing is credited to the app, but an executable that might be the app's ran: one that could belong to it or to another app (see [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps)), an unmapped executable with the name of one of the app's known executables, for example a build the script couldn't verify, or an unmapped executable that someone used (not only a background or SYSTEM run) from inside the app's install folder, its `InstallLocation`. A Store or MSIX app's known executables are the ones in its package, so an unmapped executable outside the package that only shares a file name with one of them, such as `msedgewebview2.exe`, doesn't make the app `Ambiguous`. A shared folder such as `C:\Program Files` never counts as an app's install folder. An executable mapped to an app that isn't installed counts as unmapped here. Not a reclamation candidate. |
+| `Ambiguous` | Nothing is credited to the app, but an executable that might be the app's ran: one that could belong to it or to another app (see [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps)), an unmapped executable with the name of one of the app's known executables, for example a build the script couldn't verify, or an unmapped executable that someone used (not only a background or SYSTEM run) from inside the app's install folder, its `InstallLocation`. A Store or MSIX app's known executables are the ones in its package, so an unmapped executable outside the package that only shares a file name with one of them, such as `msedgewebview2.exe`, doesn't make the app `Ambiguous`. A shared folder never counts as an app's install folder: a drive root, `Program Files`, `Program Files (x86)`, their `Common Files` and `WindowsApps` folders, `ProgramData`, `Windows` and any folder in it, `Users`, a user profile folder such as `Users\Public`, and a user's `AppData`, `AppData\Local`, `AppData\Local\Programs`, `AppData\Roaming`, and `AppData\LocalLow` folders. An executable mapped to an app that isn't installed counts as unmapped here. Not a reclamation candidate. |
 | `NotUsed` | App Usage knows the app's executables, and none of them ran since the watching-since date, whether mapped to the app or not. The only value that marks a reclamation candidate. |
 | `NoExeMapped` | No executable is mapped to the app: App Usage knows no executable for it, so it can't measure its use. |
 | Blank | App Usage didn't run or failed on this run, the watching-since date isn't known yet, or the script couldn't read every place the app is installed (the device's apps, or a user's apps). Blank never means `NotUsed`. |
@@ -279,6 +279,14 @@ Your rules always win. For each executable, the script tries, in this order:
 
 Within each file, the first rule that matches wins, so put narrower rules before broader ones.
 
+PowerStacks rules map an executable by what owns it before they compare names. In order, they check:
+
+1. The Windows Installer product that owns the file.
+1. The Store or MSIX package the executable runs from.
+1. The install folder it runs from. When the script verified the build, and it runs from inside an installed app's own install folder (the app's `InstallLocation`), the executable is mapped to that app, whatever its name. For example, `KeePass.exe` in `C:\Program Files\KeePass Password Safe 2\` is mapped to KeePass Password Safe, and a `python.exe` that Inkscape bundles in `C:\Program Files\Inkscape\bin\` is mapped to Inkscape, not to an installed Python. When one app's install folder is inside another's, the deepest folder wins. When two or more apps have the same install folder, the checks in [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps) decide. A shared folder, such as `C:\Program Files` or a user's `AppData\Local`, never counts as an install folder (see `Ambiguous` in [Usage Status](#usage-status) for the full list), and a build the script couldn't verify is never mapped by its folder.
+1. The executable's ProductName or FileDescription and publisher, compared with each installed app's name and publisher.
+1. PowerStacks rules for specific executables, such as Word in Microsoft 365 Apps, which apply when none of the checks above maps the executable.
+
 Classification and ignore rules then run on every executable, mapped or not, again with your rules first. For an executable that one of your identity rules matched, PowerStacks classification and ignore rules are skipped, and only yours apply.
 
 One limit applies to every rule: it has to match. A rule with a version range (`versionMin` or `versionMax`) matches only a build whose file facts the script verified. When the script can't verify the build that ran, a version-range rule doesn't match it, and matching moves on to the next rule.
@@ -392,6 +400,16 @@ Text conditions are wildcard patterns, the same as the PowerShell `-like` operat
 A rule matches only when every condition it has matches. An identity rule still matches when the app isn't installed, so usage of an app that was removed stays credited to it.
 
 When the script can't verify the build that ran, it uses the publisher and product name of the file at the same path now, and reports the match as unverified. That can satisfy `exeName`, `publisher`, and `productName`, but never `fileDescription`, `versionMin`, or `versionMax`. When the publisher isn't known at all, no identity rule matches, including one with `"publisher": ""`.
+
+For reference, PowerStacks rules also use the `ownership` type, which maps an executable by what owns it and has no conditions or target. Its `source` is one of these values:
+
+| `source` | Maps the executable to |
+|---|---|
+| `msi` | The installed product whose Windows Installer record owns the file. Verified builds only. |
+| `store` | The installed Store or MSIX package it runs from. |
+| `folder` | The installed app whose own install folder holds it. Verified builds only. See [How Rules Are Applied](#how-rules-are-applied). |
+
+You don't need these in your file, because the PowerStacks rules already apply them. The validator accepts them if you use them.
 
 #### Classification Rules
 

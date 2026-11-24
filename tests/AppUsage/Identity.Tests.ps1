@@ -616,6 +616,107 @@ Describe 'Resolve-AUIdentity' {
     }
 }
 
+Describe 'ps-own-folder (D53 b)' {
+    BeforeAll {
+        # The shipped order (Ruling 11): ownership by msi, store, and folder, then the ARP comparison.
+        $script:RuleOwnFolder = '{ "id": "ps-own-folder", "type": "ownership", "source": "folder" }'
+        $script:Folder = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleOwnStore, $script:RuleOwnFolder, $script:RuleArp)
+        $script:Logi = New-TestApp 'Logi Options+' 'Logitech' @{ InstallLocation = 'C:\Program Files\LogiOptionsPlus' }
+        $script:LogiRun = @{ ExeName = 'logioptionsplus_agent.exe'; RunPath = 'C:\Program Files\LogiOptionsPlus\logioptionsplus_agent.exe'; FileCompanyName = 'Logitech, Inc.'; FileProductName = 'Logi Options+ Agent' }
+        # Two apps in one folder with the same publisher. The exe has no ProductName or FileDescription,
+        # so no D47 step can separate them (Task 7 reuses these facts).
+        $script:PythonApps = @(
+            (New-TestApp 'Python 3.14.3 (64-bit)' 'Python Software Foundation' @{ InstallLocation = 'C:\Python314' })
+            (New-TestApp 'Python 3.14.3 Core Interpreter (64-bit)' 'Python Software Foundation' @{ InstallLocation = 'C:\Python314' })
+        )
+        $script:PythonRun = @{ ExeName = 'python.exe'; RunPath = 'C:\Python314\python.exe'; FileCompanyName = 'Python Software Foundation' }
+    }
+
+    It 'maps an exe in an app''s own install folder to that app' {
+        $r = Resolve-AUIdentity (New-TestFacts $script:LogiRun) $script:Folder @($script:Logi)
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.RuleType | Should -BeExactly 'ownership'
+        $r.ResolvedAppName | Should -BeExactly 'Logi Options+'
+        $r.InstalledStateDependent | Should -BeTrue
+    }
+
+    It 'takes the deepest own folder that holds the run path' {
+        $apps = @(
+            (New-TestApp 'Adobe Vendor Tools' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe' })
+            (New-TestApp 'Adobe Photoshop 2026' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe\Adobe Photoshop 2026' })
+        )
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'Photoshop.exe'; RunPath = 'C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe' }) $script:Folder $apps
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Adobe Photoshop 2026'
+    }
+
+    It 'maps a per-user install under AppData\Local\Programs, never that folder itself (Review Focus 3)' {
+        $apps = @(
+            (New-TestApp 'Cursor (User)' 'Anysphere' @{ InstallLocation = 'C:\Users\a\AppData\Local\Programs\cursor'; Scope = $script:TestSid })
+            (New-TestApp 'Programs Holder' 'Fabrikam' @{ InstallLocation = 'C:\Users\a\AppData\Local\Programs' })
+        )
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'Cursor.exe'; RunPath = 'C:\Users\a\AppData\Local\Programs\cursor\Cursor.exe' }) $script:Folder $apps
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Cursor (User)'
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'other.exe'; RunPath = 'C:\Users\a\AppData\Local\Programs\other\other.exe' }) $script:Folder $apps
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.ResolvedAppName | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUOwnInstallFolder never returns a shared location: <Location>' -ForEach @(
+        @{ Location = 'C:\Program Files' }
+        @{ Location = 'C:\Program Files\Common Files' }
+        @{ Location = 'C:\Program Files (x86)\Common Files' }
+        @{ Location = 'C:\Program Files\WindowsApps' }
+        @{ Location = 'C:\Windows\System32\DriverStore' }
+        @{ Location = 'C:\Users\Public' }
+        @{ Location = 'C:\Users\a\AppData\Roaming' }
+        @{ Location = 'C:\ProgramData' }
+    ) {
+        Get-AUOwnInstallFolder (New-TestApp 'Shared' 'Fabrikam' @{ InstallLocation = $Location }) | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUOwnInstallFolder returns an app''s own folder ending with \' {
+        Get-AUOwnInstallFolder (New-TestApp 'Git' 'The Git Development Community' @{ InstallLocation = 'C:\Program Files\Git' }) | Should -BeExactly 'C:\Program Files\Git\'
+    }
+
+    It 'never maps an unverified build by folder (Ruling 10)' {
+        $facts = New-TestUnverifiedFacts 'Logitech, Inc.' 'Logi Options+ Agent' @{ ExeName = $script:LogiRun.ExeName; RunPath = $script:LogiRun.RunPath }
+        $r =Resolve-AUIdentity $facts $script:Folder @($script:Logi)
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.MatchRuleId | Should -BeNullOrEmpty
+    }
+
+    It 'maps by folder before comparing names (Ruling 11)' {
+        $apps = @(
+            (New-TestApp 'Inkscape' 'Inkscape' @{ InstallLocation = 'C:\Program Files\Inkscape' })
+            (New-TestApp 'Python 3.14.3' 'Python Software Foundation')
+        )
+        $facts = New-TestFacts @{ ExeName = 'python.exe'; RunPath = 'C:\Program Files\Inkscape\bin\python.exe'; FileProductName = 'Python'; FileCompanyName = 'Python Software Foundation' }
+        $r = Resolve-AUIdentity $facts $script:Folder $apps
+        $r.ResolvedAppName | Should -BeExactly 'Inkscape'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+    }
+
+    It 'leaves a folder tie the D47 steps can''t separate unresolved, with both names as candidates' {
+        $r = Resolve-AUIdentity (New-TestFacts $script:PythonRun) $script:Folder $script:PythonApps
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.CandidateTargets | Should -HaveCount 2
+        $r.CandidateTargets | Should -Contain 'Python 3.14.3 (64-bit)'
+        $r.CandidateTargets | Should -Contain 'Python 3.14.3 Core Interpreter (64-bit)'
+    }
+
+    It 'sends a folder tie through the D47 steps: the product step separates it' {
+        $run = $script:PythonRun.Clone()
+        $run.FileProductName = 'Python'
+        $r = Resolve-AUIdentity (New-TestFacts $run) $script:Folder $script:PythonApps
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-resolve-product'
+        $r.ResolvedAppName | Should -BeExactly 'Python 3.14.3 (64-bit)'
+    }
+}
+
 Describe 'Get-AUClassification' {
     It 'an ignore rule sets Ignored' {
         $m = New-TestMappings -PowerStacks @('{ "id": "ps-ignore-noise", "type": "ignore", "when": { "exeName": "noise*.exe" } }')

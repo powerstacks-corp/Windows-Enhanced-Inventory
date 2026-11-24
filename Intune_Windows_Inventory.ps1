@@ -2409,7 +2409,7 @@ function Test-AUMappings
                         }
                         'ownership'
                         {
-                            if ($R['source'] -cnotin @('msi', 'store')) { $Errors.Add("${Where}: source must be msi or store; got '$($R['source'])'.") }
+                            if ($R['source'] -cnotin @('msi', 'store', 'folder')) { $Errors.Add("${Where}: source must be msi, store, or folder; got '$($R['source'])'.") }
                         }
                         { $_ -in @('classification', 'ignore') }
                         {
@@ -3056,7 +3056,10 @@ function Get-AUIdentityRuleHit
     identity: matches on its when conditions alone, whether or not the app is installed; the
     candidates are the installed apps its target matches (none is fine). ownership msi: the build's
     MsiProductCode (verified builds only) equals an installed app's ProductCode. ownership store: the
-    PackageFamily equals an installed app's. arpCompare: the evidence publisher and ProductName or
+    PackageFamily equals an installed app's. ownership folder (D53 b; verified builds with a rooted
+    RunPath only): the apps whose own install folder (Get-AUOwnInstallFolder) is the deepest folder
+    of the run path that is any app's; several go through the D47 steps in Resolve-AUIdentity.
+    arpCompare: the evidence publisher and ProductName or
     FileDescription equal an installed app's Publisher and DisplayName after normalizing. The
     ownership and arpCompare rules match only when at least one installed app does.
 .PARAMETER Rule
@@ -3117,6 +3120,23 @@ function Get-AUIdentityRuleHit
                 $Family = ([string]$Facts.PackageFamily).Trim()
                 if (-not $Family) { return $null }
                 foreach ($App in (Get-AUIndexedApps $AppIndex $AppIndex.ByFamily $Family)) { $Candidates.Add($App) }
+            }
+            elseif ($Rule.source -ceq 'folder')
+            {
+                # D53 b needs a verified run path (Ruling 10). Each folder of the run path, deepest
+                # first, is one ByOwnFolder lookup; the first folder that is an app's own wins.
+                if ($Evidence.Kind -ne 'Verified') { return $null }
+                $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
+                if ($RunPath.StartsWith('\\?\')) { $RunPath = $RunPath.Substring(4) }
+                if ($RunPath -notmatch '^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)\\[^\\]') { return $null }
+                $Folders = $AppIndex.ByOwnFolder
+                $Positions = $null
+                for ($At = $RunPath.LastIndexOf('\'); $At -gt 0; $At = $RunPath.LastIndexOf('\', $At - 1))
+                {
+                    if (-not $Folders.TryGetValue($RunPath.Substring(0, $At + 1), [ref]$Positions)) { continue }
+                    foreach ($Position in $Positions) { $Candidates.Add($AppIndex.Apps[$Position]) }
+                    break
+                }
             }
         }
         'arpCompare'
@@ -3223,11 +3243,14 @@ function Get-AUOwnInstallFolder
     Returns an installed app's InstallLocation as a folder ending with \, or $null when it's blank,
     not rooted, or a broad root.
 .DESCRIPTION
-    For Get-AUAppUsage's install-folder check, which must not take a shared folder for the app's
-    own: only InstallLocation counts (a DisplayIcon or UninstallString folder can be a shared
-    updater's, such as Click-to-Run's), and a broad root never does: a drive root, Program Files,
-    Program Files (x86), ProgramData, Windows, Users, a user profile root (Users\<name>), and a
-    user's AppData\Local\Programs, on any drive. Compared ignoring case, with trailing \ trimmed.
+    For Get-AUAppUsage's install-folder check and the ps-own-folder rule (New-AUAppIndex
+    ByOwnFolder), which must not take a shared folder for the app's own: only InstallLocation counts
+    (a DisplayIcon or UninstallString folder can be a shared updater's, such as Click-to-Run's), and
+    a shared location never does (Ruling 9): a drive root, Program Files, Program Files (x86), their
+    Common Files and WindowsApps, ProgramData, Windows and any folder under it, Users, a user profile
+    root (Users\<name>, Public included), and a user's AppData, AppData\Local, AppData\Local\Programs,
+    AppData\Roaming, and AppData\LocalLow, on any drive. Compared ignoring case, with trailing \
+    trimmed.
 .PARAMETER App
     The installed-app entry.
 #>
@@ -3241,8 +3264,8 @@ function Get-AUOwnInstallFolder
     return $Folder + '\'
 }#endfunction
 
-# Folders that hold many apps, never one app's install folder (Get-AUOwnInstallFolder). -match ignores case.
-$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Program Files|Program Files \(x86\)|ProgramData|Windows|Users(\\[^\\]+(\\AppData\\Local\\Programs)?)?)$'
+# Folders that hold many apps, never one app's install folder (Get-AUOwnInstallFolder, Ruling 9). -match ignores case.
+$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Windows(\\.*)?|Program Files|Program Files \(x86\)|Program Files( \(x86\))?\\(Common Files|WindowsApps)|ProgramData|Users(\\[^\\]+(\\AppData(\\(Local(\\Programs)?|Roaming|LocalLow))?)?)?)$'
 
 function Select-AUCandidate
 {
@@ -3448,6 +3471,7 @@ function Resolve-AUIdentity
                 # Get-AUIdentityRuleHit's own first checks, inline for the same reason.
                 if ($Candidate.source -ceq 'msi' -and ($Evidence.Kind -ne 'Verified' -or -not ([string]$Facts.MsiProductCode).Trim())) { continue }
                 if ($Candidate.source -ceq 'store' -and -not ([string]$Facts.PackageFamily).Trim()) { continue }
+                if ($Candidate.source -ceq 'folder' -and ($Evidence.Kind -ne 'Verified' -or $AppIndex.ByOwnFolder.Count -eq 0 -or -not ([string]$Facts.RunPath).Trim())) { continue }
             }
             $Hit = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
             if ($Hit) { $Rule = $Candidate; $Section = $Pair[0]; break }
@@ -3457,7 +3481,7 @@ function Resolve-AUIdentity
     if (-not $Hit) { return $Result }
 
     $RuleType = [string]$Rule.type
-    # The package identity and the Installer owner of a verified build are both verified evidence.
+    # The package identity, and the Installer owner and run path of a verified build, are verified evidence.
     $EvidenceUsed = $Evidence.Kind
     if ($RuleType -ceq 'ownership') { $EvidenceUsed = 'Verified' }
     $Result.EvidenceUsed = $EvidenceUsed
@@ -5196,7 +5220,8 @@ function New-AUAppIndex
     ByPublisher (trimmed DisplayName and Publisher, lowercased invariant), ByNameKey and
     ByPublisherKey (Get-AUNormalizedText of the DisplayName and Publisher, exact), and ByIconFile
     (the DisplayIcon file, Get-AUCommandFile, trimmed with / as \ and no \\?\ prefix, ignoring
-    case; Test-AUMainExe). A DisplayName or Publisher with a character outside ASCII goes in
+    case; Test-AUMainExe), and ByOwnFolder (Get-AUOwnInstallFolder, ending with \, ignoring case;
+    the ps-own-folder rule). A DisplayName or Publisher with a character outside ASCII goes in
     OtherNames or OtherPublishers instead, because -like may match it to an ASCII pattern in ways
     invariant lowercasing doesn't (the Kelvin sign and k). Candidates caches
     Get-AUTargetAppCandidates. The index only narrows the apps to check; Test-AUTargetApp still
@@ -5223,6 +5248,7 @@ function New-AUAppIndex
         ByNameKey       = & $NewMap ([StringComparer]::Ordinal)
         ByPublisherKey  = & $NewMap ([StringComparer]::Ordinal)
         ByIconFile      = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
+        ByOwnFolder     = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
         OtherNames      = [Collections.Generic.List[int]]::new()
         OtherPublishers = [Collections.Generic.List[int]]::new()
         Candidates      = [Collections.Generic.Dictionary[string,object[]]]::new([StringComparer]::Ordinal)
@@ -5269,6 +5295,8 @@ function New-AUAppIndex
             if ($IconFile.StartsWith('\\?\')) { $IconFile = $IconFile.Substring(4) }
             if ($IconFile) { & $Add $Index.ByIconFile $IconFile $Position }
         }
+        $OwnFolder = Get-AUOwnInstallFolder $App
+        if ($OwnFolder) { & $Add $Index.ByOwnFolder $OwnFolder $Position }
     }
     $Index.Apps = $List.ToArray()
     return $Index

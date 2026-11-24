@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
   "powerStacks": {
-    "version": "2026.11.23.1",
+    "version": "2026.11.23.2",
     "identityRules": [
       { "id": "ps-own-msi", "type": "ownership", "source": "msi", "description": "A file that Windows Installer records as a component of an installed product maps to that product." },
       { "id": "ps-own-store", "type": "ownership", "source": "store", "description": "A Store package maps to the installed package." },
+      { "id": "ps-own-folder", "type": "ownership", "source": "folder", "description": "A verified build that runs from inside an installed app's own install folder maps to that app. The deepest folder wins, and shared locations such as Program Files, Common Files, ProgramData, Windows, and a user's AppData never count." },
       { "id": "ps-arp-compare", "type": "arpCompare", "description": "A file whose ProductName or FileDescription and CompanyName agree with an installed app's DisplayName and Publisher maps to that app." },
       { "id": "ps-onedrive-1", "type": "identity", "description": "OneDrive sync service. Its ProductName, Microsoft OneDrive Sync Service, does not match the Microsoft OneDrive entry, so the ARP comparison misses it.", "when": { "exeName": "OneDrive.Sync.Service.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" } },
       { "id": "ps-m365apps-1", "type": "identity", "description": "Word in Microsoft 365 Apps (Click-to-Run). Its ProductName is Microsoft Office, and Click-to-Run files have no Windows Installer owner.", "when": { "exeName": "WINWORD.EXE", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft 365 Apps for *", "publisher": "Microsoft Corporation" } },

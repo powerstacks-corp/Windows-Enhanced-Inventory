@@ -206,6 +206,34 @@ Describe 'Test-AUMappings' {
         $e[0] | Should -Match 'ps-own-msi'
     }
 
+    It 'accepts the folder ownership source (D53 b)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0].source = 'folder'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 0
+    }
+
+    It 'names the rule and lists msi, store, or folder for another source (D53 b)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0].source = 'path'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match "'ps-own-msi'"
+        $e[0] | Should -Match 'msi, store, or folder'
+    }
+
+    It 'ships ps-own-folder directly after ps-own-store and before ps-arp-compare (Ruling 11)' {
+        $m = [IO.File]::ReadAllText((Join-Path $RepoRoot 'powerstacks-mappings.json')) | ConvertFrom-Json
+        $Ids = @($m.powerStacks.identityRules | ForEach-Object { [string]$_.id })
+        $At = [array]::IndexOf($Ids, 'ps-own-folder')
+        $At | Should -BeGreaterThan 0
+        $Ids[$At - 1] | Should -BeExactly 'ps-own-store'
+        $Ids[$At + 1] | Should -BeExactly 'ps-arp-compare'
+        $Rule = $m.powerStacks.identityRules[$At]
+        $Rule.type | Should -BeExactly 'ownership'
+        $Rule.source | Should -BeExactly 'folder'
+    }
+
     It 'rejects extra fields on an arpCompare rule' {
         $m = Read-TestJson 'mappings-powerstacks-valid.json'
         $m.powerStacks.identityRules[2] | Add-Member -NotePropertyName source -NotePropertyValue 'msi'

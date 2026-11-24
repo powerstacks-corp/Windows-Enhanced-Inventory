@@ -510,8 +510,14 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
     It 'reports VS Code Insiders Used, never NotUsed, when it is the only VS Code and in daily use (Critical 1)' {
         $apps = @($script:Insiders)
         $insiders = New-TestRuleEntry (New-TestCodeFacts 'Code - Insiders.exe' 'Microsoft VS Code Insiders' 'Visual Studio Code - Insiders') $apps
-        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-vscode-insiders-1'
+        # Its own install folder maps it first (Ruling 11); the named rule maps it when there's none.
+        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
         (Get-TestRuleUsage @($insiders) $apps)[$script:Insiders.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
+        $noFolder = $script:Insiders.PSObject.Copy()
+        $noFolder.InstallLocation = $null
+        $insiders = New-TestRuleEntry (New-TestCodeFacts 'Code - Insiders.exe' 'Microsoft VS Code Insiders' 'Visual Studio Code - Insiders') @($noFolder)
+        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-vscode-insiders-1'
+        (Get-TestRuleUsage @($insiders) @($noFolder))[$noFolder.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
     }
 
     It 'credits stable VS Code and Insiders each with their own use when both are installed' {
@@ -539,11 +545,22 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
     }
 
     It 'is NoExeMapped, never NotUsed, for Office LTSC 2021 when Word is matched to Microsoft 365 Apps, which is not installed (A2)' {
+        # No InstallLocation, so ps-own-folder can't map Word and the named Microsoft 365 Apps rule does.
+        $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation'))
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
+        $word = New-TestRuleEntry $facts $apps
+        $word.Target.MatchRuleId | Should -BeExactly 'ps-m365apps-1'
+        $usage = Get-TestRuleUsage @($word) $apps
+        $usage['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+    }
+
+    It 'maps Word to Office LTSC 2021 by its install folder before the Microsoft 365 Apps rule (Ruling 11)' {
         $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft Office' }))
         $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
         $word = New-TestRuleEntry $facts $apps
-        $usage = Get-TestRuleUsage @($word) $apps
-        $usage['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $word.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $word.Target.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
+        (Get-TestRuleUsage @($word) $apps)['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'Used'
     }
 
     It 'keeps Microsoft 365 Apps NotUsed when only OfficeClickToRun.exe ran as SYSTEM and sdxhelper.exe ran in the background from the Office folder (re-review)' {
@@ -629,6 +646,15 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         @{ Root = 'C:\Users\alice\'; Run = 'C:\Users\alice\Downloads\tool.exe' }
         @{ Root = 'C:\Users\alice\AppData\Local\Programs\\'; Run = 'C:\Users\alice\AppData\Local\Programs\Other\tool.exe' }
         @{ Root = 'D:\'; Run = 'D:\Tools\tool.exe' }
+        @{ Root = 'C:\Program Files\Common Files'; Run = 'C:\Program Files\Common Files\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Program Files (x86)\Common Files\'; Run = 'C:\Program Files (x86)\Common Files\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Program Files\WindowsApps'; Run = 'C:\Program Files\WindowsApps\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Windows\System32\DriverStore'; Run = 'C:\Windows\System32\DriverStore\FileRepository\tool.exe' }
+        @{ Root = 'C:\Users\Public'; Run = 'C:\Users\Public\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData'; Run = 'C:\Users\alice\AppData\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\Local'; Run = 'C:\Users\alice\AppData\Local\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\Roaming\'; Run = 'C:\Users\alice\AppData\Roaming\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\LocalLow'; Run = 'C:\Users\alice\AppData\LocalLow\SomeVendor\tool.exe' }
     ) {
         $code = '{55555555-5555-5555-5555-555555555555}'
         $apps = @((New-TestApp 'Fabrikam Legacy Tool' 'Fabrikam' @{ ProductCode = $code; InstallLocation = $Root }))
