@@ -1,8 +1,9 @@
 {
   "schemaVersion": 1,
   "powerStacks": {
-    "version": "2026.11.23.2",
+    "version": "2026.11.23.3",
     "identityRules": [
+      { "id": "ps-onedrive-2", "type": "identity", "description": "OneDrive client. It syncs in the background, so a run by a signed-in user is use even without focus.", "when": { "exeName": "OneDrive.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" }, "backgroundUse": true },
       { "id": "ps-own-msi", "type": "ownership", "source": "msi", "description": "A file that Windows Installer records as a component of an installed product maps to that product." },
       { "id": "ps-own-store", "type": "ownership", "source": "store", "description": "A Store package maps to the installed package." },
       { "id": "ps-own-folder", "type": "ownership", "source": "folder", "description": "A verified build that runs from inside an installed app's own install folder maps to that app. The deepest folder wins, and shared locations such as Program Files, Common Files, ProgramData, Windows, and a user's AppData never count." },

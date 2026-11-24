@@ -607,6 +607,47 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         (Get-TestRuleUsage @($insiders) $apps)[$script:Insiders.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
+    Context 'Background use (D53 d, John''s OneDrive)' {
+        BeforeAll {
+            $script:OneDrive = New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft OneDrive' }
+            $script:OneDriveRun = New-TestUtc '2026-11-24T18:40:00'
+            function New-TestOneDriveEntry([hashtable]$Values = @{})
+            {
+                $facts = New-TestFacts @{ ExeName = 'OneDrive.exe'; RunPath = 'C:\Program Files\Microsoft OneDrive\OneDrive.exe'; LocationClass = 'ProgramFiles'; FileDescription = 'Microsoft OneDrive'; FileProductName = 'Microsoft OneDrive'; FileCompanyName = 'Microsoft Corporation'; FileVersion = '25.200.1012.0001'; ProductVersion = '25.200.1012.0001' }
+                # Runs all day in the background: never in focus.
+                $Base = @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+                foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
+                return New-TestRuleEntry $facts @($script:OneDrive) $script:Shipped $Base
+            }
+        }
+
+        It 'reports OneDrive Used when a signed-in user runs it with zero focus, mapped by ps-onedrive-2 before ps-own-folder (Ruling 11)' {
+            $entry = New-TestOneDriveEntry
+            $entry.Target.MatchRuleId | Should -BeExactly 'ps-onedrive-2'
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($script:OneDrive)
+            $usage['Microsoft OneDrive'].AppUsageStatus | Should -BeExactly 'Used'
+            $usage['Microsoft OneDrive'].AppLastUsedDate | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+            $usage['Microsoft OneDrive'].AppUsersWithUse | Should -Be 1
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+        }
+
+        It 'reports OneDrive RanNotUsed when only SYSTEM runs it (D32)' {
+            $entry = New-TestOneDriveEntry @{ UserSid = $script:SystemSid; UserType = 'System' }
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($script:OneDrive)
+            $usage['Microsoft OneDrive'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+            $usage['Microsoft OneDrive'].AppLastUsedDate | Should -BeNullOrEmpty
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeNullOrEmpty
+        }
+
+        It 'gives no credited use from the flag while the exe is unmapped (Ruling 13)' {
+            $entry = New-TestOneDriveEntry @{ Target = (New-TestUnresolved @('Microsoft OneDrive', 'Microsoft OneDrive Beta')) }
+            $entry.Target | Add-Member -NotePropertyName BackgroundUse -NotePropertyValue $true
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeNullOrEmpty
+        }
+    }
+
     It 'is NoExeMapped, never NotUsed, for an app whose only known exe the example file ignores, while that exe runs all day (A4)' {
         $code = '{11111111-2222-3333-4444-555555555555}'
         $apps = @((New-TestApp 'Contoso Kiosk' 'Contoso Ltd.' @{ ProductCode = $code; InstallLocation = 'C:\Program Files\Contoso\Kiosk\' }))

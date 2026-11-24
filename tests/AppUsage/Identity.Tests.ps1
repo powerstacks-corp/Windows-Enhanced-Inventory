@@ -552,6 +552,24 @@ Describe 'Resolve-AUIdentity' {
             $r.ResolvedAppName | Should -BeExactly 'Contoso Beta'
         }
 
+        It 'install scope: keeps the rule''s backgroundUse through the ps-resolve-scope rename (D53 d, Ruling 13)' {
+            $Rule = '{ "id": "ps-onedrive-2", "type": "identity", "when": { "exeName": "OneDrive.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" }, "backgroundUse": true }'
+            $m = New-TestMappings -PowerStacks @($Rule)
+            $apps = @((New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation'), (New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation' @{ Scope = $script:TestSid; ProfilePath = 'C:\Users\a' }))
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'OneDrive.exe'; FileCompanyName = 'Microsoft Corporation'; RunPath = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDrive.exe' }) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-resolve-scope'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft OneDrive'
+            $r.BackgroundUse | Should -BeExactly $true
+        }
+
+        It 'gives BackgroundUse false for a rule without the flag and for no match' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:D47 @((New-TestApp 'Contoso Alpha' 'Contoso'))
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.BackgroundUse | Should -BeExactly $false
+            $none = Resolve-AUIdentity (New-TestFacts) (New-TestMappings) @()
+            $none.BackgroundUse | Should -BeExactly $false
+        }
+
         It 'install scope: another user''s per-user install does not count' {
             $apps = @((New-TestApp 'Contoso Alpha' 'Contoso'), (New-TestApp 'Contoso Beta' 'Contoso' @{ Scope = 'S-1-5-21-1111111111-2222222222-3333333333-1002'; ProfilePath = 'C:\Users\a' }))
             $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso'; RunPath = 'C:\Users\a\AppData\Local\Programs\Contoso\tool.exe' }) $script:D47 $apps

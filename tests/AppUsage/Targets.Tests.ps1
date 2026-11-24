@@ -431,15 +431,15 @@ Describe 'The installed-app index (Task 21 scale)' {
 
     It 'gives Resolve-AUIdentity the result it gave before the index, with and without -AppIndex, for <Name>' -ForEach @(
         @{ Name = 'arpCompare'; Facts = @{ FileCompanyName = 'Contoso, Inc.'; FileProductName = 'Contoso Alpha' }
-            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"Verified","CandidateTargets":["Contoso Alpha 2.1","Contoso Alpha"]}' }
+            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"Verified","CandidateTargets":["Contoso Alpha 2.1","Contoso Alpha"],"BackgroundUse":false}' }
         @{ Name = 'arpCompare among siblings'; Facts = @{ FileCompanyName = 'Contoso'; FileDescription = 'Contoso Tool'; RunPath = 'C:\Program Files (x86)\Contoso\tool.exe' }
-            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"Verified","CandidateTargets":["Contoso Tool [x64]","Contoso Tool (x86) 1.0","Contoso Tool 1.0"]}' }
+            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"Verified","CandidateTargets":["Contoso Tool [x64]","Contoso Tool (x86) 1.0","Contoso Tool 1.0"],"BackgroundUse":false}' }
         @{ Name = 'ownership msi'; Facts = @{ MsiProductCode = '{AAAAAAAA-0000-0000-0000-000000000001}' }
-            Expected = '{"TargetPattern":"Fabrikam Coded","TargetPublisher":"Fabrikam","ResolvedAppName":"Fabrikam Coded","ProductCode":"{aaaaaaaa-0000-0000-0000-000000000001}","PackageFamily":null,"MatchSection":"PowerStacks","MatchRuleId":"ps-own-msi","RuleType":"ownership","InstalledStateDependent":true,"EvidenceUsed":"Verified","CandidateTargets":null}' }
+            Expected = '{"TargetPattern":"Fabrikam Coded","TargetPublisher":"Fabrikam","ResolvedAppName":"Fabrikam Coded","ProductCode":"{aaaaaaaa-0000-0000-0000-000000000001}","PackageFamily":null,"MatchSection":"PowerStacks","MatchRuleId":"ps-own-msi","RuleType":"ownership","InstalledStateDependent":true,"EvidenceUsed":"Verified","CandidateTargets":null,"BackgroundUse":false}' }
         @{ Name = 'ownership store'; Facts = @{ ExeName = $null; PackageFamily = 'fabrikam.package_abc' }
-            Expected = '{"TargetPattern":"Fabrikam Package","TargetPublisher":"Fabrikam","ResolvedAppName":"Fabrikam Package","ProductCode":null,"PackageFamily":"Fabrikam.Package_abc","MatchSection":"PowerStacks","MatchRuleId":"ps-own-store","RuleType":"ownership","InstalledStateDependent":true,"EvidenceUsed":"Verified","CandidateTargets":null}' }
+            Expected = '{"TargetPattern":"Fabrikam Package","TargetPublisher":"Fabrikam","ResolvedAppName":"Fabrikam Package","ProductCode":null,"PackageFamily":"Fabrikam.Package_abc","MatchSection":"PowerStacks","MatchRuleId":"ps-own-store","RuleType":"ownership","InstalledStateDependent":true,"EvidenceUsed":"Verified","CandidateTargets":null,"BackgroundUse":false}' }
         @{ Name = 'no match'; Facts = @{ FileCompanyName = 'Northwind'; FileProductName = 'Northwind Traders' }
-            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"None","CandidateTargets":null}' }
+            Expected = '{"TargetPattern":null,"TargetPublisher":null,"ResolvedAppName":null,"ProductCode":null,"PackageFamily":null,"MatchSection":"None","MatchRuleId":null,"RuleType":null,"InstalledStateDependent":false,"EvidenceUsed":"None","CandidateTargets":null,"BackgroundUse":false}' }
     ) {
         Mock Write-CMTraceLog { }
         $m = New-TestMappings -PowerStacks @('{ "id": "ps-own-msi", "type": "ownership", "source": "msi" }', '{ "id": "ps-own-store", "type": "ownership", "source": "store" }', $script:RuleArp)
@@ -815,7 +815,46 @@ Describe 'ConvertTo-AUStoredTarget' {
         $s = ConvertTo-AUStoredTarget $retained
         $s.Section | Should -BeExactly 'Customer'
         $s.MatchRuleId | Should -BeExactly 'c-tool-1'
-        @($s.PSObject.Properties.Name) | Should -Be @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed')
+        @($s.PSObject.Properties.Name) | Should -Be @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed', 'BackgroundUse')
+    }
+
+    Context 'BackgroundUse (D53 d, Ruling 13)' {
+        BeforeAll {
+            $script:RuleOneDrive = '{ "id": "ps-onedrive-2", "type": "identity", "when": { "exeName": "OneDrive.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" }, "backgroundUse": true }'
+            $script:OneDriveFacts = New-TestFacts @{ ExeName = 'OneDrive.exe'; FileCompanyName = 'Microsoft Corporation'; RunPath = 'C:\Program Files\Microsoft OneDrive\OneDrive.exe' }
+        }
+
+        It 'keeps BackgroundUse in the stored target, and a Retained target carries it' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOneDrive)
+            $t = Resolve-AUTarget (Resolve-AUIdentity $script:OneDriveFacts $m @((New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation'))) $null $m
+            $t.MatchSection | Should -BeExactly 'PowerStacks'
+            $t.BackgroundUse | Should -BeExactly $true
+            $s = ConvertTo-AUStoredTarget $t
+            $s.BackgroundUse | Should -BeExactly $true
+
+            # Later run: OneDrive is gone, so the identity has no installed candidate and the stored target is kept.
+            $retained = Resolve-AUTarget $script:NoMatch $s $m
+            $retained.MatchSection | Should -BeExactly 'Retained'
+            $retained.BackgroundUse | Should -BeExactly $true
+        }
+
+        It 'reads a stored target from a record without the field as BackgroundUse false' {
+            $m = New-TestMappings -PowerStacks @($script:RuleArp)
+            $stored = New-TestStored
+            $stored.PSObject.Properties.Name | Should -Not -Contain 'BackgroundUse'
+            $t = Resolve-AUTarget $script:NoMatch $stored $m
+            $t.MatchSection | Should -BeExactly 'Retained'
+            $t.BackgroundUse | Should -BeExactly $false
+            (ConvertTo-AUStoredTarget $t).BackgroundUse | Should -BeExactly $false
+        }
+
+        It 'gives BackgroundUse false for a match by a rule without the flag and for no match' {
+            $m = New-TestMappings -PowerStacks @($script:RuleContoso)
+            $t = Resolve-AUTarget (Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $m @((New-TestApp 'Contoso Alpha' 'Contoso'))) $null $m
+            $t.MatchSection | Should -BeExactly 'PowerStacks'
+            $t.BackgroundUse | Should -BeExactly $false
+            (Resolve-AUTarget $null $null $m).BackgroundUse | Should -BeExactly $false
+        }
     }
 
     It 'doesn''t store an unverified PowerStacks identity match (F16, D30)' {

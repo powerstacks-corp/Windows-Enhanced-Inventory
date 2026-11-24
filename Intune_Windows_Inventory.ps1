@@ -2213,7 +2213,8 @@ function Test-AUMappings
     (classification, ignore). Customer rule IDs start with c-, PowerStacks rule IDs with ps-, and
     ps-resolve-* IDs are reserved (F11). IDs are unique across the sections, ignoring case. Unknown
     keys are rejected, so a misspelled condition can't silently widen a rule. Patterns must be valid
-    -like wildcards. It never throws.
+    -like wildcards. Only an identity rule may have backgroundUse, and it must be true or false
+    (D53 d). It never throws.
 .PARAMETER Mappings
     The object ConvertFrom-Json returned for the file (or the Merged object from Get-AUMappings).
 .PARAMETER Kind
@@ -2333,7 +2334,7 @@ function Test-AUMappings
                     $Allowed = @('id', 'type', 'description')
                     switch -CaseSensitive ($Type)
                     {
-                        'identity' { $Allowed += @('when', 'target') }
+                        'identity' { $Allowed += @('when', 'target', 'backgroundUse') }
                         'ownership' { $Allowed += 'source' }
                         'classification' { $Allowed += @('when', 'role') }
                         'ignore' { $Allowed += 'when' }
@@ -2393,6 +2394,8 @@ function Test-AUMappings
                         {
                             & $CheckPatterns $R['when'] 'when' @('exeName', 'publisher') @('productName', 'fileDescription', 'versionMin', 'versionMax') @('publisher')
                             & $CheckPatterns $R['target'] 'target' @('displayName', 'publisher') @() @('publisher')
+                            # Only an identity rule names an exe, so only it can say the exe works in the background (Ruling 13).
+                            if ($R.ContainsKey('backgroundUse') -and $R['backgroundUse'] -isnot [bool]) { $Errors.Add("${Where}: backgroundUse must be true or false.") }
                             $When = $R['when']
                             if ($When -is [System.Management.Automation.PSCustomObject])
                             {
@@ -3453,7 +3456,9 @@ function Resolve-AUIdentity
     Returns TargetPattern, TargetPublisher (wildcard patterns; escaped DisplayName and Publisher for
     ownership and arpCompare matches), ResolvedAppName, ProductCode, PackageFamily, MatchSection
     (Customer, PowerStacks, or None), MatchRuleId, RuleType, InstalledStateDependent (ownership and
-    arpCompare), EvidenceUsed (Verified, CurrentFileAtPath, or None), and CandidateTargets.
+    arpCompare), EvidenceUsed (Verified, CurrentFileAtPath, or None), CandidateTargets, and
+    BackgroundUse ($true only when the winning rule is an identity rule with backgroundUse true, kept
+    through a ps-resolve-* rename; D53 d).
 .PARAMETER Facts
     The executable facts (Task 14 shape).
 .PARAMETER Mappings
@@ -3482,6 +3487,7 @@ function Resolve-AUIdentity
         InstalledStateDependent = $false
         EvidenceUsed            = 'None'
         CandidateTargets        = $null
+        BackgroundUse           = $false
     }
     # A $null entry never matches: it has no DisplayName, ProductCode, PackageFamily, or Publisher.
     $Apps = @($InstalledApps)
@@ -3594,6 +3600,8 @@ function Resolve-AUIdentity
     {
         $Result.TargetPattern = $Hit.TargetPattern
         $Result.TargetPublisher = $Hit.TargetPublisher
+        # Taken from the rule, not its ID, so a ps-resolve-* rename keeps it (Ruling 13).
+        $Result.BackgroundUse = ($Rule.backgroundUse -is [bool] -and $Rule.backgroundUse)
     }
     else
     {
@@ -3857,7 +3865,9 @@ function Resolve-AUTarget
     current-file evidence, and keeps that EvidenceUsed. When this run's match names the same app as the stored
     target but resolved to no installed app, the stored ResolvedAppName (the last concrete
     DisplayName), ProductCode, and PackageFamily fill the blanks. A None result keeps the identity's
-    CandidateTargets. Returns Resolve-AUIdentity's fields plus RetainedFrom ($null unless Retained).
+    CandidateTargets. BackgroundUse comes from whichever target wins, this run's identity or the
+    stored target; a stored target without the field reads $false (D53 d). Returns
+    Resolve-AUIdentity's fields plus RetainedFrom ($null unless Retained).
 .PARAMETER Identity
     The Resolve-AUIdentity result.
 .PARAMETER StoredTarget
@@ -3893,6 +3903,7 @@ function Resolve-AUTarget
                 InstalledStateDependent = $false
                 EvidenceUsed            = 'None'
                 CandidateTargets        = $null
+                BackgroundUse           = $false
                 RetainedFrom            = $null
             }
         }
@@ -3908,6 +3919,7 @@ function Resolve-AUTarget
             InstalledStateDependent = $Identity.InstalledStateDependent
             EvidenceUsed            = $Identity.EvidenceUsed
             CandidateTargets        = $Identity.CandidateTargets
+            BackgroundUse           = ($Identity.BackgroundUse -eq $true)
             RetainedFrom            = $null
         }
         if ($IdentitySection -ne 'None' -and $StoredSection -eq $IdentitySection -and [string]::IsNullOrWhiteSpace([string]$Result.ResolvedAppName) -and (Test-AUSameTarget $Result $StoredTarget))
@@ -3935,6 +3947,7 @@ function Resolve-AUTarget
             InstalledStateDependent = ($RuleType -cin @('ownership', 'arpCompare'))
             EvidenceUsed            = $Evidence
             CandidateTargets        = $null
+            BackgroundUse           = ($StoredTarget.BackgroundUse -eq $true)
             RetainedFrom            = $StoredSection
         }
     }
@@ -3974,7 +3987,7 @@ function ConvertTo-AUStoredTarget
     and a Retained target, stored with its original section. Not written back: an unverified
     PowerStacks identity match (D30), and None. Section is Customer or PowerStacks, never Retained.
     Returns Section, MatchRuleId, RuleType, TargetPattern, TargetPublisher, ResolvedAppName,
-    ProductCode, PackageFamily, and EvidenceUsed.
+    ProductCode, PackageFamily, EvidenceUsed, and BackgroundUse (D53 d).
 .PARAMETER Target
     The Resolve-AUTarget result.
 #>
@@ -4008,6 +4021,7 @@ function ConvertTo-AUStoredTarget
         ProductCode     = $Target.ProductCode
         PackageFamily   = $Target.PackageFamily
         EvidenceUsed    = $Target.EvidenceUsed
+        BackgroundUse   = ($Target.BackgroundUse -eq $true)
     }
 }#endfunction
 
@@ -4365,7 +4379,9 @@ function Get-AUDerivedUse
     Derives an entry's credited use from its stored dates.
 .DESCRIPTION
     LastUsedTime is the entry's LastInteractiveRunTime when the role is CLI (a command-line tool's
-    focus goes to the terminal, so any interactive run counts), otherwise its LastFocusOrInputTime.
+    focus goes to the terminal, so any interactive run counts) or BackgroundUse is set (the exe's
+    mapping rule says it works in the background, as OneDrive does, D53 d), otherwise its
+    LastFocusOrInputTime.
     It's $null when the entry's current user type isn't interactive, so a corrected user type
     re-evaluates history (F6). Derived when results are produced, not when records are merged, so a
     role change re-evaluates history too (D13). The role is compared with -ceq because Get-AURole
@@ -4377,13 +4393,16 @@ function Get-AUDerivedUse
     The entry's role, from Get-AURole.
 .PARAMETER UserType
     The entry's current user type, from Get-AUUserType.
+.PARAMETER BackgroundUse
+    Set by the caller only when the entry's target is mapped and has BackgroundUse (Ruling 13).
 .OUTPUTS
     An object with LastUsedTime, LastRanTime, and HasCreditedUse.
 #>
     param (
         [pscustomobject]$Entry,
         [string]$Role,
-        [string]$UserType
+        [string]$UserType,
+        [bool]$BackgroundUse = $false
     )
 
     $LastUsedTime = $null
@@ -4393,7 +4412,7 @@ function Get-AUDerivedUse
         $LastRanTime = $Entry.LastRanTime
         if (Test-AUInteractiveUserType $UserType)
         {
-            if ($Role -ceq 'CLI') { $LastUsedTime = $Entry.LastInteractiveRunTime }
+            if ($Role -ceq 'CLI' -or $BackgroundUse) { $LastUsedTime = $Entry.LastInteractiveRunTime }
             else { $LastUsedTime = $Entry.LastFocusOrInputTime }
         }
     }
@@ -4413,7 +4432,7 @@ $script:AULedgerDateFormat = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK"
 $script:AULedgerLastTimeFields = @('LastFocusOrInputTime', 'LastInteractiveRunTime', 'LastRanTime')
 # The ledger holds every user's activity, so only SYSTEM and Administrators may open it (D18).
 $script:AULedgerAclSids = @('S-1-5-18', 'S-1-5-32-544')
-$script:AUStoredTargetFields = @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed')
+$script:AUStoredTargetFields = @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed', 'BackgroundUse')
 
 function New-AULedger
 {
@@ -4627,6 +4646,8 @@ function ConvertFrom-AULedgerRecord
     {
         $Target = [ordered]@{}
         foreach ($Name in $script:AUStoredTargetFields) { $Target[$Name] = $Record.StoredTarget.$Name }
+        # A record from before D53 d has no BackgroundUse: it reads $false.
+        $Target['BackgroundUse'] = ($Target['BackgroundUse'] -eq $true)
         $Entry.StoredTarget = [pscustomobject]$Target
     }
     Update-AULedgerEntryTotal $Entry
@@ -5789,12 +5810,14 @@ function Get-AUAppUsage
     {
         if ($null -eq $Entry) { continue }
         if ($null -ne $Entry.Classification -and $Entry.Classification.Ignored -eq $true) { continue }
-        $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType)
+        $Target = $Entry.Target
+        # A background-use rule counts only while the exe is mapped (Ruling 13).
+        $Background = ($null -ne $Target -and [string]$Target.MatchSection -cin $script:AUMatchedSections -and $Target.BackgroundUse -eq $true)
+        $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType) -BackgroundUse $Background
         $LastRan = $Use.LastRanTime
         $LastUsed = $Use.LastUsedTime
         $RanSince = ($null -ne $LastRan -and ($null -eq $WatchingSince -or $LastRan -ge $WatchingSince))
         $UsedSince = ($null -ne $LastUsed -and ($null -eq $WatchingSince -or $LastUsed -ge $WatchingSince))
-        $Target = $Entry.Target
 
         if ($null -eq $Target -or [string]$Target.MatchSection -cnotin $script:AUMatchedSections)
         {
@@ -6087,7 +6110,10 @@ function ConvertTo-AUExeUsage
         $OtherRun = $false
         foreach ($Entry in $Group.Entries)
         {
-            $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType)
+            $EntryTarget = $Entry.Target
+            # A background-use rule counts only while the exe is mapped (Ruling 13).
+            $Background = ($null -ne $EntryTarget -and [string]$EntryTarget.MatchSection -cin $script:AUMatchedSections -and $EntryTarget.BackgroundUse -eq $true)
+            $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType) -BackgroundUse $Background
             if ($null -ne $Entry.FirstSeen -and ($null -eq $FirstSeen -or $Entry.FirstSeen -lt $FirstSeen)) { $FirstSeen = $Entry.FirstSeen }
             if ($null -ne $Use.LastUsedTime -and ($null -eq $LastUsed -or $Use.LastUsedTime -gt $LastUsed)) { $LastUsed = $Use.LastUsedTime }
             if ($null -ne $Use.LastRanTime -and ($null -eq $LastRan -or $Use.LastRanTime -gt $LastRan)) { $LastRan = $Use.LastRanTime }

@@ -97,6 +97,7 @@ An executable's run counts as use only when a person used it:
 - The account that ran it is a person's account: a Microsoft Entra ID, domain, or local user account. Runs under SYSTEM or a service account never count as use, only as runs.
 - The executable had focus or keyboard and mouse input for at least `$MinFocusSecondsForUse` seconds (1 by default).
 - A command-line tool (role `CLI`) counts on any run by a person, even with no focus, because the focus goes to the terminal window. Its last-used date is the end of that run.
+- An executable whose mapping rule sets `backgroundUse` counts on any run by a person, even with no focus, as OneDrive does: it works in the background. Runs under SYSTEM or a service account still don't count.
 
 A run with no focus or input, such as a background process, counts as a run, not as use. Use is worked out again from the history on every run, so a new rule, or a role that changes, applies to past usage too.
 
@@ -287,6 +288,8 @@ PowerStacks rules map an executable by what owns it before they compare names. I
 1. The executable's ProductName or FileDescription and publisher, compared with each installed app's name and publisher.
 1. PowerStacks rules for specific executables, such as Word in Microsoft 365 Apps, which apply when none of the checks above maps the executable.
 
+The exception is a PowerStacks rule that sets `backgroundUse`, such as the rule for `OneDrive.exe`. It comes before these checks, so that the executable keeps the flag.
+
 Known limitation: when an installed app's install folder is a vendor-wide folder, for example `C:\Program Files\Adobe`, that app can take the vendor's other executables by folder when their own entries record no install folder.
 
 Classification and ignore rules then run on every executable, mapped or not, again with your rules first. For an executable that one of your identity rules matched, PowerStacks classification and ignore rules are skipped, and only yours apply.
@@ -398,8 +401,11 @@ Text conditions are wildcard patterns, the same as the PowerShell `-like` operat
 | `when.versionMin`, `when.versionMax` | No | A version range for the build, for example `8.0` to `8.99`. Each bound compares only as many parts as it has, so `8.99` includes 8.99.1 and `8` includes 8.0.0. The build matches when its FileVersion or its ProductVersion is in the range. Matches verified builds only. |
 | `target.displayName` | Yes | The installed app's name in **Installed apps** (its uninstall entry DisplayName). |
 | `target.publisher` | Yes | The installed app's publisher. `""` is allowed. |
+| `backgroundUse` | No | `true` or `false`. When `true`, any run of the executable by a person counts as use, even with no focus. See [How Use Is Counted](#how-use-is-counted). |
 
 A rule matches only when every condition it has matches. An identity rule still matches when the app isn't installed, so usage of an app that was removed stays credited to it.
+
+A rule with `backgroundUse` has to come before broader rules that match the same executable, because the first matching rule wins.
 
 When the script can't verify the build that ran, it uses the publisher and product name of the file at the same path now, and reports the match as unverified. That can satisfy `exeName`, `publisher`, and `productName`, but never `fileDescription`, `versionMin`, or `versionMax`. When the publisher isn't known at all, no identity rule matches, including one with `"publisher": ""`.
 

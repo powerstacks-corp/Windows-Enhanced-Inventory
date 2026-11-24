@@ -113,6 +113,34 @@ Describe 'Get-AUDerivedUse' {
         $Use.HasCreditedUse | Should -BeFalse
     }
 
+    Context 'BackgroundUse (D53 d)' {
+        BeforeAll {
+            $script:BackgroundRunTime = [DateTime]::SpecifyKind([DateTime]'2026-11-24T18:40:00', [DateTimeKind]::Utc)
+        }
+
+        It 'credits a run by an interactive user with no focus, dated by the interactive run' {
+            $Entry = New-TestEntry @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:BackgroundRunTime }
+            $Use = Get-AUDerivedUse $Entry 'Helper' 'CloudOnly' -BackgroundUse $true
+            $Use.HasCreditedUse | Should -BeTrue
+            $Use.LastUsedTime | Should -Be $script:BackgroundRunTime
+            $Use.LastUsedTime.Kind | Should -Be ([DateTimeKind]::Utc)
+        }
+
+        It 'still gives a run by SYSTEM no credited use (D32)' {
+            $Entry = New-TestEntry @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:BackgroundRunTime }
+            $Use = Get-AUDerivedUse $Entry 'Helper' 'System' -BackgroundUse $true
+            $Use.HasCreditedUse | Should -BeFalse
+            $Use.LastUsedTime | Should -BeNullOrEmpty
+        }
+
+        It 'gives no credited use without the flag' {
+            $Entry = New-TestEntry @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:BackgroundRunTime }
+            $Use = Get-AUDerivedUse $Entry 'Helper' 'CloudOnly' -BackgroundUse $false
+            $Use.HasCreditedUse | Should -BeFalse
+            $Use.LastUsedTime | Should -BeNullOrEmpty
+        }
+    }
+
     It 'gives no use and no run for a missing entry' {
         $Use = Get-AUDerivedUse -Entry $null -Role 'App' -UserType 'Local'
         $Use.HasCreditedUse | Should -BeFalse

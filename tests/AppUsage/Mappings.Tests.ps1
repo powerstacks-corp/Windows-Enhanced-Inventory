@@ -234,6 +234,42 @@ Describe 'Test-AUMappings' {
         $Rule.source | Should -BeExactly 'folder'
     }
 
+    It 'accepts backgroundUse true or false on an identity rule (D53 d)' {
+        foreach ($Value in @($true, $false))
+        {
+            $m = Read-TestJson 'mappings-powerstacks-valid.json'
+            $m.powerStacks.identityRules[1] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue $Value
+            $e = Test-AUMappings $m -Kind PowerStacks
+            $e.Count | Should -Be 0 -Because "backgroundUse $Value"
+        }
+    }
+
+    It 'rejects a backgroundUse that isn''t true or false (D53 d)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[1] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue 'yes'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match "'ps-7zip-1'"
+        $e[0] | Should -Match 'backgroundUse must be true or false'
+    }
+
+    It 'rejects backgroundUse on an ownership rule (Ruling 13)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue $true
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match ([regex]::Escape("'backgroundUse' isn't a field of a 'ownership' rule."))
+    }
+
+    It 'ships ps-onedrive-2 with backgroundUse as the first identity rule (Ruling 11)' {
+        $m = [IO.File]::ReadAllText((Join-Path $RepoRoot 'powerstacks-mappings.json')) | ConvertFrom-Json
+        $Rule = $m.powerStacks.identityRules[0]
+        $Rule.id | Should -BeExactly 'ps-onedrive-2'
+        $Rule.type | Should -BeExactly 'identity'
+        $Rule.when.exeName | Should -BeExactly 'OneDrive.exe'
+        $Rule.backgroundUse | Should -BeExactly $true
+    }
+
     It 'rejects extra fields on an arpCompare rule' {
         $m = Read-TestJson 'mappings-powerstacks-valid.json'
         $m.powerStacks.identityRules[2] | Add-Member -NotePropertyName source -NotePropertyValue 'msi'

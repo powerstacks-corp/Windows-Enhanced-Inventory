@@ -444,6 +444,7 @@ Describe 'Seed rules in powerstacks-mappings.json' {
 
     BeforeDiscovery {
         $IdentityCases = @(
+            @{ Id = 'ps-onedrive-2'; Exe = 'OneDrive.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDrive.exe'; Company = 'Microsoft Corporation'; Product = 'Microsoft OneDrive'; Description = 'Microsoft OneDrive'; App = 'Microsoft OneDrive' }
             @{ Id = 'ps-onedrive-1'; Exe = 'OneDrive.Sync.Service.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\26.212.1029.0006\OneDrive.Sync.Service.exe'; Company = 'Microsoft Corporation'; Product = 'Microsoft OneDrive Sync Service'; Description = 'Microsoft OneDrive Sync Service'; App = 'Microsoft OneDrive' }
             @{ Id = 'ps-m365apps-1'; Exe = 'WINWORD.EXE'; Path = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; Company = 'Microsoft Corporation'; Product = 'Microsoft Office'; Description = 'Microsoft Word'; App = 'Microsoft 365 Apps for enterprise - en-us' }
             @{ Id = 'ps-m365apps-2'; Exe = 'EXCEL.EXE'; Path = 'C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE'; Company = 'Microsoft Corporation'; Product = 'Microsoft Office'; Description = 'Microsoft Excel'; App = 'Microsoft 365 Apps for enterprise - en-us' }
