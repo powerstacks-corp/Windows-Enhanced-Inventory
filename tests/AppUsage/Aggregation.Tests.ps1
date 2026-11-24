@@ -1174,3 +1174,82 @@ Describe 'Mapping vocabulary in the output (D52)' {
         $script:AUAppFieldNames | Should -Not -Contain 'AppMatchedExeCount'
     }
 }
+
+Describe 'Publisher guard (D53 c)' {
+    BeforeAll {
+        $script:KeePassName = 'KeePass Password Safe 2.57.1'
+        $script:KeePassApps = @((New-TestApp $script:KeePassName 'Dominik Reichl'))
+        $script:KeePassKnown = New-TestKnown @{ $script:KeePassName = 'keepass.exe' }
+        # Julien's case: the vendor renamed the exe, so the new one is unmapped and the known one never ran.
+        function New-TestRenamedRun([hashtable]$Facts = @{}, [hashtable]$Values = @{})
+        {
+            $FactValues = @{ ExeName = 'kp.exe'; RunPath = 'D:\Portable\KeePass\kp.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass'; FileDescription = 'KeePass' }
+            foreach ($Key in $Facts.Keys) { $FactValues[$Key] = $Facts[$Key] }
+            $Base = @{ ExeInfo = '!!kp.exe!2026/11/01:00:00:00!4b4b!'; ExeName = 'kp.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); Facts = (New-TestFacts $FactValues); FocusTotal = [double]60 }
+            foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
+            return New-TestUsedEntry $script:Today $Base
+        }
+        function Get-TestKeePassStatus([object[]]$Entries, [hashtable]$Known = $script:KeePassKnown)
+        {
+            return (Invoke-TestAppUsage -Entries $Entries -Apps $script:KeePassApps -Known $Known)[$script:KeePassName].AppUsageStatus
+        }
+    }
+
+    It 'gives the distinctive words of <Text>' -ForEach @(
+        @{ Text = 'KeePass Password Safe 2.57.1'; Publisher = 'Dominik Reichl'; Expected = @('keepass', 'password', 'safe') }
+        @{ Text = 'Microsoft Visual Studio Setup WMI Provider'; Publisher = 'Microsoft Corporation'; Expected = @('provider', 'visual', 'wmi') }
+    ) {
+        @(Get-AUDistinctiveWords $Text $Publisher) | Should -Be $Expected
+    }
+
+    It 'gives no distinctive words for generic, publisher, short, numeric, or blank text' {
+        @(Get-AUDistinctiveWords "Microsoft$([char]0x00AE) Windows$([char]0x00AE) Operating System" 'Microsoft Corporation').Count | Should -Be 0
+        @(Get-AUDistinctiveWords 'Contoso 2026 Go' 'Contoso, Inc.').Count | Should -Be 0
+        @(Get-AUDistinctiveWords $null 'Contoso').Count | Should -Be 0
+        @(Get-AUDistinctiveWords '   ' 'Contoso').Count | Should -Be 0
+    }
+
+    It 'is Ambiguous, not NotUsed, when a renamed exe with the app''s publisher and a shared word was used' {
+        Get-TestKeePassStatus @((New-TestRenamedRun)) | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'stays NotUsed when the renamed exe ran only in the background' {
+        $background = New-TestRenamedRun -Values @{ LastFocusOrInputTime = $null; FocusTotal = [double]0 }
+        Get-TestKeePassStatus @($background) | Should -BeExactly 'NotUsed'
+    }
+
+    It 'stays NotUsed when the exe''s company is another publisher' {
+        Get-TestKeePassStatus @((New-TestRenamedRun @{ FileCompanyName = 'Contoso' })) | Should -BeExactly 'NotUsed'
+    }
+
+    It 'stays NotUsed when the exe has the Windows role, is ignored, or was used only as SYSTEM' {
+        $windows = New-TestRenamedRun -Values @{ Role = 'Windows' }
+        $ignored = New-TestRenamedRun -Values @{ Classification = (New-TestClassification 'ps-ignore-1') }
+        $system = New-TestRenamedRun -Values @{ UserSid = $script:SystemSid; UserType = 'System' }
+        foreach ($Entry in @($windows, $ignored, $system))
+        {
+            Get-TestKeePassStatus @($Entry) | Should -BeExactly 'NotUsed' -Because "$($Entry.Role) $($Entry.UserType)"
+        }
+    }
+
+    It 'leaves a big vendor''s unrelated app NotUsed beside its other used exes (John''s run)' {
+        $name = 'Microsoft Visual Studio Setup WMI Provider'
+        $apps = @((New-TestApp $name 'Microsoft Corporation'))
+        $mstsc = New-TestRenamedRun @{ ExeName = 'mstsc.exe'; RunPath = 'C:\Windows\System32\mstsc.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = "Microsoft$([char]0x00AE) Windows$([char]0x00AE) Operating System"; FileDescription = 'Remote Desktop Connection' } @{ ExeInfo = '!!mstsc.exe!2026/11/01:00:00:00!5c5c!'; ExeName = 'mstsc.exe'; Role = 'Windows'; FocusTotal = [double]35261 }
+        $ssms = New-TestRenamedRun @{ ExeName = 'ssms.exe'; RunPath = 'C:\Program Files (x86)\Microsoft SQL Server Management Studio 19\Common7\IDE\Ssms.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'SQL Server Management Studio'; FileDescription = 'SSMS' } @{ ExeInfo = '!!ssms.exe!2026/11/01:00:00:00!6d6d!'; ExeName = 'ssms.exe'; Role = 'App'; FocusTotal = [double]120 }
+        $known = New-TestKnown @{ $name = 'wmiprovider.exe' }
+        (Invoke-TestAppUsage -Entries @($mstsc, $ssms) -Apps $apps -Known $known)[$name].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+
+    It 'counts current-file evidence for an unverified build' {
+        $pathEvidence = [pscustomobject]@{ CompanyName = 'Dominik Reichl'; ProductName = 'KeePass' }
+        $run = New-TestRenamedRun @{ FactsVerified = $false; FileCompanyName = $null; FileProductName = $null; FileDescription = $null; FileVersion = $null; ProductVersion = $null; PathEvidence = $pathEvidence } @{ FactsVerified = $false }
+        Get-TestKeePassStatus @($run) | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'changes only NotUsed: NoExeMapped and Used stay' {
+        Get-TestKeePassStatus @((New-TestRenamedRun)) (New-TestKnown @{}) | Should -BeExactly 'NoExeMapped'
+        $keepass = New-TestUsedEntry $script:Today @{ ExeInfo = '!!keepass.exe!2026/10/01:00:00:00!3a3a!'; ExeName = 'keepass.exe'; Target = (New-TestTarget $script:KeePassName @{ TargetPublisher = 'Dominik Reichl' }); Facts = (New-TestFacts @{ ExeName = 'keepass.exe'; RunPath = 'C:\Program Files\KeePass Password Safe 2\KeePass.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass' }) }
+        Get-TestKeePassStatus @($keepass, (New-TestRenamedRun)) | Should -BeExactly 'Used'
+    }
+}

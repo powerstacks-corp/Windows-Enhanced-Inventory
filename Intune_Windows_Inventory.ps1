@@ -2730,6 +2730,8 @@ function Get-AUMappings
 $script:AUResolveSteps = @('path', 'msi', 'publisher', 'product', 'version', 'arch', 'scope')
 $script:AULegalSuffixes = @('inc', 'incorporated', 'corp', 'corporation', 'co', 'company', 'llc', 'llp', 'lp', 'ltd', 'limited', 'gmbh', 'ag', 'sa', 'sarl', 'srl', 'bv', 'nv', 'plc', 'pty', 'oy', 'ab', 'as', 'kk')
 $script:AUArchTokens = @('x64', 'x86', 'x86_64', 'amd64', 'arm64', '64-bit', '32-bit', '64bit', '32bit', 'win64', 'win32')
+# Words too common in app and product names to tie an unmapped exe to an app (publisher guard, D53 c).
+$script:AUGenericWords = @('app', 'apps', 'application', 'applications', 'client', 'desktop', 'edition', 'for', 'the', 'and', 'with', 'from', 'bit', 'setup', 'installer', 'install', 'update', 'updater', 'updates', 'helper', 'service', 'services', 'tool', 'tools', 'utility', 'utilities', 'manager', 'management', 'driver', 'drivers', 'runtime', 'software', 'suite', 'package', 'pack', 'version', 'user', 'machine', 'wide', 'plugin', 'addin', 'add', 'component', 'components', 'core', 'common', 'files', 'shared', 'platform', 'framework', 'module', 'support', 'windows', 'microsoft', 'system', 'systems', 'operating', 'pro', 'professional', 'standard', 'enterprise', 'home', 'free', 'online', 'web', 'cloud', 'server', 'studio', 'sdk', 'kit', 'english', 'preview', 'beta')
 # Normalized app names and publishers, so arpCompare doesn't repeat the work for every exe in a run.
 # Constrained Language Mode refuses this type; App Usage skips in that mode (D37), and the check keeps
 # the region loading there without an error record.
@@ -2906,6 +2908,41 @@ function Get-AUNormalizedText
     }
     $script:AUNormalizedText[$Key] = $Value
     return $Value
+}#endfunction
+
+function Get-AUDistinctiveWords
+{
+    <#
+.SYNOPSIS
+    Returns the words of a name that can tie an executable to an app (publisher guard, D53 c).
+.DESCRIPTION
+    The words of the normalized name (Get-AUNormalizedText -Kind Name, so versions and architecture
+    tokens are already gone) that have 3 or more characters, aren't all digits, aren't in
+    $script:AUGenericWords, and aren't words of the normalized publisher. Distinct and sorted
+    ordinally. Blank text gives an empty array.
+.PARAMETER Text
+    The app's DisplayName, or an executable's ProductName or FileDescription.
+.PARAMETER Publisher
+    The publisher whose words are left out.
+#>
+    param (
+        [AllowNull()][string]$Text,
+        [AllowNull()][string]$Publisher
+    )
+
+    $Name = Get-AUNormalizedText $Text -Kind Name
+    if (-not $Name) { return [string[]]@() }
+    $PublisherWords = @((Get-AUNormalizedText $Publisher -Kind Publisher) -split ' ')
+    $Words = [Collections.Generic.List[string]]::new()
+    foreach ($Word in ($Name -split ' '))
+    {
+        if ($Word.Length -lt 3 -or $Word -match '^\p{Nd}+$') { continue }
+        if ($Word -cin $script:AUGenericWords -or $Word -cin $PublisherWords -or $Words.Contains($Word)) { continue }
+        $Words.Add($Word)
+    }
+    $Sorted = $Words.ToArray()
+    [Array]::Sort($Sorted, [StringComparer]::Ordinal)
+    return $Sorted
 }#endfunction
 
 function ConvertTo-AUVersionParts
@@ -5638,7 +5675,10 @@ function Get-AUAppUsage
     unmapped exe ran since then whose name is one of the app's known or mapped exes, a wildcard known
     exe compared with -like (D30), or an unmapped exe with credited use since then whose RunPath is
     inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root), as for a
-    sibling under a target pattern that matches several apps), NotUsed
+    sibling under a target pattern that matches several apps, or an unmapped exe with credited use
+    since then, not ignored and not of the Windows role, whose normalized company is the app's
+    normalized publisher and whose ProductName or FileDescription shares a word with the app's
+    DisplayName (Get-AUDistinctiveWords; the publisher guard, D53 c), such as a renamed exe), NotUsed
     (the app has known exes, or mapped exes, and none ran, mapped or not), NoExeMapped (none known).
     An exe mapped to a target that no installed app is counts as unmapped here, so a rule whose
     target isn't installed never makes another app NotUsed. An exe mapped to another installed app
@@ -5720,12 +5760,28 @@ function Get-AUAppUsage
     # pattern knows the rule's exe, not its own unmatched one. Background, SYSTEM, and service runs
     # don't count, so an updater or helper in the app's folder never hides a correct NotUsed.
     $UnmatchedFolders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Publisher guard (D53 c): for those same entries with credited use, unless their role is Windows,
+    # the distinctive words of their ProductName and FileDescription (Get-AUIdentityEvidence, so
+    # current-file evidence counts too), by normalized publisher. Built once here, so each installed
+    # entry needs one lookup.
+    $UnmatchedWords = [Collections.Generic.Dictionary[string,Collections.Generic.HashSet[string]]]::new([StringComparer]::Ordinal)
     $AddUnmatched = {
-        param ([string]$Exe, $Facts, [bool]$Used)
+        param ([string]$Exe, $Facts, [bool]$Used, [string]$Role)
         if ($Exe) { [void]$UnmatchedRan.Add($Exe) }
         if (-not $Used -or $null -eq $Facts) { return }
         $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
         for ($At = $RunPath.IndexOf('\'); $At -ge 0; $At = $RunPath.IndexOf('\', $At + 1)) { [void]$UnmatchedFolders.Add($RunPath.Substring(0, $At + 1)) }
+        if ($Role -ceq 'Windows') { return }
+        $Evidence = Get-AUIdentityEvidence $Facts
+        $Company = Get-AUNormalizedText $Evidence.Publisher -Kind Publisher
+        if (-not $Company) { return }
+        $Words = $null
+        if (-not $UnmatchedWords.TryGetValue($Company, [ref]$Words))
+        {
+            $Words = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $UnmatchedWords[$Company] = $Words
+        }
+        foreach ($Word in @(Get-AUDistinctiveWords $Evidence.ProductName $Evidence.Publisher) + @(Get-AUDistinctiveWords $Evidence.FileDescription $Evidence.Publisher)) { [void]$Words.Add($Word) }
     }
 
     # Inline per-entry work: this loop runs once per ledger entry, thousands of times.
@@ -5748,7 +5804,7 @@ function Get-AUAppUsage
             $Exe = ([string]$Entry.ExeName).Trim()
             if (-not $Exe) { $Exe = ([string]$Entry.ExeInfo).Trim() }
             elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath)) { $Exe = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Exe }
-            & $AddUnmatched $Exe $Entry.Facts $UsedSince
+            & $AddUnmatched $Exe $Entry.Facts $UsedSince ([string]$Entry.Role)
             if ($null -eq $Target) { continue }
             $Candidates = [Collections.Generic.List[string]]::new()
             foreach ($Candidate in @($Target.CandidateTargets)) { if (-not [string]::IsNullOrWhiteSpace([string]$Candidate)) { $Candidates.Add(([string]$Candidate).Trim()) } }
@@ -5769,7 +5825,7 @@ function Get-AUAppUsage
         $Names = @(Get-AUTargetAppNames $Target $Index)
         # A target that isn't installed (a rule whose app is absent, or an uninstalled retained target):
         # the exe may belong to an installed app that knows it, so it counts as unmatched (final review A2).
-        if ($Names.Count -eq 0 -and $RanSince) { & $AddUnmatched $Exe $Entry.Facts $UsedSince }
+        if ($Names.Count -eq 0 -and $RanSince) { & $AddUnmatched $Exe $Entry.Facts $UsedSince ([string]$Entry.Role) }
         foreach ($Name in $Names)
         {
             $State = $States[$Name]
@@ -5848,6 +5904,18 @@ function Get-AUAppUsage
                             $Folder = Get-AUOwnInstallFolder $App
                             if ($Folder -and $UnmatchedFolders.Contains($Folder)) { $Status = 'Ambiguous'; break }
                         }
+                    }
+                }
+                # Publisher guard (D53 c): an unmapped exe someone used, from the app's publisher and sharing a
+                # distinctive word with its DisplayName, may be the app under a new exe name.
+                if ($Status -ceq 'NotUsed' -and $UnmatchedWords.Count -gt 0 -and $null -ne $AppsByName[$Trimmed])
+                {
+                    foreach ($App in $AppsByName[$Trimmed])
+                    {
+                        $Words = $null
+                        if (-not $UnmatchedWords.TryGetValue((Get-AUNormalizedText ([string]$App.Publisher) -Kind Publisher), [ref]$Words)) { continue }
+                        foreach ($Word in @(Get-AUDistinctiveWords ([string]$App.DisplayName) ([string]$App.Publisher))) { if ($Words.Contains($Word)) { $Status = 'Ambiguous'; break } }
+                        if ($Status -ceq 'Ambiguous') { break }
                     }
                 }
             }
