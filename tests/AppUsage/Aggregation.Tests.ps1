@@ -894,6 +894,29 @@ Describe 'Get-AUKnownExes (F23)' {
         $entry = New-TestEntry @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe'; ExeName = $null; Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family }) }
         @((Get-AUKnownExes $apps @{} $null @($entry))['Contoso Notes']) | Should -Be @('contoso.notes_1.2.3.0_x64__8wekyb3d8bbwe')
     }
+
+    It 'lists a process in a Store package by its family and exe name, never its bare exe name (D53 a)' {
+        $family = 'Contoso.Notes_8wekyb3d8bbwe'
+        $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
+        $facts = New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = $null; LocationClass = $null; FactsVerified = $false; PackageFamily = $family }
+        $entry = New-TestEntry @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe!App!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'; Facts = $facts; Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family; MatchRuleId = 'ps-own-store'; RuleType = 'ownership' }) }
+        Get-AUExeKey $entry | Should -BeExactly 'contoso.notes_8wekyb3d8bbwe!runtimebroker.exe'
+        @((Get-AUKnownExes $apps @{} $null @($entry))['Contoso Notes']) | Should -Be @('contoso.notes_8wekyb3d8bbwe!runtimebroker.exe')
+        # A Win32 build keeps its bare exe name.
+        Get-AUExeKey (New-TestEntry @{ ExeInfo = '!!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'RuntimeBroker.exe'; Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = 'C:\Windows\System32\RuntimeBroker.exe' }) }) | Should -BeExactly 'runtimebroker.exe'
+    }
+
+    It 'keeps a Store app NotUsed when a Win32 build with the name of its package''s process ran unmatched (D30, D53 a)' {
+        $family = 'Contoso.Notes_8wekyb3d8bbwe'
+        $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
+        $before = $script:Watching.AddDays(-1)
+        $packaged = New-TestUsedEntry $before @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe!App!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'
+            Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = $null; LocationClass = $null; FactsVerified = $false; PackageFamily = $family })
+            Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family; MatchRuleId = 'ps-own-store'; RuleType = 'ownership' }) }
+        $win32 = New-TestUsedEntry $script:Today @{ ExeInfo = '!!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'
+            Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = 'C:\Windows\System32\RuntimeBroker.exe'; LocationClass = 'Windows' }); Target = (New-TestUnresolved); Role = 'Windows' }
+        (Invoke-TestAppUsage -Entries @($packaged, $win32) -Apps $apps)['Contoso Notes'].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
 }
 
 Describe 'ConvertTo-AUExeUsage (D30, D31, F25, F26)' {

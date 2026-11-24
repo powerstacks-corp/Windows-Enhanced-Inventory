@@ -665,6 +665,47 @@ Describe 'Invoke-AULedgerFold' {
         Invoke-AULedgerFold -Ledger $L
         $L.Entries.Count | Should -Be 3
     }
+
+    Context 'Packaged SRUM IDs (D53 a)' {
+        BeforeAll {
+            function New-TestStoreTarget([string]$Name, [string]$Family)
+            {
+                return (ConvertTo-AUStoredTarget ([pscustomobject]@{
+                            TargetPattern = $Name; TargetPublisher = 'Microsoft Corporation'; ResolvedAppName = $Name; ProductCode = $null; PackageFamily = $Family
+                            MatchSection = 'PowerStacks'; MatchRuleId = 'ps-own-store'; RuleType = 'ownership'; EvidenceUsed = 'Verified'; RetainedFrom = $null
+                        }))
+            }
+        }
+
+        It 'folds an aged-out msedgewebview2.exe build of an older MSTeams package into the newer package''s build with the same ps-own-store target' {
+            $Old = 'MSTeams_26288.2010.5326.3016_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/07:17:26:52!458403!'
+            $New = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+            $L = New-EmptyLedger
+            Invoke-Merge $L @((New-Row $script:Local $Old 1 0 10), (New-Row $script:Local $New 2 1 6))
+            foreach ($Exe in @($Old, $New)) { (Get-TestEntry $L $script:Local $Exe).StoredTarget = New-TestStoreTarget 'MSTeams' 'MSTeams_8wekyb3d8bbwe' }
+            Invoke-Merge $L @(New-Row $script:Local $New 2 1 6)
+            Invoke-AULedgerFold -Ledger $L
+            $L.Entries.Count | Should -Be 1
+            $E = Get-TestEntry $L $script:Local $New
+            $E.ExeName | Should -BeExactly 'msedgewebview2.exe'
+            $E.ArchivedFocus | Should -Be 10
+            $E.FocusTotal | Should -Be 16
+        }
+
+        It 'never folds RuntimeBroker.exe builds of two different packages' {
+            $Teams = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!runtimebroker07f4358a809ac99a64a67c1!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'
+            $Claude = 'Claude_6.6395.0.0_x64__pzs8sxrjxfjjc!runtimebroker07f4358a809ac99a64a67c1!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'
+            $L = New-EmptyLedger
+            Invoke-Merge $L @((New-Row $script:Local $Teams 1 0 10), (New-Row $script:Local $Claude 2 1 10), (New-Row $script:Local $script:Keeper 3 0 1))
+            Invoke-AgeOut $L
+            (Get-TestEntry $L $script:Local $Teams).StoredTarget = New-TestStoreTarget 'MSTeams' 'MSTeams_8wekyb3d8bbwe'
+            (Get-TestEntry $L $script:Local $Claude).StoredTarget = New-TestStoreTarget 'Claude' 'Claude_pzs8sxrjxfjjc'
+            Invoke-AULedgerFold -Ledger $L
+            $L.Entries.Count | Should -Be 3
+            (Get-TestEntry $L $script:Local $Teams).ExeName | Should -BeExactly 'runtimebroker.exe'
+            (Get-TestEntry $L $script:Local $Claude).ExeName | Should -BeExactly 'runtimebroker.exe'
+        }
+    }
 }
 
 Describe 'Ledger file access (D18)' {

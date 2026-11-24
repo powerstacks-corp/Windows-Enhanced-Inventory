@@ -1294,3 +1294,72 @@ Describe 'Packaged IDs end to end (D53 a)' {
         (Read-AULedger -Path $script:LedgerPath).Entries.ContainsKey("$($script:UserA)|$($script:TeamsInfo)") | Should -BeTrue
     }
 }
+
+Describe 'Packaged exe keys never collide with Win32 exe names (D30, D53 a)' {
+    BeforeEach {
+        Use-TestDevice
+        $script:CollectUWPInventory = $true
+        $Json = $script:OurJson.Replace('"identityRules":[', '"identityRules":[{"id":"ps-own-store","type":"ownership","source":"store"},')
+        $script:AppUsageMappingsEmbedded = ConvertTo-TestEmbedded $Json
+        $script:NotesFamily = 'Contoso.Notes_8wekyb3d8bbwe'
+        $script:NotesBroker = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe!App!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'
+        $script:Win32Broker = '!!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'
+    }
+
+    It 'reads NotUsed for a Store app whose mapped RuntimeBroker.exe did not run, while an unmapped Win32 RuntimeBroker.exe did' {
+        # The package's RuntimeBroker.exe last ran before WatchingSince ($script:Earlier).
+        $Old = $script:Earlier.AddDays(-1)
+        $Packaged = New-AULedgerEntry $script:UserA $script:NotesBroker
+        $Packaged.FirstSeen = $Old
+        $Packaged.LastRanTime = $Old
+        $Packaged.LastInteractiveRunTime = $Old
+        $Packaged.LastFocusOrInputTime = $Old
+        $Packaged.ArchivedFocus = [double]60
+        Save-TestLedger @($Packaged)
+        $Notes = New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $script:NotesFamily; UninstallString = $null; AppType = 'UWP'; RegPath = $null; InstallDate = $null }
+        $script:Discovery = New-TestDiscovery
+        $script:Discovery.Apps = @($script:Discovery.Apps) + @($Notes)
+        $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 101 30 $script:Recent $script:Win32Broker))
+
+        $Result = Invoke-AppUsage -RunId $script:Run
+        $Mapped = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:NotesBroker })
+        $Mapped.Count | Should -Be 1
+        $Mapped[0].ExeName | Should -BeExactly 'runtimebroker.exe'
+        $Mapped[0].MatchRuleId | Should -BeExactly 'ps-own-store'
+        $Unmapped = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:Win32Broker })
+        $Unmapped.Count | Should -Be 1
+        $Unmapped[0].MatchSection | Should -BeExactly 'None'
+        $Result.AppFields['Contoso Notes'].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+}
+
+Describe 'Get-AUEntryFacts for an ID that is not Win32 (D53 a, Ruling 4)' {
+    BeforeAll {
+        $script:FactsContext = [pscustomobject]@{ ResourcePaths = @{}; VolumeCache = @{}; ReadBudget = $null; MsiFileMap = @{}; ServiceBinaries = @{} }
+    }
+
+    It 'rebuilds an Other-kind packaged-form entry''s facts from its ExeInfo, not its stale stored facts, and reads no file' {
+        Mock Read-AUFile { throw 'must not be called' }
+        $Info = 'not a package!App!tool.exe!2026/01/01:00:00:00!1a!'
+        (ConvertFrom-AUExeInfo $Info).Kind | Should -BeExactly 'Other'
+        $Entry = New-AULedgerEntry $script:UserA $Info
+        $Entry.Facts = New-TestFacts '00:00:00!1a!' @{ RunPath = $null; FactsVerified = $false; PackageFamily = $null }
+        $Facts = Get-AUEntryFacts -Entry $Entry -Context $script:FactsContext
+        $Facts.ExeName | Should -BeExactly 'tool.exe'
+        $Facts.RunPath | Should -Be $null
+        $Facts.PackageFamily | Should -Be $null
+        $Facts.FactsVerified | Should -BeFalse
+        Should -Invoke Read-AUFile -Times 0
+    }
+
+    It 'rebuilds a Package-kind entry''s facts with its family' {
+        Mock Read-AUFile { throw 'must not be called' }
+        $Info = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $Entry = New-AULedgerEntry $script:UserA $Info
+        $Entry.Facts = New-TestFacts '13:11:35:07!45a984!' @{ RunPath = $null; FactsVerified = $false; PackageFamily = $null }
+        $Facts = Get-AUEntryFacts -Entry $Entry -Context $script:FactsContext
+        $Facts.ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $Facts.PackageFamily | Should -BeExactly 'MSTeams_8wekyb3d8bbwe'
+        Should -Invoke Read-AUFile -Times 0
+    }
+}

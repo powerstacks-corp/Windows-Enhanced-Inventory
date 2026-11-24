@@ -5158,11 +5158,17 @@ function Get-AUExeKey
 {
     <#
 .SYNOPSIS
-    Returns the lowercase name an entry's executable is known by: its ExeName (a process in a Store
-    or MSIX package has one too), or for a bare package name (no ExeName) its ExeInfo, the package
+    Returns the lowercase name an entry's executable is known by: its ExeName; for a process in a
+    Store or MSIX package (facts with a PackageFamily and no RunPath, as Test-AUMainExe tells them),
+    <PackageFamily>!<ExeName>; for a bare package name (no ExeName) its ExeInfo, the package
     identity.
+.DESCRIPTION
+    A package's processes include shared host executables, such as RuntimeBroker.exe, dllhost.exe,
+    and msedgewebview2.exe, that also run as unmatched Win32 builds all the time. Keyed with their
+    family, they match only the same package's processes, so an unmatched Win32 run never makes a
+    Store app Ambiguous (D30, D53). Get-AUAppUsage computes the same key inline.
 .PARAMETER Entry
-    The entry.
+    The entry, with its Facts.
 #>
     param (
         [pscustomobject]$Entry
@@ -5170,6 +5176,10 @@ function Get-AUExeKey
 
     $Name = ([string]$Entry.ExeName).Trim()
     if (-not $Name) { $Name = ([string]$Entry.ExeInfo).Trim() }
+    elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath))
+    {
+        $Name = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Name
+    }
     return $Name.ToLowerInvariant()
 }#endfunction
 
@@ -5403,10 +5413,10 @@ function Get-AUKnownExes
     components of the app's ProductCode; the exeName of each identity rule (customer and PowerStacks)
     whose target matches the app, as written in the rule, wildcards included; and the executables of
     entries matched to the app (Get-AUTargetAppNames). A process in a Store or MSIX package is known
-    by its exe name, and a bare package name by its ExeInfo (Get-AUExeKey). Ignored entries don't
-    count (F22): an exe an ignored entry names is left out of the first two sources as well (a
-    rule's wildcard exeName it matches too), unless an entry that isn't ignored is matched to the
-    app. An unresolved entry belongs to no app. An app with no known executable is
+    by <PackageFamily>!<exe name>, and a bare package name by its ExeInfo (Get-AUExeKey). Ignored
+    entries don't count (F22): an exe an ignored entry names is left out of the first two sources
+    as well (a rule's wildcard exeName it matches too), unless an entry that isn't ignored is
+    matched to the app. An unresolved entry belongs to no app. An app with no known executable is
     absent, so Get-AUAppUsage reports it NotCovered.
     Every value is a -like pattern: a rule's exeName as written (the validator checked it), and every
     other name escaped with ConvertTo-AUWildcardLiteral, because a file name may hold `, [, or ] and
@@ -5636,7 +5646,8 @@ function Get-AUAppUsage
         }
     }
 
-    # Exe names (ExeName, or ExeInfo for a package) of unmatched entries that ran since WatchingSince.
+    # Exe keys (as Get-AUExeKey: ExeName, PackageFamily!ExeName for a process in a package, or ExeInfo
+    # for a bare package name) of unmatched entries that ran since WatchingSince.
     # An app whose known exe ran unmatched (an unverified build, say) is Ambiguous, never NotUsed (D30).
     # An entry matched to a target that isn't installed counts as unmatched here.
     $UnmatchedRan = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5670,8 +5681,10 @@ function Get-AUAppUsage
         {
             # Unresolved (D30, D47): each surviving candidate that is installed may be Ambiguous.
             if (-not $RanSince) { continue }
+            # Get-AUExeKey, inline.
             $Exe = ([string]$Entry.ExeName).Trim()
             if (-not $Exe) { $Exe = ([string]$Entry.ExeInfo).Trim() }
+            elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath)) { $Exe = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Exe }
             & $AddUnmatched $Exe $Entry.Facts $UsedSince
             if ($null -eq $Target) { continue }
             $Candidates = [Collections.Generic.List[string]]::new()
@@ -5681,8 +5694,10 @@ function Get-AUAppUsage
             continue
         }
 
+        # Get-AUExeKey, inline.
         $Exe = ([string]$Entry.ExeName).Trim()
         if (-not $Exe) { $Exe = ([string]$Entry.ExeInfo).Trim() }
+        elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath)) { $Exe = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Exe }
         $IsService = ([string]$Entry.Role -ceq 'Service' -or ($null -ne $Entry.Facts -and $Entry.Facts.IsServiceBinary -eq $true))
         # Focus counts only for interactive users, as credited use does.
         $Focus = [double]0
@@ -11042,9 +11057,9 @@ function Get-AUEntryFacts
     (Find-AUExePath) is read with Get-AUExeFacts. Without a path, the stored facts are kept, and an
     entry with none gets the facts its ExeInfo alone gives (its exe name, or a package's family), so
     an entry missing from this run's SRUM read is still recalculated (D13). Unverified facts never
-    replace stored verified ones. A Package entry's facts come from its ExeInfo every run, never
-    from the ledger (its Get-AUExeFacts reads no file), so facts an earlier build stored for a
-    packaged ID it split as a path heal (D53).
+    replace stored verified ones. A Package or Other entry's facts come from its ExeInfo every run,
+    never from unverified stored facts (Get-AUExeFacts reads no file without a path), so facts an
+    earlier build stored for a packaged ID it split as a path heal (D53).
 .PARAMETER Entry
     The ledger entry.
 .PARAMETER ExeInfo
@@ -11071,7 +11086,7 @@ function Get-AUEntryFacts
     }
 
     if ($null -eq $ExeInfo) { $ExeInfo = ConvertFrom-AUExeInfo ([string]$Entry.ExeInfo) }
-    if ($ExeInfo.Kind -eq 'Package')
+    if ($ExeInfo.Kind -ne 'Win32')
     {
         return Get-AUExeFacts -Path $null -ExeInfo $ExeInfo -MsiFileMap $Context.MsiFileMap -ServiceBinaries $Context.ServiceBinaries -UserSid ([string]$Entry.UserSid) -ExeInfoText ([string]$Entry.ExeInfo) -ReadBudget $Context.ReadBudget
     }
