@@ -3406,7 +3406,10 @@ function Resolve-AUIdentity
     leaves one records MatchRuleId ps-resolve-<step> for a PowerStacks match. A customer match keeps
     the customer rule's ID and logs the step, so its stored target goes when the customer deletes the
     rule (D38, D41; ps-resolve-* IDs always exist, F11). When candidates with two or more DisplayNames
-    survive, the exe stays unresolved: MatchSection None, with CandidateTargets (F26). An identity
+    survive, the exe stays unresolved: MatchSection None, with CandidateTargets (F26). A tie from an
+    ownership folder rule doesn't end the search (D53 b): the later rules still get the exe, the
+    first that maps it wins, and only when none does is the exe unresolved, with the folder tie's
+    apps (and a later rule's tied apps) in CandidateTargets. An identity
     rule with no installed candidate still matches: TargetPattern is set and ResolvedAppName is $null.
     Verified facts come first; an unverified build may match on the current file's CompanyName and
     ProductName (EvidenceUsed CurrentFileAtPath), never on a version condition (D30).
@@ -3456,6 +3459,14 @@ function Resolve-AUIdentity
     $Hit = $null
     $Rule = $null
     $Section = $null
+    $Candidates = $null
+    $RuleId = $null
+    # A folder tie the D47 steps can't separate doesn't end the search (D53 b): the later rules still
+    # get the exe, and the tie's apps are reported only when none of them maps it.
+    $FolderTie = $null
+    $FolderTieRule = $null
+    $Tie = $null
+    $TieRule = $null
     foreach ($Pair in @(@('Customer', $Mappings.Mappings.customer), @('PowerStacks', $Mappings.Mappings.powerStacks)))
     {
         foreach ($Candidate in @($Pair[1].identityRules))
@@ -3473,44 +3484,68 @@ function Resolve-AUIdentity
                 if ($Candidate.source -ceq 'store' -and -not ([string]$Facts.PackageFamily).Trim()) { continue }
                 if ($Candidate.source -ceq 'folder' -and ($Evidence.Kind -ne 'Verified' -or $AppIndex.ByOwnFolder.Count -eq 0 -or -not ([string]$Facts.RunPath).Trim())) { continue }
             }
-            $Hit = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
-            if ($Hit) { $Rule = $Candidate; $Section = $Pair[0]; break }
+            $Found = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
+            if (-not $Found) { continue }
+
+            $Left = @($Found.Candidates)
+            $LeftId = [string]$Candidate.id
+            if ($Left.Count -gt 1)
+            {
+                $Narrowed = Select-AUCandidate $Facts $Evidence $Left
+                $Left = @($Narrowed.Candidates)
+                if ($Narrowed.Step)
+                {
+                    # A customer match keeps the customer rule's ID, so the stored target goes when the rule
+                    # does (D38, D41); ps-resolve-* IDs always exist (F11) and are only for PowerStacks matches.
+                    if ($Pair[0] -eq 'Customer') { Write-CMTraceLog -Message "App Usage: resolved $LeftId by $($Narrowed.Step)." -Component 'AppUsage' }
+                    else { $LeftId = 'ps-resolve-' + $Narrowed.Step }
+                }
+                $Names = [System.Collections.Generic.List[string]]::new()
+                $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($App in $Left) { if ($Seen.Add(([string]$App.DisplayName).Trim())) { $Names.Add(([string]$App.DisplayName).Trim()) } }
+                if ($Names.Count -gt 1)
+                {
+                    if ($Candidate.type -ceq 'ownership' -and $Candidate.source -ceq 'folder')
+                    {
+                        if ($null -eq $FolderTie) { $FolderTie = $Names; $FolderTieRule = $Candidate }
+                        continue
+                    }
+                    $Tie = $Names
+                    $TieRule = $Candidate
+                    break
+                }
+            }
+            $Hit = $Found; $Rule = $Candidate; $Section = $Pair[0]; $Candidates = $Left; $RuleId = $LeftId
+            break
         }
-        if ($Hit) { break }
+        if ($Hit -or $Tie) { break }
     }
-    if (-not $Hit) { return $Result }
+
+    if (-not $Hit)
+    {
+        if ($null -eq $Tie -and $null -eq $FolderTie) { return $Result }
+        # Unresolved: the folder tie's apps first, then those of a later rule's tie, so no app either
+        # rule could mean reads NotUsed because of this exe (D30).
+        $All = [System.Collections.Generic.List[string]]::new()
+        $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($List in @($FolderTie, $Tie)) { foreach ($Name in $List) { if ($null -ne $Name -and $Seen.Add($Name)) { $All.Add($Name) } } }
+        $TieFrom = $TieRule
+        if ($null -ne $FolderTieRule) { $TieFrom = $FolderTieRule }
+        # The package identity, and the Installer owner and run path of a verified build, are verified evidence.
+        $Result.EvidenceUsed = $Evidence.Kind
+        if ([string]$TieFrom.type -ceq 'ownership') { $Result.EvidenceUsed = 'Verified' }
+        $Result.CandidateTargets = $All.ToArray()
+        $Exe = $Facts.ExeName
+        if (-not $Exe) { $Exe = $Facts.PackageFamily }
+        Write-CMTraceLog -Message "App Usage: rule $($TieFrom.id) left $($All.Count) candidate apps for $Exe after the D47 steps; identity unresolved." -Component 'AppUsage'
+        return $Result
+    }
 
     $RuleType = [string]$Rule.type
     # The package identity, and the Installer owner and run path of a verified build, are verified evidence.
     $EvidenceUsed = $Evidence.Kind
     if ($RuleType -ceq 'ownership') { $EvidenceUsed = 'Verified' }
     $Result.EvidenceUsed = $EvidenceUsed
-
-    $RuleId = [string]$Rule.id
-    $Candidates = @($Hit.Candidates)
-    if ($Candidates.Count -gt 1)
-    {
-        $Narrowed = Select-AUCandidate $Facts $Evidence $Candidates
-        $Candidates = @($Narrowed.Candidates)
-        if ($Narrowed.Step)
-        {
-            # A customer match keeps the customer rule's ID, so the stored target goes when the rule
-            # does (D38, D41); ps-resolve-* IDs always exist (F11) and are only for PowerStacks matches.
-            if ($Section -eq 'Customer') { Write-CMTraceLog -Message "App Usage: resolved $RuleId by $($Narrowed.Step)." -Component 'AppUsage' }
-            else { $RuleId = 'ps-resolve-' + $Narrowed.Step }
-        }
-        $Names = [System.Collections.Generic.List[string]]::new()
-        $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($App in $Candidates) { if ($Seen.Add(([string]$App.DisplayName).Trim())) { $Names.Add(([string]$App.DisplayName).Trim()) } }
-        if ($Names.Count -gt 1)
-        {
-            $Result.CandidateTargets = $Names.ToArray()
-            $Exe = $Facts.ExeName
-            if (-not $Exe) { $Exe = $Facts.PackageFamily }
-            Write-CMTraceLog -Message "App Usage: rule $($Rule.id) left $($Names.Count) candidate apps for $Exe after the D47 steps; identity unresolved." -Component 'AppUsage'
-            return $Result
-        }
-    }
 
     $Chosen = $null
     if ($Candidates.Count -gt 0) { $Chosen = $Candidates[0] }

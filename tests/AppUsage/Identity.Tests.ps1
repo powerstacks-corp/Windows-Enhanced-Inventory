@@ -683,7 +683,7 @@ Describe 'ps-own-folder (D53 b)' {
 
     It 'never maps an unverified build by folder (Ruling 10)' {
         $facts = New-TestUnverifiedFacts 'Logitech, Inc.' 'Logi Options+ Agent' @{ ExeName = $script:LogiRun.ExeName; RunPath = $script:LogiRun.RunPath }
-        $r =Resolve-AUIdentity $facts $script:Folder @($script:Logi)
+        $r = Resolve-AUIdentity $facts $script:Folder @($script:Logi)
         $r.MatchSection | Should -BeExactly 'None'
         $r.MatchRuleId | Should -BeNullOrEmpty
     }
@@ -714,6 +714,50 @@ Describe 'ps-own-folder (D53 b)' {
         $r.MatchSection | Should -BeExactly 'PowerStacks'
         $r.MatchRuleId | Should -BeExactly 'ps-resolve-product'
         $r.ResolvedAppName | Should -BeExactly 'Python 3.14.3 (64-bit)'
+    }
+
+    Context 'A folder tie doesn''t end the search (D53 b)' {
+        BeforeAll {
+            $script:Office = 'C:\Program Files\Microsoft Office'
+            $script:OfficeApps = @(
+                (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+            )
+            $script:Word = @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office' }
+            $script:RuleWord = '{ "id": "ps-word-1", "type": "identity", "when": { "exeName": "WINWORD.EXE", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft 365 Apps for *", "publisher": "Microsoft Corporation" } }'
+        }
+
+        It 'lets a later rule map the exe when the D47 steps can''t separate the folder''s apps' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleOwnStore, $script:RuleOwnFolder, $script:RuleArp, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $script:OfficeApps
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-word-1'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft 365 Apps for enterprise - en-us'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+        }
+
+        It 'reports the folder tie''s apps, then a later rule''s tied apps, when no later rule maps the exe' {
+            # Visio and Project tie in the folder; the Word rule's two language entries record no folder and tie too.
+            $apps = @(
+                (New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Project - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation')
+                (New-TestApp 'Microsoft 365 Apps for enterprise - de-de' 'Microsoft Corporation')
+            )
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.EvidenceUsed | Should -BeExactly 'Verified'
+            @($r.CandidateTargets) | Should -Be @('Microsoft Visio - en-us', 'Microsoft Project - en-us', 'Microsoft 365 Apps for enterprise - en-us', 'Microsoft 365 Apps for enterprise - de-de')
+        }
+
+        It 'still lets a folder hit that resolves win before the later rules' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office }), (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation'))
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
+        }
     }
 }
 

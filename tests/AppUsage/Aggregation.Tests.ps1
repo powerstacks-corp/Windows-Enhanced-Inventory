@@ -484,14 +484,16 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         $script:Insiders = New-TestApp 'Microsoft Visual Studio Code - Insiders (User)' 'Microsoft Corporation' @{ Scope = $script:UserA; InstallLocation = 'C:\Users\a\AppData\Local\Programs\Microsoft VS Code Insiders\' }
 
         # An entry user A used today, matched and classified the way Invoke-AppUsage does it.
-        function New-TestRuleEntry([pscustomobject]$Facts, [object[]]$Apps, [pscustomobject]$Mappings = $script:Shipped)
+        function New-TestRuleEntry([pscustomobject]$Facts, [object[]]$Apps, [pscustomobject]$Mappings = $script:Shipped, [hashtable]$Values = @{})
         {
             $Identity = Resolve-AUIdentity -Facts $Facts -Mappings $Mappings -InstalledApps $Apps
             $Target = Resolve-AUTarget -Identity $Identity -StoredTarget $null -Mappings $Mappings
             $Classification = Get-AUClassification -Facts $Facts -Mappings $Mappings -MatchSection $Target.MatchSection
             $Role = Get-AURole -Facts $Facts -Target $Target -Classification $Classification -InstalledApps $Apps
             $Exe = [string]$Facts.ExeName
-            return New-TestUsedEntry $script:Today @{ ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; Facts = $Facts; FactsVerified = $Facts.FactsVerified; Target = $Target; Classification = $Classification; Role = $Role }
+            $Entry = @{ ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; Facts = $Facts; FactsVerified = $Facts.FactsVerified; Target = $Target; Classification = $Classification; Role = $Role }
+            foreach ($Key in $Values.Keys) { $Entry[$Key] = $Values[$Key] }
+            return New-TestUsedEntry $script:Today $Entry
         }
 
         function New-TestCodeFacts([string]$Exe, [string]$Folder, [string]$Product)
@@ -563,13 +565,37 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         (Get-TestRuleUsage @($word) $apps)['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'Used'
     }
 
-    It 'keeps Microsoft 365 Apps NotUsed when only OfficeClickToRun.exe ran as SYSTEM and sdxhelper.exe ran in the background from the Office folder (re-review)' {
+    It 'reports Microsoft 365 Apps RanNotUsed when only OfficeClickToRun.exe ran as SYSTEM and sdxhelper.exe, mapped by folder, ran in the background (re-review, D53 b)' {
         $c2r = 'C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe'
         $apps = @((New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft Office'; DisplayIcon = $c2r; UninstallString = ('"' + $c2r + '" scenario=install scenariosubtype=ARP sourcetype=None productstoremove=O365ProPlusRetail.16_en-us_x-none culture=en-us version.16=16.0') }))
-        $service = New-TestEntry @{ UserSid = $script:SystemSid; UserType = 'System'; ExeInfo = '!!officeclicktorun.exe!2026/11/01:00:00:00!0c2r!'; ExeName = 'officeclicktorun.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); LastRanTime = $script:Today; Facts = (New-TestFacts @{ ExeName = 'officeclicktorun.exe'; RunPath = $c2r; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office Click-to-Run (SxS)'; IsServiceBinary = $true }) }
-        $helper = New-TestEntry @{ ExeInfo = '!!sdxhelper.exe!2026/11/01:00:00:00!5d01!'; ExeName = 'sdxhelper.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); LastRanTime = $script:Today; LastInteractiveRunTime = $script:Today; Facts = (New-TestFacts @{ ExeName = 'sdxhelper.exe'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\sdxhelper.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office SdxHelper' }) }
+        $notUsed = @{ LastFocusOrInputTime = $null; FocusTotal = [double]0 }
+        $serviceFacts = New-TestFacts @{ ExeName = 'officeclicktorun.exe'; RunPath = $c2r; LocationClass = (Get-AULocationClass $c2r); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office Click-to-Run (SxS)'; IsServiceBinary = $true }
+        $service = New-TestRuleEntry $serviceFacts $apps -Values ($notUsed + @{ UserSid = $script:SystemSid; UserType = 'System'; LastInteractiveRunTime = $null })
+        $helperPath = 'C:\Program Files\Microsoft Office\root\Office16\sdxhelper.exe'
+        $helperFacts = New-TestFacts @{ ExeName = 'sdxhelper.exe'; RunPath = $helperPath; LocationClass = (Get-AULocationClass $helperPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office SdxHelper' }
+        $helper = New-TestRuleEntry $helperFacts $apps -Values $notUsed
+        # The shipped rules map sdxhelper.exe to Microsoft 365 Apps by its folder, as a helper.
+        $helper.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $helper.Role | Should -BeExactly 'Helper'
         $usage = Get-TestRuleUsage @($service, $helper) $apps
-        $usage['Microsoft 365 Apps for enterprise - en-us'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        $usage['Microsoft 365 Apps for enterprise - en-us'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+    }
+
+    It 'maps Word to Microsoft 365 Apps with Visio and Project Click-to-Run in the same install folder (D53 b)' {
+        $office = 'C:\Program Files\Microsoft Office'
+        $m365 = New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $visio = New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $project = New-TestApp 'Microsoft Project - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $wordPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = $wordPath; LocationClass = (Get-AULocationClass $wordPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.19029.20000'; ProductVersion = '16.0.19029.20000' }
+        foreach ($apps in @(@($m365, $visio), @($m365, $project), @($m365, $visio, $project)))
+        {
+            $word = New-TestRuleEntry $facts $apps
+            $word.Target.MatchRuleId | Should -BeExactly 'ps-m365apps-1' -Because ($apps.DisplayName -join ', ')
+            $word.Target.ResolvedAppName | Should -BeExactly $m365.DisplayName
+            $usage = Get-TestRuleUsage @($word) $apps
+            $usage[$m365.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
+        }
     }
 
     It 'still reports the review A sibling case Ambiguous: an Insiders build no rule matches, used from its install folder (re-review)' {
