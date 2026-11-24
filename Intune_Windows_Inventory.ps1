@@ -10164,6 +10164,10 @@ function New-AURunRows
     is at most MaxRowBytes. To rebuild a blob, take its pieces from every row ordered by RowIndex_d,
     then by column number. An empty blob has no pieces, so it has no columns, as in version 19;
     a run with no pieces at all is still one row.
+    Row 1 complete (D53 f): because InstalledApps fills first, row 1 has every InstalledApps piece
+    whenever they fit in it (at most 10, within MaxRowBytes), and later rows carry only ExeUsage
+    pieces. Only when InstalledApps alone doesn't fit does it continue into row 2. Send-AURunRows
+    sends row 1 last, so a report that takes a device's newest row normally gets the complete list.
     The same input gives byte-identical rows (F54). Returns an object[] of PSCustomObjects, even for
     one row: assign it directly, never wrap the call in @(). Throws when MainColumns isn't ordered,
     lacks the identity columns, or already has a run or piece column, when RunId isn't a GUID, or
@@ -10310,7 +10314,7 @@ function Get-AUOutboxFiles
 {
     <#
 .SYNOPSIS
-    Lists the rows waiting in a trusted outbox, oldest run first, then by RowIndex_d (F53).
+    Lists the rows waiting in a trusted outbox, oldest run first, then within a run rows 2 to N, then row 1 (F53, D53 f).
 .DESCRIPTION
     Only regular files named <RunId>-<RowIndex>.json and owned by SYSTEM or Administrators are
     listed; anything else (a link, a folder, a file with another owner or name) is logged and left
@@ -10364,7 +10368,8 @@ function Get-AUOutboxFiles
     {
         if (-not $RunTimes.ContainsKey($File.RunId) -or $File.WriteTime -lt $RunTimes[$File.RunId]) { $RunTimes[$File.RunId] = $File.WriteTime }
     }
-    $Sorted = @($Files | Sort-Object -Property @{ Expression = { $RunTimes[$_.RunId] } }, @{ Expression = { $_.RunId } }, @{ Expression = { $_.RowIndex } })
+    # Within a run, row 1 sorts after every other row (D53 f), so it's replayed last.
+    $Sorted = @($Files | Sort-Object -Property @{ Expression = { $RunTimes[$_.RunId] } }, @{ Expression = { $_.RunId } }, @{ Expression = { if ($_.RowIndex -eq 1) { [int]::MaxValue } else { $_.RowIndex } } })
     return , $Sorted
 }#endfunction
 
@@ -10704,7 +10709,9 @@ function Send-AUOutbox
 .DESCRIPTION
     Runs before this run's rows are built, so arrival order keeps run order, and row 1's
     AppUsageCollectionStatus_s reflects the flush: PendingRows is $true when rows still wait
-    afterward. The outbox first keeps only the MaxRuns most recent runs. A saved row that isn't
+    afterward. The rows go in Get-AUOutboxFiles' order: oldest run first, and within a run rows 2
+    to N, then row 1 (D53 f), the order Send-AURunRows sends them live, so a replayed run's newest
+    row is normally row 1. The outbox first keeps only the MaxRuns most recent runs. A saved row that isn't
     valid (Read-AUOutboxRow) is deleted unsent, and one that can't be read is kept; either way the
     drain stops there for this run, so a newer run's rows are never sent before an older run's.
     Each saved row gets one attempt with no backoff (Invoke-AUSend -SingleAttempt), so the drain
@@ -10818,9 +10825,11 @@ function Send-AURunRows
 .SYNOPSIS
     Sends this run's rows, each in its own call, and saves the rows that aren't sent to the outbox (D44, F51).
 .DESCRIPTION
-    Each row's body is ConvertTo-AURowBody's, the bytes New-AURunRows measured. RetryBudget is the
+    Each row's body is ConvertTo-AURowBody's, the bytes New-AURunRows measured. A split run sends
+    rows 2 to N in order, then row 1 (D53 f), so its newest row is normally row 1; one row is sent
+    as it is. Every row is checked for the run columns before any send. RetryBudget is the
     one Send-AUOutbox used (F51): a send that still fails after the sender's own retry spends one
-    unit, and once it's 0 every remaining row goes straight to the outbox without a send. A row
+    unit, and once it's 0 every remaining row, row 1 included, goes straight to the outbox without a send. A row
     over MaxRowBytes is never sent or saved (New-AURunRows never builds one).
     When every row was sent, the outbox rows of older runs are deleted: this newer complete run
     supersedes them (D44). The outbox then keeps only the MaxRuns most recent runs. A missing
@@ -10868,9 +10877,18 @@ function Send-AURunRows
     $Result = [pscustomobject]@{ Sent = 0; Pending = 0; Saved = 0; SentBytes = 0; OutboxSkipped = $false }
     $Unsent = New-Object System.Collections.Generic.List[object]
     $RunId = $null
+    # D53 f: rows 2 to N go first, in order, then row 1, so a split run's newest row is normally row
+    # 1, the one with every device column and, when it fits, the complete InstalledApps list.
+    $Ordered = New-Object System.Collections.Generic.List[object]
+    $RowOne = New-Object System.Collections.Generic.List[object]
     foreach ($Row in @($Rows))
     {
         if ($null -eq $Row -or $null -eq $Row.PSObject.Properties[$RunIdColumn] -or $null -eq $Row.PSObject.Properties[$IndexColumn]) { throw "Every row needs $RunIdColumn and $IndexColumn; pass New-AURunRows' result as it is." }
+        if ([int]$Row.$IndexColumn -eq 1) { $RowOne.Add($Row) } else { $Ordered.Add($Row) }
+    }
+    $Ordered.AddRange($RowOne)
+    foreach ($Row in $Ordered)
+    {
         $RunId = ([guid]"$($Row.$RunIdColumn)").ToString()
         $Index = [int]$Row.$IndexColumn
         $Body = ConvertTo-AURowBody -Row $Row -LogAPIMode $LogAPIMode
