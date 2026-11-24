@@ -4070,13 +4070,13 @@ function Get-AUInstallStatus
 {
     <#
 .SYNOPSIS
-    Returns an executable entry's install status: Installed, NotInstalled, Unknown, or Unmatched (D7, D17).
+    Returns an executable entry's install status: Installed, NotInstalled, Unknown, or Unmapped (D7, D17).
 .DESCRIPTION
-    Unmatched only when there's no target (MatchSection None). The target's scope is Machine plus the
+    Unmapped only when there's no target (MatchSection None). The target's scope is Machine plus the
     entry's user (F30). Installed when an installed app in that scope matches the target: its
     DisplayName and Publisher match TargetPattern and TargetPublisher, or its ProductCode or
     PackageFamily equals the target's, so an updated app still counts. An ownership or arpCompare
-    target holds the exact DisplayName it was matched to, so for those an app also counts when its
+    target holds the exact DisplayName it was mapped to, so for those an app also counts when its
     normalized DisplayName and Publisher (Get-AUNormalizedText, the arpCompare comparison) equal the
     target's ResolvedAppName and publisher: an update that renames the entry, Contoso Alpha 1.0 to
     Contoso Alpha 1.1, still counts. An app with no scope counts as in scope. Otherwise NotInstalled
@@ -4105,7 +4105,7 @@ function Get-AUInstallStatus
         [pscustomobject]$AppIndex
     )
 
-    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmatched' }
+    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmapped' }
     $Sid = ([string]$UserSid).Trim()
     $Keys = Get-AUTargetKeys $Target
     if ($null -eq $AppIndex) { $AppIndex = New-AUAppIndex $InstalledApps }
@@ -4191,14 +4191,14 @@ function Get-AURole
 {
     <#
 .SYNOPSIS
-    Returns an executable's role: Installer, the classification role, Service, CLI, App, Helper, or Unmatched.
+    Returns an executable's role: Installer, the classification role, Service, CLI, App, Helper, or Unmapped.
 .DESCRIPTION
     The first that applies, in order: Installer when it ran from a Temp, Download, or ManagementCache
     location; the classification rule's role; Service for a service binary; CLI for the console
-    subsystem; App for a matched executable that is its target's main executable (Test-AUMainExe,
-    F19; a matched Store or MSIX package always is); Helper for any other matched executable; else Unmatched. Matched means the target's
+    subsystem; App for a mapped executable that is its target's main executable (Test-AUMainExe,
+    F19; a mapped Store or MSIX package always is); Helper for any other mapped executable; else Unmapped. Mapped means the target's
     MatchSection is Customer, PowerStacks, or Retained, so a retained target is still App or Helper
-    (D17, F20). A matched executable whose subsystem isn't known (a Store package, or a file that's
+    (D17, F20). A mapped executable whose subsystem isn't known (a Store package, or a file that's
     gone) is treated as GUI, so it stays App or Helper. There's no System role, and the user type
     isn't an input (D32, F21).
 .PARAMETER Facts
@@ -4224,7 +4224,7 @@ function Get-AURole
     if ($null -ne $Classification -and -not [string]::IsNullOrWhiteSpace([string]$Classification.RuleRole)) { return [string]$Classification.RuleRole }
     if ($Facts.IsServiceBinary -eq $true) { return 'Service' }
     if ([string]::Equals([string]$Facts.Subsystem, 'Console', [StringComparison]::OrdinalIgnoreCase)) { return 'CLI' }
-    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmatched' }
+    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmapped' }
     if (Test-AUMainExe $Facts $Target $InstalledApps $AppIndex) { return 'App' }
     return 'Helper'
 }#endfunction
@@ -5417,7 +5417,7 @@ function Get-AUKnownExes
     entries don't count (F22): an exe an ignored entry names is left out of the first two sources
     as well (a rule's wildcard exeName it matches too), unless an entry that isn't ignored is
     matched to the app. An unresolved entry belongs to no app. An app with no known executable is
-    absent, so Get-AUAppUsage reports it NotCovered.
+    absent, so Get-AUAppUsage reports it NoExeMapped.
     Every value is a -like pattern: a rule's exeName as written (the validator checked it), and every
     other name escaped with ConvertTo-AUWildcardLiteral, because a file name may hold `, [, or ] and
     must match only itself.
@@ -5512,8 +5512,8 @@ function Get-AUKnownExes
     }
 
     # An exe an ignore rule matched isn't app use, so it isn't a known exe of any app from Windows
-    # Installer or a rule either (F22): an app whose only known exe is ignored is NotCovered, not NotUsed.
-    # A rule's wildcard exeName that an ignored exe matches goes too, which errs toward NotCovered.
+    # Installer or a rule either (F22): an app whose only known exe is ignored is NoExeMapped, not NotUsed.
+    # A rule's wildcard exeName that an ignored exe matches goes too, which errs toward NoExeMapped.
     $Ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Entry in @($Entries))
     {
@@ -5563,22 +5563,22 @@ function Get-AUAppUsage
     One value per de-duplicated inventory entry (its AppName), combined across every user on the
     device (D19). Each value holds AppLastUsedDate (the latest credited use by any user),
     AppUsageStatus, AppLastRanDate (the latest run of any kind), AppInFocusSeconds (total focus, whole
-    seconds, interactive users only), AppUsersWithUse (how many users had credited use), AppMatchedExeCount (how many of the
-    app's executables were seen), and AppRunsAsService (a matched executable is a service binary or
+    seconds, interactive users only), AppUsersWithUse (how many users had credited use), AppMappedExeCount (how many of the
+    app's executables were seen), and AppRunsAsService (a mapped executable is a service binary or
     has the Service role). Dates are UTC text from Format-AUDate. No user identity (D31).
     An entry belongs to the apps Get-AUTargetAppNames gives for its target. Use comes only from
     Get-AUDerivedUse (F5), so SYSTEM and service accounts never give credited use. Ignored entries
     are left out (F22).
-    AppUsageStatus, first that applies (D32): Used (a matched exe has credited use since
-    WatchingSince), RanNotUsed (a matched exe ran since then), Ambiguous (an unresolved exe with this
+    AppUsageStatus, first that applies (D32): Used (a mapped exe has credited use since
+    WatchingSince), RanNotUsed (a mapped exe ran since then), Ambiguous (an unresolved exe with this
     app among its CandidateTargets ran since then, or, for an app that would otherwise be NotUsed, an
-    unmatched exe ran since then whose name is one of the app's known or matched exes, a wildcard known
-    exe compared with -like (D30), or an unmatched exe with credited use since then whose RunPath is
+    unmapped exe ran since then whose name is one of the app's known or mapped exes, a wildcard known
+    exe compared with -like (D30), or an unmapped exe with credited use since then whose RunPath is
     inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root), as for a
     sibling under a target pattern that matches several apps), NotUsed
-    (the app has known exes, or matched exes, and none ran, matched or not), NotCovered (none known).
-    An exe matched to a target that no installed app is counts as unmatched here, so a rule whose
-    target isn't installed never makes another app NotUsed. An exe matched to another installed app
+    (the app has known exes, or mapped exes, and none ran, mapped or not), NoExeMapped (none known).
+    An exe mapped to a target that no installed app is counts as unmapped here, so a rule whose
+    target isn't installed never makes another app NotUsed. An exe mapped to another installed app
     never makes this app Ambiguous. It's blank ($null) unless CollectionOk is true,
     WatchingSince is known, and every scope holding the app in Apps (a blank Scope is Machine) is Read
     in ScopeRead, so missing coverage is never NotUsed. When CollectionOk is false, every field is
@@ -5623,7 +5623,7 @@ function Get-AUAppUsage
     {
         foreach ($Name in @($Result.Keys))
         {
-            $Result[$Name] = [pscustomobject][ordered]@{ AppLastUsedDate = $null; AppUsageStatus = $null; AppLastRanDate = $null; AppInFocusSeconds = $null; AppUsersWithUse = $null; AppMatchedExeCount = $null; AppRunsAsService = $null }
+            $Result[$Name] = [pscustomobject][ordered]@{ AppLastUsedDate = $null; AppUsageStatus = $null; AppLastRanDate = $null; AppInFocusSeconds = $null; AppUsersWithUse = $null; AppMappedExeCount = $null; AppRunsAsService = $null }
         }
         return $Result
     }
@@ -5788,7 +5788,7 @@ function Get-AUAppUsage
                     }
                 }
             }
-            else { $Status = 'NotCovered' }
+            else { $Status = 'NoExeMapped' }
         }
         $Result[$Name] = [pscustomobject][ordered]@{
             AppLastUsedDate    = ConvertTo-AUOutputDate $State.LastUsed
@@ -5796,7 +5796,7 @@ function Get-AUAppUsage
             AppLastRanDate     = ConvertTo-AUOutputDate $State.LastRan
             AppInFocusSeconds  = [long][Math]::Round($State.Focus)
             AppUsersWithUse    = $State.Users.Count
-            AppMatchedExeCount = $State.Exes.Count
+            AppMappedExeCount  = $State.Exes.Count
             AppRunsAsService   = $State.Service
         }
     }
@@ -5880,16 +5880,16 @@ function ConvertTo-AUExeUsage
 .SYNOPSIS
     Returns the per-executable output: one entry per exe build and target, users combined (D31).
 .DESCRIPTION
-    Every entry is kept: matched or unmatched, Retained, NotInstalled, and ignored (with the ignore
+    Every entry is kept: mapped or unmapped, Retained, NotInstalled, and ignored (with the ignore
     rule's ID in ClassificationRuleId, F22). Fields, in order: ExeInfo, ExeName, RunPath,
     LocationClass, FileDescription, FileProductName, FileCompanyName, FileVersion, ProductVersion
     (verified facts only; blank otherwise), FactsVerified, EvidenceCompanyName, EvidenceProductName,
     EvidenceSource (CurrentFileAtPath; present only for an unverified build with current-file
     evidence, D30), Subsystem, Role, ClassificationRuleId, ResolvedAppName, TargetPattern, Publisher
-    (the target's publisher pattern), ProductCode (or the package family), MatchSection, MatchRuleId,
+    (the target's publisher pattern), ProductCode (or the package family), MappingSection, MappingRuleId,
     InstallStatus, FirstSeen, LastUsedTime, LastRanTime, InFocusSeconds, UsersWithUse,
     RanAsSystemOnly, and last CandidateTargets (only when two or more candidates survived D47, F26).
-    Across users (F25), InstallStatus is Unmatched when there's no target, else Installed if any
+    Across users (F25), InstallStatus is Unmapped when there's no target, else Installed if any
     user's is, else Unknown if any is (or is missing), else NotInstalled. FirstSeen is the earliest,
     LastUsedTime (Get-AUDerivedUse, F5) and LastRanTime the latest, InFocusSeconds the interactive
     users' total in whole seconds, UsersWithUse the users (non-blank SIDs) with credited use, and
@@ -5929,7 +5929,7 @@ function ConvertTo-AUExeUsage
             if (-not $RuleId) { $RuleId = $null }
         }
 
-        $Status = 'Unmatched'
+        $Status = 'Unmapped'
         $Candidates = $null
         if ($Group.Matched)
         {
@@ -5990,8 +5990,8 @@ function ConvertTo-AUExeUsage
             TargetPattern        = $(if ($Matched -and $null -ne $Target.TargetPattern) { [string]$Target.TargetPattern } else { $null })
             Publisher            = $(if ($Matched -and $null -ne $Target.TargetPublisher) { [string]$Target.TargetPublisher } else { $null })
             ProductCode          = $(if ($Matched -and $Target.ProductCode) { [string]$Target.ProductCode } elseif ($Matched -and $Target.PackageFamily) { [string]$Target.PackageFamily } else { $null })
-            MatchSection         = $(if ($Matched) { [string]$Target.MatchSection } else { 'None' })
-            MatchRuleId          = $(if ($Matched -and $Target.MatchRuleId) { [string]$Target.MatchRuleId } else { $null })
+            MappingSection       = $(if ($Matched) { [string]$Target.MatchSection } else { 'None' })
+            MappingRuleId        = $(if ($Matched -and $Target.MatchRuleId) { [string]$Target.MatchRuleId } else { $null })
             InstallStatus        = $Status
         }
         $Out['FirstSeen'] = ConvertTo-AUOutputDate $FirstSeen
@@ -6013,7 +6013,7 @@ function Get-AUUnmatchedExeCount
     Returns UnmatchedExeCount_d: how many per-executable entries have no target, leaving out ignored ones (F22).
 .DESCRIPTION
     Counts at the ConvertTo-AUExeUsage grain (exe build and target, users combined), so it equals the
-    number of Unmatched entries in that output whose representative isn't ignored.
+    number of Unmapped entries in that output whose representative isn't ignored.
 .PARAMETER Entries
     The entries, with this run's Target and Classification.
 #>
@@ -11638,7 +11638,7 @@ function Invoke-AppUsage
                          or App Usage didn't run; then the inventory uses its own read (D36).
       AppFields          Hashtable keyed by AppName (ignoring case) of the usage fields for each
                          InventoryApps entry (Get-AUAppUsage: AppLastUsedDate, AppUsageStatus,
-                         AppLastRanDate, AppInFocusSeconds, AppUsersWithUse, AppMatchedExeCount,
+                         AppLastRanDate, AppInFocusSeconds, AppUsersWithUse, AppMappedExeCount,
                          AppRunsAsService), or $null whenever InventoryApps is $null.
       ExeEntries         The ExeUsage blob entries (ConvertTo-AUExeUsage), or $null.
       UnmatchedExeCount  UnmatchedExeCount_d (Get-AUUnmatchedExeCount), or $null.
@@ -11746,7 +11746,7 @@ function Invoke-AppUsage
         if ($null -ne $Result.ExeEntries) { $Exes = @($Result.ExeEntries).Count }
         $AppCount = 'none'
         if ($null -ne $Result.InventoryApps) { $AppCount = @($Result.InventoryApps).Count }
-        Write-CMTraceLog -Message "App Usage: run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmatched." -Component 'AppUsage'
+        Write-CMTraceLog -Message "App Usage: run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmapped." -Component 'AppUsage'
         return $Result
     }
     catch
@@ -11767,7 +11767,7 @@ function Invoke-AppUsage
 # on; with it off, that section runs exactly version 19's code and calls none of them.
 
 # The usage fields on each installed-app entry, in the spec's order (Get-AUAppUsage).
-$script:AUAppFieldNames = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMatchedExeCount', 'AppRunsAsService')
+$script:AUAppFieldNames = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMappedExeCount', 'AppRunsAsService')
 
 function New-AUFailedResult
 {

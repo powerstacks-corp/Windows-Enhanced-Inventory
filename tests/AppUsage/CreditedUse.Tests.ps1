@@ -91,7 +91,7 @@ Describe 'Get-AUDerivedUse' {
     }
 
     It 'dates a non-CLI entry by its focus or input time, not its interactive run' {
-        foreach ($Role in @('App', 'Helper', 'Service', 'Installer', 'Windows', 'Unmatched'))
+        foreach ($Role in @('App', 'Helper', 'Service', 'Installer', 'Windows', 'Unmapped'))
         {
             $Use = Get-AUDerivedUse -Entry (New-TestEntry) -Role $Role -UserType 'Domain'
             $Use.HasCreditedUse | Should -BeTrue -Because $Role

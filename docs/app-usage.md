@@ -63,7 +63,7 @@ SRUM keeps only about 30 to 60 days of usage, so the script keeps its own histor
 - Only SYSTEM and administrators can read or change the file, because it holds every user's activity on the device. Standard users can't open it.
 - The script writes a new copy of the file to disk and then swaps it in, so a run that stops partway, or a power loss, leaves the earlier file in place.
 - If the file can't be read, the script never overwrites it. It renames the file to `AppUsage_<Serial>.corrupt-<yyyyMMddHHmmss>.json`, with the time in UTC, starts a new history from what SRUM still holds, and reports `LedgerReset`. The renamed copy can also be read only by SYSTEM and administrators.
-- An app update brings a new build of its executable. Once SRUM holds no usage of the old build, the script combines the old build's history into a newer build of the same app for the same user. It combines builds only when both are matched to the same app, or, for unmatched builds, when the script verified both builds and they have the same company and product names. Executables that only share a file name, such as two `setup.exe` files from different publishers, are never combined.
+- An app update brings a new build of its executable. Once SRUM holds no usage of the old build, the script combines the old build's history into a newer build of the same app for the same user. It combines builds only when both are mapped to the same app, or, for unmapped builds, when the script verified both builds and they have the same company and product names. Executables that only share a file name, such as two `setup.exe` files from different publishers, are never combined.
 
 ### The Work Folder
 
@@ -111,7 +111,7 @@ The App Inventory data keeps one entry for each DisplayName, with the newest ver
 | `AppLastRanDate` | The latest run of any kind, by any account, including background runs. Same format. |
 | `AppInFocusSeconds` | Total focus time under people's accounts, in whole seconds. Focus under SYSTEM or a service account isn't counted. |
 | `AppUsersWithUse` | How many users used the app. A count, not names. |
-| `AppMatchedExeCount` | How many of the app's executables App Usage has seen. |
+| `AppMappedExeCount` | How many of the app's executables App Usage has seen. |
 | `AppRunsAsService` | `true` when one of the app's executables is the program of a Windows service, or has the `Service` role. Don't treat these apps as unused only because nobody focused them. |
 
 When App Usage is off, or fails on a run, these fields are blank. An executable that an ignore rule matches doesn't count toward any of them.
@@ -124,16 +124,16 @@ When App Usage is off, or fails on a run, these fields are blank. An executable 
 |---|---|
 | `Used` | Someone used one of the app's executables since the device's watching-since date, the earliest usage App Usage has for the device. |
 | `RanNotUsed` | One of the app's executables ran since then, but nobody used it: for example, it ran only in the background or only under SYSTEM. Not a reclamation candidate on its own. |
-| `Ambiguous` | Nothing is credited to the app, but an executable that might be the app's ran: one that could belong to it or to another app (see [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps)), an unmatched executable with the name of one of the app's known executables, for example a build the script couldn't verify, or an unmatched executable that someone used (not only a background or SYSTEM run) from inside the app's install folder, its `InstallLocation`. A shared folder such as `C:\Program Files` never counts as an app's install folder. An executable matched to an app that isn't installed counts as unmatched here. Not a reclamation candidate. |
-| `NotUsed` | App Usage knows the app's executables, and none of them ran since the watching-since date, whether matched to the app or not. The only value that marks a reclamation candidate. |
-| `NotCovered` | App Usage knows no executable for the app, so it can't measure its use. |
+| `Ambiguous` | Nothing is credited to the app, but an executable that might be the app's ran: one that could belong to it or to another app (see [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps)), an unmapped executable with the name of one of the app's known executables, for example a build the script couldn't verify, or an unmapped executable that someone used (not only a background or SYSTEM run) from inside the app's install folder, its `InstallLocation`. A Store or MSIX app's known executables are the ones in its package, so an unmapped executable outside the package that only shares a file name with one of them, such as `msedgewebview2.exe`, doesn't make the app `Ambiguous`. A shared folder such as `C:\Program Files` never counts as an app's install folder. An executable mapped to an app that isn't installed counts as unmapped here. Not a reclamation candidate. |
+| `NotUsed` | App Usage knows the app's executables, and none of them ran since the watching-since date, whether mapped to the app or not. The only value that marks a reclamation candidate. |
+| `NoExeMapped` | No executable is mapped to the app: App Usage knows no executable for it, so it can't measure its use. |
 | Blank | App Usage didn't run or failed on this run, the watching-since date isn't known yet, or the script couldn't read every place the app is installed (the device's apps, or a user's apps). Blank never means `NotUsed`. |
 
-App Usage knows an app's executables when Windows Installer lists them as part of the app, when an identity rule whose target matches the app names them in `when.exeName` (a pattern such as `contoso*.exe` covers every name it matches), or when it has seen one of them run and matched it to the app. An executable that an ignore rule matches isn't one of the app's known executables, so an app whose only known executable is ignored is `NotCovered`. An executable matched to a different app doesn't count as a run of this one.
+App Usage knows an app's executables when Windows Installer lists them as part of the app, when an identity rule whose target matches the app names them in `when.exeName` (a pattern such as `contoso*.exe` covers every name it matches), or when it has seen one of them run and mapped it to the app. An executable that an ignore rule matches isn't one of the app's known executables, so an app whose only known executable is ignored is `NoExeMapped`. An executable mapped to a different app doesn't count as a run of this one.
 
 ### Executable Usage
 
-App Usage also sends one entry for each executable build it has seen and each app the build is matched to, with every user combined. Every executable is listed: matched or unmatched, installed or not, and the ones ignore rules match.
+App Usage also sends one entry for each executable build it has seen and each app the build is mapped to, with every user combined. Every executable is listed: mapped or unmapped, installed or not, and the ones ignore rules match.
 
 | Field | Meaning |
 |---|---|
@@ -143,15 +143,15 @@ App Usage also sends one entry for each executable build it has seen and each ap
 | `LocationClass` | The kind of folder it ran from: `Windows`, `ProgramFiles`, `UserProfile`, `Temp`, `Download`, `ManagementCache`, or `Other`. |
 | `FileDescription`, `FileProductName`, `FileCompanyName`, `FileVersion`, `ProductVersion` | The build's file details. Only when the script verified the build (`FactsVerified` is `true`); blank otherwise. |
 | `FactsVerified` | `true` when the file on disk is the build that ran. A file outside the Windows and Program Files folders counts only when SYSTEM, Administrators, TrustedInstaller, or the user who ran it owns the file, so one user can't plant a file that gives another user's executable its details. |
-| `EvidenceCompanyName`, `EvidenceProductName`, `EvidenceSource` | For a build the script couldn't verify: the company and product names of the file now at the same path, with `EvidenceSource` set to `CurrentFileAtPath`. They can match the executable to an app, but they aren't the build's own details. Blank for a verified build, and blank when the file is outside the Windows and Program Files folders and its owner isn't one of those listed for `FactsVerified`. |
+| `EvidenceCompanyName`, `EvidenceProductName`, `EvidenceSource` | For a build the script couldn't verify: the company and product names of the file now at the same path, with `EvidenceSource` set to `CurrentFileAtPath`. They can map the executable to an app, but they aren't the build's own details. Blank for a verified build, and blank when the file is outside the Windows and Program Files folders and its owner isn't one of those listed for `FactsVerified`. |
 | `Subsystem` | Whether it's a console (command-line) or graphical program, when the script could tell. |
 | `Role` | The kind of executable it is. See [Role](#role). |
 | `ClassificationRuleId` | The ID of the ignore rule that matched it, or else of the classification rule that set its role. Blank when neither did. |
-| `ResolvedAppName` | The DisplayName of the installed app it's matched to, or of the app it was last matched to when that app is no longer installed. |
-| `TargetPattern`, `Publisher` | The name and publisher patterns of the target it's matched to. |
+| `ResolvedAppName` | The DisplayName of the installed app it's mapped to, or of the app it was last mapped to when that app is no longer installed. |
+| `TargetPattern`, `Publisher` | The name and publisher patterns of the target it's mapped to. |
 | `ProductCode` | The target app's Windows Installer product code, or its package family for a Store or MSIX app. |
-| `MatchSection` | `Customer` (one of your rules), `PowerStacks`, `Retained` (a target saved from an earlier run), or `None`. |
-| `MatchRuleId` | The ID of the rule that matched it. |
+| `MappingSection` | `Customer` (one of your rules), `PowerStacks`, `Retained` (a target saved from an earlier run), or `None` (unmapped). |
+| `MappingRuleId` | The ID of the rule that mapped it. Blank when it's unmapped. |
 | `InstallStatus` | Whether the target app is installed. See [Install Status](#install-status). With several users, it's `Installed` when the app is installed for any of them, else `Unknown` when any of them is unknown, else `NotInstalled`. |
 | `FirstSeen` | The first time App Usage saw the build run, in UTC. |
 | `LastUsedTime` | The latest use by any user, in UTC. |
@@ -159,7 +159,7 @@ App Usage also sends one entry for each executable build it has seen and each ap
 | `InFocusSeconds` | Total focus time under people's accounts, in whole seconds. Focus under SYSTEM or a service account isn't counted. |
 | `UsersWithUse` | How many users used it. A count, not names. |
 | `RanAsSystemOnly` | `true` when it ran, and every run was under SYSTEM or a service account. |
-| `CandidateTargets` | Only for an executable left unmatched with two or more candidate apps: the DisplayNames of those apps. Absent otherwise. |
+| `CandidateTargets` | Only for an executable left unmapped with two or more candidate apps: the DisplayNames of those apps. Absent otherwise. |
 
 ### How the Data Is Sent
 
@@ -207,7 +207,7 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 | `AppUsageScriptVersion_s` | The leading number of the script version, for example `20`. |
 | `MappingsVersion_s` | The version of the PowerStacks mapping rules built into the script. Blank when App Usage skipped before it loaded them. |
 | `CustomerMappingsHash_s` | The SHA-256 of the customer mapping file the run used. Blank when there's no file or it's invalid. |
-| `UnmatchedExeCount_d` | How many executables no rule matched. Executables that ignore rules match aren't counted. |
+| `UnmatchedExeCount_d` | How many executables are unmapped. Executables that ignore rules match aren't counted. |
 | `ProfilesFound_d`, `ProfilesRead_d` | How many profiles Windows lists, and how many the script read. The difference is the coverage gap. |
 | `AppUsageCollectionStatus_s` | `OK`, or what went wrong. See [Collection Status](#collection-status). |
 
@@ -235,7 +235,7 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 | `DiscoveryFailed` | The all-profile app read was incomplete, so the App Inventory used the earlier read: the device's apps and the signed-in user's apps. |
 | `ProfileUnread:<count>` | How many profiles couldn't be read. Their apps are never `NotInstalled`. |
 | `HiveUnloadFailed:<count>` | How many copied user hives were still loaded at the end of the run, under `HKEY_USERS\AU_<SID>`. They hold copies, not the users' own hives. The next run that reads that user unloads it first; restarting the device also unloads it. |
-| `MsiFileMapFailed` | The Windows Installer component records couldn't be read, so they didn't help match executables to apps. |
+| `MsiFileMapFailed` | The Windows Installer component records couldn't be read, so they didn't help map executables to apps. |
 | `InvalidCustomerMappings` | The customer mapping file isn't valid, so it was ignored this run. With `:TooLarge`, it's over 1 MB. With `:UnsafePath` or `:ReparsePoint`, its path was refused. |
 | `PendingRows` | Rows from an earlier run are still waiting to be sent. See [Rows That Fail to Send](#rows-that-fail-to-send). |
 | `OutboxSkipped` | The folder for unsent rows couldn't be used this run: something held its lock for 60 seconds, the folder couldn't be read, or it isn't the protected folder the script creates. This run's rows were still sent, but any that failed may be lost. See [Rows That Fail to Send](#rows-that-fail-to-send). |
@@ -275,17 +275,17 @@ Your rules always win. For each executable, the script tries, in this order:
 1. A target that one of your rules matched on an earlier run, if that rule still exists.
 1. PowerStacks identity rules.
 1. A target that a PowerStacks rule matched on an earlier run, if that rule still exists.
-1. Otherwise, the executable is reported as unmatched.
+1. Otherwise, the executable is reported as unmapped.
 
 Within each file, the first rule that matches wins, so put narrower rules before broader ones.
 
-Classification and ignore rules then run on every executable, matched or not, again with your rules first. For an executable that one of your identity rules matched, PowerStacks classification and ignore rules are skipped, and only yours apply.
+Classification and ignore rules then run on every executable, mapped or not, again with your rules first. For an executable that one of your identity rules matched, PowerStacks classification and ignore rules are skipped, and only yours apply.
 
 One limit applies to every rule: it has to match. A rule with a version range (`versionMin` or `versionMax`) matches only a build whose file facts the script verified. When the script can't verify the build that ran, a version-range rule doesn't match it, and matching moves on to the next rule.
 
 ### When a Rule Matches Several Installed Apps
 
-The rule that wins sets the app's name pattern, and the installed apps that pattern matches are the candidates. Usually there's one, and the executable is matched to it. When there are several, for example a `Contoso*` target on a device with Contoso Alpha and Contoso Beta installed, the script narrows the list with what it knows about the executable. It applies these checks in order and stops as soon as one app is left:
+The rule that wins sets the app's name pattern, and the installed apps that pattern matches are the candidates. Usually there's one, and the executable is mapped to it. When there are several, for example a `Contoso*` target on a device with Contoso Alpha and Contoso Beta installed, the script narrows the list with what it knows about the executable. It applies these checks in order and stops as soon as one app is left:
 
 | Check | Keeps the app whose | Rule ID for a PowerStacks match |
 |---|---|---|
@@ -297,21 +297,21 @@ The rule that wins sets the app's name pattern, and the installed apps that patt
 | Architecture | Entry is 32-bit, for an executable under `Program Files (x86)`, or 64-bit, for one under `Program Files`. | `ps-resolve-arch` |
 | Install scope | Per-user install belongs to the user who ran the executable from their own profile. | `ps-resolve-scope` |
 
-A target pattern also makes the rule's executable one of the known executables of every installed app the pattern matches. In the `Contoso*` example, Contoso Beta knows the rule's executable too, and when that executable runs and is matched to Contoso Alpha, it isn't a run of Contoso Beta. So when someone uses an unmatched executable from inside Contoso Beta's install folder, Contoso Beta is reported as `Ambiguous`, not `NotUsed`. An unmatched executable that runs only in the background or under SYSTEM, such as an updater, doesn't count. To measure each app, give each one its own rule with a target that matches only that app, for example `Contoso Alpha*` and `Contoso Beta*`.
+A target pattern also makes the rule's executable one of the known executables of every installed app the pattern matches. In the `Contoso*` example, Contoso Beta knows the rule's executable too, and when that executable runs and is mapped to Contoso Alpha, it isn't a run of Contoso Beta. So when someone uses an unmapped executable from inside Contoso Beta's install folder, Contoso Beta is reported as `Ambiguous`, not `NotUsed`. An unmapped executable that runs only in the background or under SYSTEM, such as an updater, doesn't count. To measure each app, give each one its own rule with a target that matches only that app, for example `Contoso Alpha*` and `Contoso Beta*`.
 
-A check that has nothing to go on, or that would rule out every app, is skipped. When a check leaves one app, the executable is matched to it. If the candidates came from one of your rules, your rule's ID is reported, so if you delete the rule, the executable is matched again from the rules that remain. If they came from PowerStacks rules, the check's ID is reported as the rule ID.
+A check that has nothing to go on, or that would rule out every app, is skipped. When a check leaves one app, the executable is mapped to it. If the candidates came from one of your rules, your rule's ID is reported, so if you delete the rule, the executable is mapped again from the rules that remain. If they came from PowerStacks rules, the check's ID is reported as the rule ID.
 
-When two or more apps are left after every check, the executable is reported as unmatched, and `CandidateTargets` lists the apps it could belong to. Those apps aren't reported as unused because of it: when the executable runs, an app among them with no use or runs of its own is reported as `Ambiguous`. To settle it yourself, give your rule a narrower `target.displayName`.
+When two or more apps are left after every check, the executable is reported as unmapped, and `CandidateTargets` lists the apps it could belong to. Those apps aren't reported as unused because of it: when the executable runs, an app among them with no use or runs of its own is reported as `Ambiguous`. To settle it yourself, give your rule a narrower `target.displayName`.
 
 #### Microsoft 365 Apps in Two or More Languages
 
-When Microsoft 365 Apps is installed in two or more languages, each language has its own entry in **Installed apps**, for example `Microsoft 365 Apps for enterprise - en-us` and `Microsoft 365 Apps for enterprise - de-de`. The languages share one install folder and the same executables, so no check can tell them apart. When an Office executable runs, the script reports it as unmatched, with the language entries in `CandidateTargets`, and every language entry is reported as `Ambiguous`, never `Used`. If no Office executable ran, the entries are reported as `NotUsed`. This is a known limitation. If it affects your reports, contact PowerStacks support.
+When Microsoft 365 Apps is installed in two or more languages, each language has its own entry in **Installed apps**, for example `Microsoft 365 Apps for enterprise - en-us` and `Microsoft 365 Apps for enterprise - de-de`. The languages share one install folder and the same executables, so no check can tell them apart. When an Office executable runs, the script reports it as unmapped, with the language entries in `CandidateTargets`, and every language entry is reported as `Ambiguous`, never `Used`. If no Office executable ran, the entries are reported as `NotUsed`. This is a known limitation. If it affects your reports, contact PowerStacks support.
 
 ### Targets From Earlier Runs
 
-When a rule matches an executable, the script saves the target (the installed app, the rule ID, and whose rule it was) with the executable's usage on the device. The saved target keeps the executable matched after the evidence for the match is gone, for example after the app is uninstalled, so its usage stays credited to the app and the app can be reported as not installed.
+When a rule matches an executable, the script saves the target (the installed app, the rule ID, and whose rule it was) with the executable's usage on the device. The saved target keeps the executable mapped after the evidence for the match is gone, for example after the app is uninstalled, so its usage stays credited to the app and the app can be reported as not installed.
 
-- A saved target is used only while its rule exists. If you delete a rule, the executables it matched are matched again from the remaining rules on the next run. The `ps-resolve-` rule IDs always exist.
+- A saved target is used only while its rule exists. If you delete a rule, the executables it mapped are mapped again from the remaining rules on the next run. The `ps-resolve-` rule IDs always exist.
 - A saved target from one of your rules wins over every PowerStacks match.
 - Your identity rules replace a saved PowerStacks target, even when the script couldn't verify the build that ran.
 - A PowerStacks match replaces a saved PowerStacks target only when the script verified the build. A match on the current file at the same path, for a build the script couldn't verify, doesn't replace it, and the conflict is written to the script's log.
@@ -325,9 +325,9 @@ Each executable's usage reports an `InstallStatus` for its target:
 | `Installed` | The target app is installed on the device, either for all users or for the user who ran the executable. An updated app still counts. |
 | `NotInstalled` | The script read the device's apps and the user's apps on this run, and the target app isn't there. Also used when the user's profile is no longer on the device. |
 | `Unknown` | The target is known, but the script couldn't read the device's apps or the user's apps on this run. |
-| `Unmatched` | No rule matched the executable, and it has no target from an earlier run. |
+| `Unmapped` | No rule mapped the executable to an app, and it has no target from an earlier run. |
 
-An executable whose app was uninstalled stays matched to it, and its usage is still recorded. `NotInstalled` says only that the app isn't installed now. It doesn't say when or why the app was removed.
+An executable whose app was uninstalled stays mapped to it, and its usage is still recorded. `NotInstalled` says only that the app isn't installed now. It doesn't say when or why the app was removed.
 
 ### Role
 
@@ -339,13 +339,13 @@ Each executable's usage reports a `Role`, the kind of executable it is. The firs
 | The rule's role | A classification rule matched it. The role is `Windows`, `Installer`, `Helper`, `Service`, or `CLI`. |
 | `Service` | It's the program of a Windows service on the device. |
 | `CLI` | It's a console (command-line) program. |
-| `App` | It's matched to an app, and it's the app's main executable. |
-| `Helper` | It's matched to an app, and it isn't the app's main executable. |
-| `Unmatched` | It isn't matched to an app. |
+| `App` | It's mapped to an app, and it's the app's main executable. |
+| `Helper` | It's mapped to an app, and it isn't the app's main executable. |
+| `Unmapped` | It isn't mapped to an app. |
 
-An executable is the app's main executable when an identity rule matched it, through its `exeName`, or when its path is the file in the app's **DisplayIcon** uninstall value and the script verified the build. Every executable in a Store or MSIX app's package is a main executable, because the package is the app, so a matched one is `App`. That includes host processes such as `RuntimeBroker.exe` that run in the package. Every executable an identity rule matches is a main executable, so with a pattern such as `contoso*.exe`, add a classification rule with the `Helper` role for the ones that aren't.
+An executable is the app's main executable when an identity rule matched it, through its `exeName`, or when its path is the file in the app's **DisplayIcon** uninstall value and the script verified the build. Every executable in a Store or MSIX app's package is a main executable, because the package is the app, so a mapped one is `App`. That includes host processes such as `RuntimeBroker.exe` that run in the package. Every executable an identity rule matches is a main executable, so with a pattern such as `contoso*.exe`, add a classification rule with the `Helper` role for the ones that aren't.
 
-An executable that's matched to an app stays `App` or `Helper` after the app is uninstalled. There's no role for SYSTEM: who ran an executable doesn't change its role.
+An executable that's mapped to an app stays `App` or `Helper` after the app is uninstalled. There's no role for SYSTEM: who ran an executable doesn't change its role.
 
 ### File Format
 
@@ -406,7 +406,7 @@ When the script can't verify the build that ran, it uses the publisher and produ
 
 #### Ignore Rules
 
-An ignore rule has the same `when` conditions as a classification rule and no `role`. It marks an executable that isn't an app, such as a kiosk shell. The executable's usage is still recorded, but it doesn't make an app count as used, it isn't counted as unmatched, and it isn't one of the app's known executables. An app whose only known executable is ignored is reported as `NotCovered`, never `NotUsed`.
+An ignore rule has the same `when` conditions as a classification rule and no `role`. It marks an executable that isn't an app, such as a kiosk shell. The executable's usage is still recorded, but it doesn't make an app count as used, it isn't counted as unmapped, and it isn't one of the app's known executables. An app whose only known executable is ignored is reported as `NoExeMapped`, never `NotUsed`.
 
 The validator rejects any field it doesn't know, so a misspelled condition can't quietly make a rule match more than you meant.
 
@@ -425,7 +425,7 @@ An in-house app whose executable has no publisher:
 }
 ```
 
-An app that PowerStacks rules match to the wrong installed app. Your rule wins:
+An app that PowerStacks rules map to the wrong installed app. Your rule wins:
 
 ```json
 {
@@ -466,7 +466,7 @@ The validator reads the file the same way devices do and uses the validation rul
 
 The script looks for your file at `$AppUsageCustomerMappingsPath`, which defaults to `C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json`. To use another path, change that setting in the script.
 
-- The file has no permission requirement. The script uses any valid file of up to 1 MB at that path, whoever owns it. Anyone who can write the file can change how usage on that device is matched; `CustomerMappingsHash_s` shows any device whose file differs from the one you deployed.
+- The file has no permission requirement. The script uses any valid file of up to 1 MB at that path, whoever owns it. Anyone who can write the file can change how usage on that device is mapped; `CustomerMappingsHash_s` shows any device whose file differs from the one you deployed.
 - The path must be a local drive path, and neither the file nor any folder above it can be a junction, symbolic link, or other reparse point; otherwise the script ignores the file as invalid and reports `InvalidCustomerMappings:UnsafePath` or `InvalidCustomerMappings:ReparsePoint`, so no user can redirect what the SYSTEM account opens.
 - Save the file as UTF-8. UTF-16 with a byte order mark, which Windows PowerShell `Out-File` writes, also works.
 - Devices use a new file on their next inventory run.
@@ -537,7 +537,7 @@ Run both scripts in 64-bit PowerShell, and leave **Run this script using the log
 
 A missing or invalid file never stops inventory collection.
 
-- **Absent:** the run uses PowerStacks rules only. Executables that your rules matched before are matched again from PowerStacks rules on that run. `CustomerMappingsHash_s` is blank, so a delivery that didn't arrive shows in reports. A missing file isn't a problem on its own, so the run's status stays `OK`.
+- **Absent:** the run uses PowerStacks rules only. Executables that your rules mapped before are mapped again from PowerStacks rules on that run. `CustomerMappingsHash_s` is blank, so a delivery that didn't arrive shows in reports. A missing file isn't a problem on its own, so the run's status stays `OK`.
 - **Invalid or larger than 1 MB:** the script ignores the whole file for that run; it never uses part of a file. Executables that already have a target keep it, including targets from your rules, so a typo doesn't move apps back to PowerStacks matches. New executables match on PowerStacks rules until a valid file arrives. The run reports `InvalidCustomerMappings`, and `CustomerMappingsHash_s` is blank.
 
 Usage keeps accumulating either way.
@@ -570,6 +570,6 @@ A release never contains a file named `customer-mappings.json`, so it can't repl
 
 The `Intune_Windows_Inventory.ps1` in the repository itself is the source, not the file you deploy: it's over Intune's 512 KB limit and has no PowerStacks rules built in. PowerStacks builds the release file from it with `Build-InventoryRelease.ps1`.
 
-The PowerStacks rules are the Base64 value between the `# BEGIN APPUSAGE MAPPINGS` and `# END APPUSAGE MAPPINGS` lines of the script. Don't edit that block by hand. The script checks the rules on every run; if they don't load or don't validate, App Usage skips the run and reports `MappingsUnavailable:Invalid`. To change how executables match, use your own file.
+The PowerStacks rules are the Base64 value between the `# BEGIN APPUSAGE MAPPINGS` and `# END APPUSAGE MAPPINGS` lines of the script. Don't edit that block by hand. The script checks the rules on every run; if they don't load or don't validate, App Usage skips the run and reports `MappingsUnavailable:Invalid`. To change how executables are mapped, use your own file.
 
 The published script has fewer comments than the source: the comments inside its functions are removed to keep it under the Intune size limit for remediation scripts. The settings at the top keep all their guidance.

@@ -222,9 +222,9 @@ Describe 'Get-AUInstallStatus' {
         Get-AUInstallStatus $t @((New-TestApp 'Contoso Alpha 1.1' 'Contoso')) (New-TestScopeRead) $script:TestSid | Should -BeExactly 'NotInstalled'
     }
 
-    It 'is Unmatched with no target' {
-        Get-AUInstallStatus $script:NoMatch @((New-TestApp 'Contoso Alpha' 'Contoso')) (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmatched'
-        Get-AUInstallStatus $null @() (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmatched'
+    It 'is Unmapped with no target' {
+        Get-AUInstallStatus $script:NoMatch @((New-TestApp 'Contoso Alpha' 'Contoso')) (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmapped'
+        Get-AUInstallStatus $null @() (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmapped'
     }
 }
 
@@ -500,7 +500,7 @@ Describe 'Resolve-AUTarget' {
             $t.MatchSection | Should -BeExactly 'None'
             $t.MatchRuleId | Should -BeNullOrEmpty
             $t.RetainedFrom | Should -BeNullOrEmpty
-            Get-AUInstallStatus $t @() (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmatched'
+            Get-AUInstallStatus $t @() (New-TestScopeRead) $script:TestSid | Should -BeExactly 'Unmapped'
         }
 
         It 'keeps CandidateTargets on a None result with no stored target' {

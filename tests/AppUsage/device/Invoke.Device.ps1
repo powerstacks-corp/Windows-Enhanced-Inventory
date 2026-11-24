@@ -88,8 +88,8 @@ function Get-RunSummary($All)
         Status         = $Result.Status
         InventoryApps  = $(if ($null -eq $Result.InventoryApps) { $null } else { @($Result.InventoryApps).Count })
         ExeEntries     = $Exes.Count
-        Matched        = @($Exes | Where-Object { $_.MatchSection -ne 'None' }).Count
-        Unmatched      = $Result.UnmatchedExeCount
+        Mapped         = @($Exes | Where-Object { $_.MappingSection -ne 'None' }).Count
+        Unmapped       = $Result.UnmatchedExeCount
         Verified       = @($Exes | Where-Object { $_.FactsVerified -eq $true }).Count
         UsageStatus    = $Statuses
         InstallStatus  = $Install

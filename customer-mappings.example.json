@@ -19,7 +19,7 @@
       {
         "id": "c-designer-1",
         "type": "identity",
-        "description": "Fixes a wrong match: credit designer.exe from Fabrikam to Fabrikam Designer, not to the Fabrikam Suite it ships with. Customer rules always win.",
+        "description": "Fixes a wrong mapping: credit designer.exe from Fabrikam to Fabrikam Designer, not to the Fabrikam Suite it ships with. Customer rules always win.",
         "when": { "exeName": "designer.exe", "publisher": "Fabrikam*" },
         "target": { "displayName": "Fabrikam Designer*", "publisher": "Fabrikam*" }
       }
@@ -28,7 +28,7 @@
       {
         "id": "c-ignore-kiosk-1",
         "type": "ignore",
-        "description": "Not an app: the kiosk shell that starts at sign-in. An ignored exe never counts as use of an app, and is not one of its app's known exes, so an app whose only exe is ignored reads NotCovered, never NotUsed.",
+        "description": "Not an app: the kiosk shell that starts at sign-in. An ignored exe never counts as use of an app, and is not one of its app's known exes, so an app whose only exe is ignored reads NoExeMapped, never NotUsed.",
         "when": { "exeName": "contosokiosk.exe" }
       },
       {

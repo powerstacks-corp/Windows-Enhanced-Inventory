@@ -413,7 +413,7 @@ Describe 'Find-AUExePath' {
         # The per-executable output labels it as current-file evidence (sample 11).
         $entry = New-AULedgerEntry $script:TestSid $text
         $entry.Facts = $facts
-        $entry | Add-Member -NotePropertyMembers @{ Target = [pscustomobject]@{ MatchSection = 'None'; CandidateTargets = $null }; Classification = $null; Role = 'Unmatched'; UserType = 'Local'; InstallStatus = 'Unmatched' }
+        $entry | Add-Member -NotePropertyMembers @{ Target = [pscustomobject]@{ MatchSection = 'None'; CandidateTargets = $null }; Classification = $null; Role = 'Unmapped'; UserType = 'Local'; InstallStatus = 'Unmapped' }
         $usage = @(ConvertTo-AUExeUsage @($entry))
         $usage.Count | Should -Be 1
         $usage[0].RunPath | Should -BeExactly $path
@@ -770,6 +770,33 @@ Describe 'Get-AUExeFacts' {
         $facts.FactsVerified | Should -BeFalse
         $facts.RunPath | Should -BeExactly $script:Path
         Should -Invoke Write-CMTraceLog -ParameterFilter { $Message -match 'boom' -and $Type -eq 2 }
+    }
+
+    It 'gives an exe no rule maps the Unmapped role and install status, MappingSection None, and no MappingRuleId in the output (D52)' {
+        New-TestPe $script:Path $script:OldBuild 0x10
+        $text = '!!app.exe!{0}!10!' -f $script:OldBuild.ToString('yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+        $facts = Get-AUExeFacts $script:Path (New-TestExeInfo 'app.exe' $script:OldBuild 0x10) @{} @{} $script:TestSid
+        $facts.FactsVerified | Should -BeTrue
+        # TestDrive is under the Temp folder, which makes any exe an Installer; place it in Program Files.
+        $facts.LocationClass = 'ProgramFiles'
+        $target = [pscustomobject]@{ MatchSection = 'None'; MatchRuleId = $null; CandidateTargets = $null }
+        $role = Get-AURole $facts $target $null @()
+        $role | Should -BeExactly 'Unmapped'
+        $status = Get-AUInstallStatus $target @() @{ Machine = 'Read'; $script:TestSid = 'Read' } $script:TestSid
+        $status | Should -BeExactly 'Unmapped'
+
+        $entry = New-AULedgerEntry $script:TestSid $text
+        $entry.Facts = $facts
+        $entry | Add-Member -NotePropertyMembers @{ Target = $target; Classification = $null; Role = $role; UserType = 'Local'; InstallStatus = $status }
+        $usage = @(ConvertTo-AUExeUsage @($entry))
+        $usage.Count | Should -Be 1
+        $usage[0].Role | Should -BeExactly 'Unmapped'
+        $usage[0].InstallStatus | Should -BeExactly 'Unmapped'
+        $usage[0].MappingSection | Should -BeExactly 'None'
+        $usage[0].MappingRuleId | Should -BeNullOrEmpty
+        @($usage[0].PSObject.Properties.Name) | Should -Contain 'MappingRuleId'
+        @($usage[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchSection'
+        @($usage[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchRuleId'
     }
 }
 

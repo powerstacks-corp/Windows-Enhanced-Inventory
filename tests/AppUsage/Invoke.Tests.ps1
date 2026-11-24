@@ -1018,7 +1018,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         $Result = Invoke-AppUsage -RunId $script:Run
         $Tool = Get-TestExe $Result 'tool.exe'
         $Tool.Count | Should -Be 1
-        $Tool[0].MatchSection | Should -BeExactly 'Retained'
+        $Tool[0].MappingSection | Should -BeExactly 'Retained'
         $Tool[0].ClassificationRuleId | Should -BeNullOrEmpty
         $Tool[0].InstallStatus | Should -BeExactly 'Installed'
     }
@@ -1034,7 +1034,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         $Gamma = @(Get-TestExe $Result 'gamma.exe')
         # Both users' entries share the build and target, so they combine: Unknown wins over NotInstalled.
         $Gamma.Count | Should -Be 1
-        $Gamma[0].MatchSection | Should -BeExactly 'PowerStacks'
+        $Gamma[0].MappingSection | Should -BeExactly 'PowerStacks'
         $Gamma[0].InstallStatus | Should -BeExactly 'Unknown'
         $Gamma[0].UsersWithUse | Should -Be 1
         $Gamma[0].LastUsedTime | Should -BeExactly '2026-11-20T15:30:00.0000000Z'
@@ -1049,7 +1049,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
             (New-TestEntry $script:Gone 'gamma.exe' @{ Facts = (New-TestFacts 'gamma.exe'); LastRanTime = $script:Earlier })
         )
         $script:ScopeSeen = $null
-        Mock Get-AUInstallStatus { if ($null -eq $script:ScopeSeen) { $script:ScopeSeen = $ScopeRead.Clone() }; 'Unmatched' }
+        Mock Get-AUInstallStatus { if ($null -eq $script:ScopeSeen) { $script:ScopeSeen = $ScopeRead.Clone() }; 'Unmapped' }
         $script:Logged = New-Object 'System.Collections.Generic.List[string]'
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) $script:Logged.Add($Message) }
         $null = Invoke-AppUsage -RunId $script:Run
@@ -1108,23 +1108,23 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         $Noise = Get-TestExe $Result 'noise1.exe'
         $Noise.Count | Should -Be 1
         $Noise[0].ClassificationRuleId | Should -BeExactly 'ps-ignore-noise'
-        $Noise[0].MatchSection | Should -BeExactly 'None'
-        (Get-TestExe $Result 'other.exe')[0].MatchSection | Should -BeExactly 'None'
+        $Noise[0].MappingSection | Should -BeExactly 'None'
+        (Get-TestExe $Result 'other.exe')[0].MappingSection | Should -BeExactly 'None'
         $Result.UnmatchedExeCount | Should -Be 1
         $Result.DeviceColumns['UnmatchedExeCount_d'] | Should -Be 1
     }
 
-    It 'matches an Unmatched entry absent from SRUM once a new customer rule names its exe (D13)' {
+    It 'matches an Unmapped entry absent from SRUM once a new customer rule names its exe (D13)' {
         Save-TestLedger @((New-TestEntry $script:UserA 'beta.exe' @{ Facts = (New-TestFacts 'beta.exe'); LastRanTime = $script:Recent; LastFocusOrInputTime = $script:Recent }))
         $First = Invoke-AppUsage -RunId $script:Run
-        (Get-TestExe $First 'beta.exe')[0].InstallStatus | Should -BeExactly 'Unmatched'
-        $First.AppFields['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        (Get-TestExe $First 'beta.exe')[0].InstallStatus | Should -BeExactly 'Unmapped'
+        $First.AppFields['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
 
         Set-TestCustomerFile @($script:CustomerToolRule, $script:CustomerBetaRule)
         $Second = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString())
         $Beta = Get-TestExe $Second 'beta.exe'
-        $Beta[0].MatchSection | Should -BeExactly 'Customer'
-        $Beta[0].MatchRuleId | Should -BeExactly 'c-beta'
+        $Beta[0].MappingSection | Should -BeExactly 'Customer'
+        $Beta[0].MappingRuleId | Should -BeExactly 'c-beta'
         $Beta[0].InstallStatus | Should -BeExactly 'Installed'
         $Second.AppFields['Contoso Beta'].AppUsageStatus | Should -BeExactly 'Used'
         (Get-TestLedgerEntry $script:UserA 'beta.exe').StoredTarget.MatchRuleId | Should -BeExactly 'c-beta'
@@ -1134,7 +1134,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         $Stored = [pscustomobject]@{ Section = 'Customer'; MatchRuleId = 'c-removed'; RuleType = 'identity'; TargetPattern = 'Contoso Old*'; TargetPublisher = 'Contoso'; ResolvedAppName = 'Contoso Old'; ProductCode = $null; PackageFamily = $null; EvidenceUsed = 'Verified' }
         Save-TestLedger @((New-TestEntry $script:UserA 'old.exe' @{ Facts = (New-TestFacts 'old.exe'); StoredTarget = $Stored; LastRanTime = $script:Earlier }))
         $Result = Invoke-AppUsage -RunId $script:Run
-        (Get-TestExe $Result 'old.exe')[0].MatchSection | Should -BeExactly 'None'
+        (Get-TestExe $Result 'old.exe')[0].MappingSection | Should -BeExactly 'None'
         (Get-TestLedgerEntry $script:UserA 'old.exe').StoredTarget | Should -BeNullOrEmpty
     }
 
@@ -1143,7 +1143,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         Save-TestLedger @((New-TestEntry $script:UserA 'old.exe' @{ Facts = (New-TestFacts 'old.exe'); StoredTarget = $Stored; LastRanTime = $script:Earlier }))
         [IO.File]::WriteAllText($script:CustomerPath, '{ not json')
         $Result = Invoke-AppUsage -RunId $script:Run
-        (Get-TestExe $Result 'old.exe')[0].MatchSection | Should -BeExactly 'Retained'
+        (Get-TestExe $Result 'old.exe')[0].MappingSection | Should -BeExactly 'Retained'
         (Get-TestLedgerEntry $script:UserA 'old.exe').StoredTarget.MatchRuleId | Should -BeExactly 'c-removed'
     }
 
@@ -1271,8 +1271,8 @@ Describe 'Packaged IDs end to end (D53 a)' {
         $Teams = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:TeamsInfo })
         $Teams.Count | Should -Be 1
         $Teams[0].ExeName | Should -BeExactly 'msedgewebview2.exe'
-        $Teams[0].MatchRuleId | Should -BeExactly 'ps-own-store'
-        $Teams[0].MatchSection | Should -BeExactly 'PowerStacks'
+        $Teams[0].MappingRuleId | Should -BeExactly 'ps-own-store'
+        $Teams[0].MappingSection | Should -BeExactly 'PowerStacks'
         $Teams[0].ResolvedAppName | Should -BeExactly 'MSTeams'
         $Teams[0].Role | Should -BeExactly 'App'
         $Result.AppFields['MSTeams'].AppUsageStatus | Should -BeExactly 'Used'
@@ -1325,10 +1325,10 @@ Describe 'Packaged exe keys never collide with Win32 exe names (D30, D53 a)' {
         $Mapped = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:NotesBroker })
         $Mapped.Count | Should -Be 1
         $Mapped[0].ExeName | Should -BeExactly 'runtimebroker.exe'
-        $Mapped[0].MatchRuleId | Should -BeExactly 'ps-own-store'
+        $Mapped[0].MappingRuleId | Should -BeExactly 'ps-own-store'
         $Unmapped = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:Win32Broker })
         $Unmapped.Count | Should -Be 1
-        $Unmapped[0].MatchSection | Should -BeExactly 'None'
+        $Unmapped[0].MappingSection | Should -BeExactly 'None'
         $Result.AppFields['Contoso Notes'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 }

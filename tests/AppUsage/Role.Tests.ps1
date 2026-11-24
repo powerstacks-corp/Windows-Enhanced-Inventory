@@ -145,28 +145,28 @@ Describe 'Get-AURole precedence' {
         Get-AURole (New-TestFacts) (New-TestTarget) (New-TestClassification) @() | Should -BeExactly 'Helper'
     }
 
-    It 'is Unmatched for a GUI exe with no target' {
-        Get-AURole (New-TestFacts) $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmatched'
+    It 'is Unmapped for a GUI exe with no target' {
+        Get-AURole (New-TestFacts) $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmapped'
     }
 
-    It 'is Unmatched for an unresolved exe with candidate targets' {
+    It 'is Unmapped for an unresolved exe with candidate targets' {
         $target = New-TestTarget @{ TargetPattern = $null; TargetPublisher = $null; ResolvedAppName = $null; MatchSection = 'None'; MatchRuleId = $null; RuleType = $null; CandidateTargets = @('Contoso Alpha', 'Contoso Beta') }
-        Get-AURole (New-TestFacts) $target (New-TestClassification) @() | Should -BeExactly 'Unmatched'
+        Get-AURole (New-TestFacts) $target (New-TestClassification) @() | Should -BeExactly 'Unmapped'
     }
 
-    It 'is Unmatched with no target and no classification' {
-        Get-AURole (New-TestFacts) $null $null @() | Should -BeExactly 'Unmatched'
+    It 'is Unmapped with no target and no classification' {
+        Get-AURole (New-TestFacts) $null $null @() | Should -BeExactly 'Unmapped'
     }
 
     It 'treats a matched exe whose subsystem is unknown as GUI, so a mapped exe stays mapped' {
         Get-AURole (New-TestFacts @{ Subsystem = $null }) $script:RuleTarget (New-TestClassification) @() | Should -BeExactly 'App'
         Get-AURole (New-TestFacts @{ Subsystem = $null }) (New-TestTarget) (New-TestClassification) @() | Should -BeExactly 'Helper'
-        Get-AURole (New-TestFacts @{ Subsystem = $null }) $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmatched'
+        Get-AURole (New-TestFacts @{ Subsystem = $null }) $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmapped'
     }
 
     It 'never returns System, whoever ran the exe' {
         $facts = New-TestFacts @{ UserSid = 'S-1-5-18' }
-        Get-AURole $facts $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmatched'
+        Get-AURole $facts $script:NoTarget (New-TestClassification) @() | Should -BeExactly 'Unmapped'
         Get-AURole $facts $script:RuleTarget (New-TestClassification) @() | Should -BeExactly 'App'
     }
 }
@@ -303,10 +303,10 @@ Describe 'Get-AURole for a Store or MSIX package' {
         Get-TestRole $facts $script:Mappings $apps | Should -BeExactly 'App'
     }
 
-    It 'is Unmatched when the package is not matched' {
+    It 'is Unmapped when the package is not matched' {
         $facts = New-TestFacts $script:PackageFacts
         $facts.PackageFamily = 'Fabrikam.Other_8wekyb3d8bbwe'
-        Get-TestRole $facts $script:Mappings $script:Apps | Should -BeExactly 'Unmatched'
+        Get-TestRole $facts $script:Mappings $script:Apps | Should -BeExactly 'Unmapped'
     }
 
     It 'doesn''t make a Win32 exe with a PackageFamily the main exe' {
@@ -330,7 +330,7 @@ Describe 'Get-AURole with a retained target (F20)' {
         Get-AURole $facts $target (New-TestClassification) @() | Should -BeExactly 'App'
     }
 
-    It 'is Helper, never Unmatched, for another exe of the uninstalled app' {
+    It 'is Helper, never Unmapped, for another exe of the uninstalled app' {
         $stored = [pscustomobject]@{ Section = 'PowerStacks'; MatchRuleId = 'ps-arp-compare'; RuleType = 'arpCompare'; TargetPattern = 'Adobe Acrobat (64-bit)'; TargetPublisher = 'Adobe Inc.'; ResolvedAppName = 'Adobe Acrobat (64-bit)'; ProductCode = $null; PackageFamily = $null; EvidenceUsed = 'Verified' }
         $facts = New-TestFacts ($script:Unverified + @{ ExeName = 'acrocef.exe' })
         $target = Resolve-AUTarget (Resolve-AUIdentity $facts $script:Mappings @()) $stored $script:Mappings
