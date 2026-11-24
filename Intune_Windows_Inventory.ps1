@@ -2000,6 +2000,11 @@ function ConvertFrom-AUExeInfo
     PE header TimeDateStamp in UTC, and the PE optional-header CheckSum. It returns Kind Win32, the
     lowercase ExeName, LinkTimeUtc (Utc kind), and CheckSum ([uint32]). A link time or CheckSum
     that doesn't parse is $null; the value is still Win32.
+    A packaged value (a process in a Store or MSIX package) is
+    <package>!<AppId>!<exe>!<yyyy/MM/dd:HH:mm:ss>!<hex>!<tail>, read by its ! segments and never
+    split as a path (D53): ExeName is the lowercase exe segment, and LinkTimeUtc and CheckSum parse
+    as for Win32. The tail is ignored. It's Kind Package when its first segment is a package full
+    name or family name, otherwise Kind Other.
     A package full name, or a package family name with an optional !AppId, is Kind Package, with
     ExeName, LinkTimeUtc, and CheckSum all $null.
     Anything else (a path, a plain name, or an empty value) is Kind Other, with ExeName the
@@ -2020,32 +2025,46 @@ function ConvertFrom-AUExeInfo
     if ([string]::IsNullOrWhiteSpace($ExeInfo)) { return $Result }
     $Value = $ExeInfo.Trim()
 
-    $Win32 = [regex]::Match($Value, '^!!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!')
-    if ($Win32.Success)
+    # Package full name: Name_Version_Architecture_ResourceId_PublisherId. Package family name:
+    # Name_PublisherId. The publisher ID is 13 base32 characters. Either may carry an !AppId.
+    $PackageFullName = '^[A-Za-z0-9.\-]+_\d+\.\d+\.\d+\.\d+_(x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-~]*_[a-hj-km-np-tv-z0-9]{13}'
+    $PackageFamilyName = '^[A-Za-z0-9.\-]+_[a-hj-km-np-tv-z0-9]{13}'
+
+    $Build = [regex]::Match($Value, '^!!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!')
+    if ($Build.Success) { $Result.Kind = 'Win32' }
+    else
     {
-        $Result.Kind = 'Win32'
-        $Result.ExeName = $Win32.Groups['Name'].Value.Trim().ToLowerInvariant()
+        # A process in a Store or MSIX package (D53): package!AppId!exe!link time!CheckSum!tail. Its
+        # date holds a /, so it's never split as a path; the tail is ignored. Kind Package needs a
+        # package name in the first segment; otherwise it's Other, still read by its segments.
+        $Build = [regex]::Match($Value, '^(?<Package>[^!]+)!(?<AppId>[^!]*)!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!(?<Tail>[^!]*)$')
+        if ($Build.Success)
+        {
+            $Package = $Build.Groups['Package'].Value
+            if ($Package -match ($PackageFullName + '$') -or $Package -match ($PackageFamilyName + '$')) { $Result.Kind = 'Package' }
+        }
+    }
+    if ($Build.Success)
+    {
+        $Result.ExeName = $Build.Groups['Name'].Value.Trim().ToLowerInvariant()
 
         $LinkTime = [datetime]::MinValue
         $Styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
-        if ([datetime]::TryParseExact($Win32.Groups['Time'].Value, 'yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, $Styles, [ref]$LinkTime))
+        if ([datetime]::TryParseExact($Build.Groups['Time'].Value, 'yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, $Styles, [ref]$LinkTime))
         {
             $Result.LinkTimeUtc = [datetime]::SpecifyKind($LinkTime, [DateTimeKind]::Utc)
         }
 
         $Sum = [uint32]0
-        if ([uint32]::TryParse($Win32.Groups['Sum'].Value, [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$Sum))
+        if ([uint32]::TryParse($Build.Groups['Sum'].Value, [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$Sum))
         {
             $Result.CheckSum = $Sum
         }
         return $Result
     }
 
-    # Package full name: Name_Version_Architecture_ResourceId_PublisherId. Package family name:
-    # Name_PublisherId. The publisher ID is 13 base32 characters. Either may carry an !AppId.
-    $PackageFullName = '^[A-Za-z0-9.\-]+_\d+\.\d+\.\d+\.\d+_(x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-~]*_[a-hj-km-np-tv-z0-9]{13}(![A-Za-z0-9.\-_]+)?$'
-    $PackageFamilyName = '^[A-Za-z0-9.\-]+_[a-hj-km-np-tv-z0-9]{13}(![A-Za-z0-9.\-_]+)?$'
-    if ($Value -match $PackageFullName -or $Value -match $PackageFamilyName)
+    $AppIdSuffix = '(![A-Za-z0-9.\-_]+)?$'
+    if ($Value -match ($PackageFullName + $AppIdSuffix) -or $Value -match ($PackageFamilyName + $AppIdSuffix))
     {
         $Result.Kind = 'Package'
         return $Result
@@ -4124,7 +4143,8 @@ function Test-AUMainExe
 .DESCRIPTION
     True when the target came from an identity rule: the rule's exeName named this executable, and a
     retained target keeps its rule type. True for a Package-kind entry (a Store or MSIX package: no
-    ExeName, a PackageFamily), whose package identity is the app. Otherwise true when the build is
+    RunPath, a PackageFamily), whose package identity is the app, whatever exe in the package ran
+    (D53). Otherwise true when the build is
     verified and its run path equals the DisplayIcon file of an installed app that is the target app
     (Test-AUTargetApp, the same test as Get-AUInstallStatus). The paths are compared ignoring case,
     quotes, and the icon index.
@@ -4146,9 +4166,9 @@ function Test-AUMainExe
     )
 
     if ($Target.RuleType -ceq 'identity') { return $true }
-    # A Package-kind entry (Store or MSIX) has no exe name, only its package identity, which is the
-    # app itself, so it is its own main executable.
-    if ([string]::IsNullOrWhiteSpace([string]$Facts.ExeName) -and -not [string]::IsNullOrWhiteSpace([string]$Facts.PackageFamily)) { return $true }
+    # A Package-kind entry (Store or MSIX) has no run path, only its package identity, which is the
+    # app itself, so every exe in the package is a main executable (D53).
+    if ([string]::IsNullOrWhiteSpace([string]$Facts.RunPath) -and -not [string]::IsNullOrWhiteSpace([string]$Facts.PackageFamily)) { return $true }
     if ($Facts.FactsVerified -ne $true) { return $false }
     $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
     if ($RunPath.StartsWith('\\?\')) { $RunPath = $RunPath.Substring(4) }
@@ -4323,7 +4343,8 @@ function New-AULedgerEntry
 .SYNOPSIS
     Returns a new ledger entry for one user and exe build, with nothing counted yet.
 .DESCRIPTION
-    ExeName comes from ConvertFrom-AUExeInfo, so a Store or MSIX package entry has ExeName $null.
+    ExeName comes from ConvertFrom-AUExeInfo: a process in a Store or MSIX package has its exe
+    name, and only a bare package name (no exe segment) has ExeName $null.
     Counted is keyed <epoch>|<AutoIncId> and holds @{ F = focus; I = input; T = end time }.
     FocusTotal is recalculated (Update-AULedgerEntryTotal); it isn't stored in the file.
 .PARAMETER UserSid
@@ -4331,7 +4352,7 @@ function New-AULedgerEntry
 .PARAMETER ExeInfo
     The SRUM ExeInfo value.
 .PARAMETER ExeName
-    The exe name, when the caller already has it (a ledger record); ExeInfo isn't parsed then.
+    The exe name, when the caller already has it (a Win32 ledger record); ExeInfo isn't parsed then.
 #>
     param (
         [string]$UserSid,
@@ -4463,7 +4484,9 @@ function ConvertFrom-AULedgerRecord
     Rebuilds a ledger entry from its JSON record. Throws when the record is malformed.
 .DESCRIPTION
     Counted is rebuilt from its array into a hashtable, and every date into a Utc date. The stored
-    target keeps Task 7's shape (ConvertTo-AUStoredTarget). FocusTotal is recalculated.
+    target keeps Task 7's shape (ConvertTo-AUStoredTarget). FocusTotal is recalculated. A Win32
+    record (ExeInfo starting !!) keeps its stored ExeName; any other record's ExeName is parsed from
+    its ExeInfo again, so a packaged ID an earlier build split as a path heals (D53).
 .PARAMETER Record
     One element of the file's Entries array.
 #>
@@ -4475,7 +4498,8 @@ function ConvertFrom-AULedgerRecord
     $ExeInfo = ([string]$Record.ExeInfo).Trim()
     if (-not $ExeInfo) { throw 'A ledger entry has no ExeInfo.' }
     $UserSid = ([string]$Record.UserSid).Trim()
-    $Entry = New-AULedgerEntry $UserSid $ExeInfo -ExeName $(if ([string]::IsNullOrWhiteSpace([string]$Record.ExeName)) { $null } else { [string]$Record.ExeName })
+    if ($ExeInfo.StartsWith('!!')) { $Entry = New-AULedgerEntry $UserSid $ExeInfo -ExeName $(if ([string]::IsNullOrWhiteSpace([string]$Record.ExeName)) { $null } else { [string]$Record.ExeName }) }
+    else { $Entry = New-AULedgerEntry $UserSid $ExeInfo }
     # ConvertFrom-AULedgerDate runs for every date: a ledger date parses here directly (the same
     # format and kind check), and anything else goes to the function, which decides it (Task 21).
     $Invariant = [Globalization.CultureInfo]::InvariantCulture
@@ -5014,9 +5038,9 @@ function Invoke-AULedgerFold
     Folds aged-out builds into a build of the same app, so the ledger doesn't grow with every update.
 .DESCRIPTION
     Builds fold only with the same user SID, the same exe name, and the same known identity
-    (Get-AUFoldIdentity): never unrelated apps that share an exe name (D23). Package entries have no
-    exe name and never fold. Only a build whose SRUM rows have all aged out (an empty Counted) is
-    folded away (F9). It folds into the group's survivor: a build that still has counted rows if there
+    (Get-AUFoldIdentity): never unrelated apps that share an exe name (D23). An entry with no exe
+    name (a bare package name) never folds. Only a build whose SRUM rows have all aged out (an empty
+    Counted) is folded away (F9). It folds into the group's survivor: a build that still has counted rows if there
     is one, then the one that ran last. The survivor keeps the earliest FirstSeen, the latest of each
     last-time field, and the summed archived totals.
 .PARAMETER Ledger
@@ -5134,8 +5158,9 @@ function Get-AUExeKey
 {
     <#
 .SYNOPSIS
-    Returns the lowercase name an entry's executable is known by: its ExeName, or for a Store or
-    MSIX package (no ExeName) its ExeInfo, the package identity.
+    Returns the lowercase name an entry's executable is known by: its ExeName (a process in a Store
+    or MSIX package has one too), or for a bare package name (no ExeName) its ExeInfo, the package
+    identity.
 .PARAMETER Entry
     The entry.
 #>
@@ -5377,10 +5402,11 @@ function Get-AUKnownExes
     An app's executables are known from three sources: the .exe files Windows Installer lists as
     components of the app's ProductCode; the exeName of each identity rule (customer and PowerStacks)
     whose target matches the app, as written in the rule, wildcards included; and the executables of
-    entries matched to the app (Get-AUTargetAppNames). A Store or MSIX package entry is known by its
-    ExeInfo. Ignored entries don't count (F22): an exe an ignored entry names is left out of the first
-    two sources as well (a rule's wildcard exeName it matches too), unless an entry that isn't ignored
-    is matched to the app. An unresolved entry belongs to no app. An app with no known executable is
+    entries matched to the app (Get-AUTargetAppNames). A process in a Store or MSIX package is known
+    by its exe name, and a bare package name by its ExeInfo (Get-AUExeKey). Ignored entries don't
+    count (F22): an exe an ignored entry names is left out of the first two sources as well (a
+    rule's wildcard exeName it matches too), unless an entry that isn't ignored is matched to the
+    app. An unresolved entry belongs to no app. An app with no known executable is
     absent, so Get-AUAppUsage reports it NotCovered.
     Every value is a -like pattern: a rule's exeName as written (the validator checked it), and every
     other name escaped with ConvertTo-AUWildcardLiteral, because a file name may hold `, [, or ] and
@@ -11016,7 +11042,9 @@ function Get-AUEntryFacts
     (Find-AUExePath) is read with Get-AUExeFacts. Without a path, the stored facts are kept, and an
     entry with none gets the facts its ExeInfo alone gives (its exe name, or a package's family), so
     an entry missing from this run's SRUM read is still recalculated (D13). Unverified facts never
-    replace stored verified ones.
+    replace stored verified ones. A Package entry's facts come from its ExeInfo every run, never
+    from the ledger (its Get-AUExeFacts reads no file), so facts an earlier build stored for a
+    packaged ID it split as a path heal (D53).
 .PARAMETER Entry
     The ledger entry.
 .PARAMETER ExeInfo
@@ -11043,6 +11071,10 @@ function Get-AUEntryFacts
     }
 
     if ($null -eq $ExeInfo) { $ExeInfo = ConvertFrom-AUExeInfo ([string]$Entry.ExeInfo) }
+    if ($ExeInfo.Kind -eq 'Package')
+    {
+        return Get-AUExeFacts -Path $null -ExeInfo $ExeInfo -MsiFileMap $Context.MsiFileMap -ServiceBinaries $Context.ServiceBinaries -UserSid ([string]$Entry.UserSid) -ExeInfoText ([string]$Entry.ExeInfo) -ReadBudget $Context.ReadBudget
+    }
     $Found = $null
     if ($ExeInfo.Kind -eq 'Win32')
     {

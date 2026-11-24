@@ -137,8 +137,8 @@ App Usage also sends one entry for each executable build it has seen and each ap
 
 | Field | Meaning |
 |---|---|
-| `ExeInfo` | The executable build, as SRUM records it. For a Store or MSIX app, its package name. For some executables it's the path the executable ran from, which can include a user's profile folder. |
-| `ExeName` | The file name, in lowercase. Blank for a Store or MSIX app. |
+| `ExeInfo` | The executable build, as SRUM records it. For a Store or MSIX app, the package, app, and executable. For some executables it's the path the executable ran from, which can include a user's profile folder. |
+| `ExeName` | The file name, in lowercase, for Store and MSIX apps too. Blank only when SRUM records a bare package name. |
 | `RunPath` | The path the build ran from, when the script found it and confirmed it's the same build. For an app installed in a user's profile, the path includes the profile folder, which often contains the user's name. |
 | `LocationClass` | The kind of folder it ran from: `Windows`, `ProgramFiles`, `UserProfile`, `Temp`, `Download`, `ManagementCache`, or `Other`. |
 | `FileDescription`, `FileProductName`, `FileCompanyName`, `FileVersion`, `ProductVersion` | The build's file details. Only when the script verified the build (`FactsVerified` is `true`); blank otherwise. |
@@ -343,7 +343,7 @@ Each executable's usage reports a `Role`, the kind of executable it is. The firs
 | `Helper` | It's matched to an app, and it isn't the app's main executable. |
 | `Unmatched` | It isn't matched to an app. |
 
-An executable is the app's main executable when an identity rule matched it, through its `exeName`, or when its path is the file in the app's **DisplayIcon** uninstall value and the script verified the build. A Store or MSIX app is its own main executable, so a matched one is `App`. Every executable an identity rule matches is a main executable, so with a pattern such as `contoso*.exe`, add a classification rule with the `Helper` role for the ones that aren't.
+An executable is the app's main executable when an identity rule matched it, through its `exeName`, or when its path is the file in the app's **DisplayIcon** uninstall value and the script verified the build. Every executable in a Store or MSIX app's package is a main executable, because the package is the app, so a matched one is `App`. That includes host processes such as `RuntimeBroker.exe` that run in the package. Every executable an identity rule matches is a main executable, so with a pattern such as `contoso*.exe`, add a classification rule with the `Helper` role for the ones that aren't.
 
 An executable that's matched to an app stays `App` or `Helper` after the app is uninstalled. There's no role for SYSTEM: who ran an executable doesn't change its role.
 

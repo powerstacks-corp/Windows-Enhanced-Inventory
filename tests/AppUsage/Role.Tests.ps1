@@ -293,6 +293,16 @@ Describe 'Get-AURole for a Store or MSIX package' {
         Get-AURole $facts $target (New-TestClassification 'Helper') $script:Apps | Should -BeExactly 'Helper'
     }
 
+    It 'is App for an exe named in a packaged SRUM ID: no run path, a PackageFamily (D53 a, Ruling 3)' {
+        $family = 'MSTeams_8wekyb3d8bbwe'
+        $facts = New-TestFacts @{ ExeName = 'ms-teams.exe'; PackageFamily = $family; Subsystem = $null; FactsVerified = $false; RunPath = $null; LocationClass = $null }
+        $target = New-TestTarget @{ TargetPattern = 'MSTeams'; TargetPublisher = 'Microsoft Corporation'; ResolvedAppName = 'MSTeams'; PackageFamily = $family; MatchSection = 'PowerStacks'; MatchRuleId = 'ps-own-store'; RuleType = 'ownership' }
+        Get-AURole $facts $target (New-TestClassification) @() | Should -BeExactly 'App'
+
+        $apps = @((New-TestApp 'MSTeams' 'Microsoft Corporation' @{ PackageFamily = $family }))
+        Get-TestRole $facts $script:Mappings $apps | Should -BeExactly 'App'
+    }
+
     It 'is Unmatched when the package is not matched' {
         $facts = New-TestFacts $script:PackageFacts
         $facts.PackageFamily = 'Fabrikam.Other_8wekyb3d8bbwe'
@@ -300,7 +310,8 @@ Describe 'Get-AURole for a Store or MSIX package' {
     }
 
     It 'doesn''t make a Win32 exe with a PackageFamily the main exe' {
-        $facts = New-TestFacts @{ ExeName = 'notes.exe'; PackageFamily = $script:Family }
+        # A Win32 build has a run path; only a Package-kind entry (no run path) is its own main exe.
+        $facts = New-TestFacts @{ ExeName = 'notes.exe'; PackageFamily = $script:Family; RunPath = 'C:\Program Files\Contoso\notes.exe' }
         Get-AURole $facts (New-TestTarget @{ RuleType = 'ownership'; MatchRuleId = 'ps-own-store'; PackageFamily = $script:Family }) (New-TestClassification) @() | Should -BeExactly 'Helper'
     }
 }

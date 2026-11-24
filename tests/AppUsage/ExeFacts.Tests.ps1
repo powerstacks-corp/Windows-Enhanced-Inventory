@@ -736,6 +736,19 @@ Describe 'Get-AUExeFacts' {
         Should -Invoke Get-AUPeFingerprint -Times 0
     }
 
+    It 'gives a packaged SRUM ID its exe name and package family and reads no file (D53 a)' {
+        Mock Read-AUFile { throw 'must not be called' }
+        $text = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $info = ConvertFrom-AUExeInfo $text
+        $info.Kind | Should -BeExactly 'Package'
+        $facts = Get-AUExeFacts $script:Path $info @{} @{} $script:TestSid -ExeInfoText $text
+        $facts.ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $facts.PackageFamily | Should -BeExactly 'MSTeams_8wekyb3d8bbwe'
+        $facts.RunPath | Should -Be $null
+        $facts.FactsVerified | Should -BeFalse
+        Should -Invoke Read-AUFile -Times 0
+    }
+
     It 'keeps a failing version read''s message in Error' {
         New-TestPe $script:Path $script:OldBuild 0x10
         Mock Get-AUVersionInfo { throw 'boom' }
@@ -921,6 +934,10 @@ Describe 'ConvertTo-AUPackageFamily' {
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_11.2405.2.0_neutral_split.scale-100_8wekyb3d8bbwe' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
+    }
+
+    It 'derives the family name from a packaged SRUM ID (D53 a)' {
+        ConvertTo-AUPackageFamily 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!' | Should -BeExactly 'MSTeams_8wekyb3d8bbwe'
     }
 
     It 'returns $null for a Win32 or Other value' {

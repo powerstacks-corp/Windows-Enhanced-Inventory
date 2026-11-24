@@ -371,6 +371,24 @@ Describe 'Write-AULedger and Read-AULedger' {
         (Get-TestEntry $R $script:Local $script:Acro1).FocusTotal | Should -Be 59.5
     }
 
+    It 'reads a packaged entry''s ExeName from its ExeInfo, healing a name the earlier build split as a path, and keeps a Win32 entry''s stored ExeName (D53 a)' {
+        $Teams = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $L = New-EmptyLedger
+        Invoke-Merge $L @((New-Row $script:Local $Teams 1 0 30), (New-Row $script:Local $script:Acro1 2 0 10))
+        # As the earlier build stored them: the packaged ID split on the / of its date. A Win32 record's
+        # stored ExeName is read as it is, without parsing its ExeInfo.
+        (Get-TestEntry $L $script:Local $Teams).ExeName = '13:11:35:07!45a984!'
+        (Get-TestEntry $L $script:Local $script:Acro1).ExeName = 'stored-name.exe'
+        Write-AULedger -Ledger $L -Path $script:Path
+        [IO.File]::ReadAllText($script:Path) | Should -Match ([regex]::Escape('"ExeName":"13:11:35:07!45a984!"'))
+
+        $R = Read-AULedger -Path $script:Path
+        @($R.Status).Count | Should -Be 0
+        (Get-TestEntry $R $script:Local $Teams).ExeName | Should -BeExactly 'msedgewebview2.exe'
+        (Get-TestEntry $R $script:Local $Teams).FocusTotal | Should -Be 30
+        (Get-TestEntry $R $script:Local $script:Acro1).ExeName | Should -BeExactly 'stored-name.exe'
+    }
+
     It 'writes UTF-8 JSON without a BOM, with Entries and Counted as arrays and absent dates as null' {
         $L = New-EmptyLedger
         Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 0 10)

@@ -1239,3 +1239,58 @@ Describe 'Merge-AUSrumRecords with a filtered read' {
         @($Aged.Entries.Values | ForEach-Object { $_.Counted.Keys }) | Should -Not -Contain 'E1|5'
     }
 }
+
+Describe 'Packaged IDs end to end (D53 a)' {
+    BeforeAll {
+        $script:TeamsInfo = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $script:TeamsFamily = 'MSTeams_8wekyb3d8bbwe'
+        $script:Mangled = '13:11:35:07!45a984!'
+        $script:StoreJson = $script:OurJson.Replace('"identityRules":[', '"identityRules":[{"id":"ps-own-store","type":"ownership","source":"store"},')
+    }
+
+    BeforeEach {
+        Use-TestDevice
+        $script:AppUsageMappingsEmbedded = ConvertTo-TestEmbedded $script:StoreJson
+        # A ledger from the earlier build: the packaged ID split on the / of its date, and stored
+        # unverified facts with that name and no package family (Review Focus 1).
+        $Stale = New-AULedgerEntry $script:UserA $script:TeamsInfo
+        $Stale.ExeName = $script:Mangled
+        $Stale.LastRanTime = $script:Earlier
+        $Stale.Facts = New-TestFacts $script:Mangled @{ RunPath = $null; LocationClass = $null; FileDescription = $null; FileProductName = $null; FileCompanyName = $null
+            FileVersion = $null; ProductVersion = $null; FactsVerified = $false; Subsystem = $null; PackageFamily = $null; UserSid = $script:UserA }
+        Save-TestLedger @($Stale)
+        $Teams = New-TestApp 'MSTeams' 'Microsoft Corporation' @{ PackageFamily = $script:TeamsFamily; DisplayVersion = '26304.1207.5384.858'; UninstallString = $null; AppType = 'UWP'; RegPath = $null; InstallDate = $null }
+        $script:Discovery = New-TestDiscovery
+        $script:Discovery.Apps = @($script:Discovery.Apps) + @($Teams)
+        $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 101 30 $script:Recent $script:TeamsInfo))
+    }
+
+    It 'heals a stale ledger entry: the exe name from the ID, mapped by ps-own-store, and the app Used (Review Focus 1)' {
+        $script:CollectUWPInventory = $true
+        $Result = Invoke-AppUsage -RunId $script:Run
+        $Teams = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:TeamsInfo })
+        $Teams.Count | Should -Be 1
+        $Teams[0].ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $Teams[0].MatchRuleId | Should -BeExactly 'ps-own-store'
+        $Teams[0].MatchSection | Should -BeExactly 'PowerStacks'
+        $Teams[0].ResolvedAppName | Should -BeExactly 'MSTeams'
+        $Teams[0].Role | Should -BeExactly 'App'
+        $Result.AppFields['MSTeams'].AppUsageStatus | Should -BeExactly 'Used'
+        @($Result.ExeEntries | Where-Object { ([string]$_.ExeName).Contains('!') }).Count | Should -Be 0
+
+        $Entry = (Read-AULedger -Path $script:LedgerPath).Entries["$($script:UserA)|$($script:TeamsInfo)"]
+        $Entry.ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $Entry.Facts.ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $Entry.Facts.PackageFamily | Should -BeExactly $script:TeamsFamily
+        $Entry.StoredTarget.MatchRuleId | Should -BeExactly 'ps-own-store'
+    }
+
+    It 'leaves packaged entries out of the output when Store inventory is off, never as an unmapped Win32 exe (Review Focus 2)' {
+        $script:CollectUWPInventory = $false
+        $Result = Invoke-AppUsage -RunId $script:Run
+        @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:TeamsInfo }).Count | Should -Be 0
+        @($Result.ExeEntries | Where-Object { ([string]$_.ExeName).Contains('!') }).Count | Should -Be 0
+        @($Result.ExeEntries | Where-Object { $_.ExeName -eq 'msedgewebview2.exe' }).Count | Should -Be 0
+        (Read-AULedger -Path $script:LedgerPath).Entries.ContainsKey("$($script:UserA)|$($script:TeamsInfo)") | Should -BeTrue
+    }
+}
