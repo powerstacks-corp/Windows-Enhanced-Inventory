@@ -110,6 +110,10 @@ Describe 'Build-InventoryRelease.ps1' {
         $Build.ExitCode | Should -Be 0 -Because $Build.Output
         $Build.Output | Should -Match ([regex]::Escape("PowerStacks mappings version $($Ours.powerStacks.version)"))
         $Build.Output | Should -Match "Output: $((Get-Item $OutFile).Length) bytes of the 524288-byte limit"
+        # Every rule family is counted, component rules included (D53 e).
+        $Counts = "$(@($Ours.powerStacks.identityRules).Count) identity rules, $(@($Ours.powerStacks.classificationRules).Count) classification rules, and $(@($Ours.powerStacks.componentRules).Count) component rules."
+        $Build.Output | Should -Match ([regex]::Escape($Counts))
+        $Build.Output | Should -Match ([regex]::Escape("the built script reads $(@($Ours.powerStacks.identityRules).Count) identity, $(@($Ours.powerStacks.classificationRules).Count) classification, and $(@($Ours.powerStacks.componentRules).Count) component rules."))
     }
 
     It 'writes UTF-8 without a BOM, with CRLF line endings' {

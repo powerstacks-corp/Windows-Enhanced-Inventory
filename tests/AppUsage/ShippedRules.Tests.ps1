@@ -150,3 +150,49 @@ Describe 'Shipped named rules (D53 e)' {
         @($known['Microsoft 365 - en-us']) | Should -Contain 'winword.exe'
     }
 }
+
+Describe 'Plug-ins beside their main app (Task 7 fix round 1)' {
+    BeforeAll {
+        $script:Watching = [datetime]::SpecifyKind([datetime]'2026-10-01T00:00:00', 'Utc')
+        $script:Today = [datetime]::SpecifyKind([datetime]'2026-11-21T09:45:12', 'Utc')
+
+        # The main exe used today by an interactive user, matched and classified the way Invoke-AppUsage does it.
+        function New-TestUsedRun([pscustomobject]$Facts, [object[]]$Apps, [hashtable]$ComponentApps)
+        {
+            $Index = New-AUAppIndex $Apps -ComponentApps $ComponentApps
+            $Identity = Resolve-AUIdentity -Facts $Facts -Mappings $script:Shipped -InstalledApps $Apps -AppIndex $Index
+            $Target = Resolve-AUTarget -Identity $Identity -StoredTarget $null -Mappings $script:Shipped
+            $Classification = Get-AUClassification -Facts $Facts -Mappings $script:Shipped -MatchSection $Target.MatchSection
+            $Role = Get-AURole -Facts $Facts -Target $Target -Classification $Classification -InstalledApps $Apps -AppIndex $Index
+            $Exe = [string]$Facts.ExeName
+            return [pscustomobject][ordered]@{
+                UserSid = [string]$Facts.UserSid; ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; FirstSeen = $script:Watching
+                Counted = @{}; ArchivedFocus = [double]0; ArchivedInput = [double]0
+                LastFocusOrInputTime = $script:Today; LastInteractiveRunTime = $script:Today; LastRanTime = $script:Today
+                Facts = $Facts; FactsVerified = $true; StoredTarget = $null; FocusTotal = [double]120
+                Target = $Target; Classification = $Classification; Role = $Role; UserType = 'Local'; InstallStatus = 'Installed'
+            }
+        }
+
+        function Get-TestPairUsage([pscustomobject]$Facts, [object[]]$Apps)
+        {
+            $Components = Get-AUComponentApps -Apps $Apps -Mappings $script:Shipped
+            $Entry = New-TestUsedRun $Facts $Apps $Components
+            $Known = Get-AUKnownExes $Apps @{} $script:Shipped @($Entry)
+            $Inventory = @(foreach ($App in $Apps) { [pscustomobject]@{ AppName = $App.DisplayName } })
+            $ScopeRead = @{ Machine = 'Read'; [string]$Facts.UserSid = 'Read' }
+            return Get-AUAppUsage -Entries @($Entry) -InventoryApps $Inventory -KnownExesByApp $Known -WatchingSince $script:Watching -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $true -ComponentApps $Components
+        }
+    }
+
+    It '<Main> reads Used and <Plugin> reads Component when <Exe> is used' -ForEach @(
+        @{ Exe = 'Zoom.exe'; Company = 'Zoom Communications, Inc.'; Main = 'Zoom Workplace'; MainPublisher = 'Zoom Communications, Inc.'; Plugin = 'Zoom Outlook Plugin'; PluginPublisher = 'Zoom Video Communications, Inc.'; Rule = 'ps-comp-zoom-1' }
+        @{ Exe = 'CiscoCollabHost.exe'; Company = 'Cisco Systems, Inc.'; Main = 'Webex'; MainPublisher = 'Cisco Systems, Inc'; Plugin = 'Webex Productivity Tools'; PluginPublisher = 'Cisco Webex LLC'; Rule = 'ps-comp-webex-1' }
+    ) {
+        $apps = @((New-TestApp $Main $MainPublisher), (New-TestApp $Plugin $PluginPublisher))
+        (Get-AUComponentApps -Apps $apps -Mappings $script:Shipped)[$Plugin] | Should -BeExactly $Rule
+        $usage = Get-TestPairUsage (New-TestFacts $Exe $Company) $apps
+        $usage[$Main].AppUsageStatus | Should -BeExactly 'Used'
+        $usage[$Plugin].AppUsageStatus | Should -BeExactly 'Component'
+    }
+}

@@ -94,6 +94,7 @@ if ($Problems.Count -gt 0)
 
 $Identity = @($File.Data.customer.identityRules | Where-Object { $null -ne $_ }).Count
 $Classification = @($File.Data.customer.classificationRules | Where-Object { $null -ne $_ }).Count
-Write-Output "$FullPath is valid: $Identity identity rules and $Classification classification rules."
+$Component = @($File.Data.customer.componentRules | Where-Object { $null -ne $_ }).Count
+Write-Output "$FullPath is valid: $Identity identity rules, $Classification classification rules, and $Component component rules."
 Write-Output "SHA-256: $($File.Hash)"
 exit 0

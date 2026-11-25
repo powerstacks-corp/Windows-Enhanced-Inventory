@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "powerStacks": {
-    "version": "2026.11.23.4",
+    "version": "2026.11.23.5",
     "identityRules": [
       { "id": "ps-onedrive-2", "type": "identity", "description": "OneDrive client. It syncs in the background, so a run by a signed-in user is use even without focus.", "when": { "exeName": "OneDrive.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" }, "backgroundUse": true },
       { "id": "ps-own-msi", "type": "ownership", "source": "msi", "description": "A file that Windows Installer records as a component of an installed product maps to that product." },
@@ -143,6 +143,8 @@
       { "id": "ps-comp-gn-1", "type": "component", "description": "Jabra headset firmware driver: nothing to run on its own.", "target": { "displayName": "DFUDriverSetupX64Setup", "publisher": "GN*" } },
       { "id": "ps-comp-adobe-1", "type": "component", "description": "Part of Adobe apps, with nothing of its own to run.", "target": { "displayName": "UXP WebView Support", "publisher": "Adobe*" } },
       { "id": "ps-comp-adobe-2", "type": "component", "description": "Part of Adobe apps, with nothing of its own to run.", "target": { "displayName": "Adobe Refresh Manager", "publisher": "Adobe*" } },
+      { "id": "ps-comp-zoom-1", "type": "component", "description": "Zoom add-in that Outlook loads: nothing to run on its own. The ps-zoom-1 target also matches it.", "target": { "displayName": "Zoom Outlook Plugin*", "publisher": "Zoom*" } },
+      { "id": "ps-comp-webex-1", "type": "component", "description": "Webex add-ins that Outlook and other apps load: nothing to run on their own. The ps-webex-1 target also matches them.", "target": { "displayName": "Webex Productivity Tools*", "publisher": "Cisco*" } },
       { "id": "ps-comp-python-1", "type": "component", "description": "Part of a Python install, beside the main Python entry: nothing of its own to run.", "target": { "displayName": "Python * Core Interpreter*", "publisher": "Python Software Foundation" } },
       { "id": "ps-comp-python-2", "type": "component", "description": "Part of a Python install, beside the main Python entry: nothing of its own to run.", "target": { "displayName": "Python * Standard Library*", "publisher": "Python Software Foundation" } },
       { "id": "ps-comp-python-3", "type": "component", "description": "Part of a Python install, beside the main Python entry: nothing of its own to run.", "target": { "displayName": "Python * Executables*", "publisher": "Python Software Foundation" } },

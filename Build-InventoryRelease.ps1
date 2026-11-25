@@ -187,7 +187,8 @@ if ($Problems.Count -gt 0)
 }
 $Identity = @($Mappings.powerStacks.identityRules | Where-Object { $null -ne $_ }).Count
 $Classification = @($Mappings.powerStacks.classificationRules | Where-Object { $null -ne $_ }).Count
-Write-Output "PowerStacks mappings version $($Mappings.powerStacks.version): $Identity identity rules and $Classification classification rules."
+$Component = @($Mappings.powerStacks.componentRules | Where-Object { $null -ne $_ }).Count
+Write-Output "PowerStacks mappings version $($Mappings.powerStacks.version): $Identity identity rules, $Classification classification rules, and $Component component rules."
 
 # 2. Strip comments in the function regions.
 $Tokens = $null
@@ -352,14 +353,15 @@ finally { $Shell.Dispose() }
 if ($LoadErrors.Count -gt 0) { Stop-Build 2 "The built script's App Usage region didn't load: $($LoadErrors[0])" }
 $Check = $Loaded | Select-Object -Last 1
 if ($null -eq $Check -or $Check.Source -ne 'Embedded' -or @($Check.Errors).Count -gt 0 -or $Check.PowerStacksVersion -cne [string]$Mappings.powerStacks.version -or
-    @($Check.Mappings.powerStacks.identityRules).Count -ne $Identity -or @($Check.Mappings.powerStacks.classificationRules).Count -ne $Classification)
+    @($Check.Mappings.powerStacks.identityRules).Count -ne $Identity -or @($Check.Mappings.powerStacks.classificationRules).Count -ne $Classification -or
+    @($Check.Mappings.powerStacks.componentRules).Count -ne $Component)
 {
     Stop-Build 2 "The built script's Get-AUMappings didn't read the embedded rules: $(@($Check.Errors) -join ' | ')"
 }
 
 $Removed = $SourceBytes.Length - $Skip - (New-Object Text.UTF8Encoding($false)).GetByteCount($Stripped)
 Write-Output "Removed $($Removals.Count) comments ($Removed bytes) from #region functions and #region APPUSAGE."
-Write-Output "Embedded mappings: $($Embedded.Length) characters; the built script reads $Identity identity and $Classification classification rules."
+Write-Output "Embedded mappings: $($Embedded.Length) characters; the built script reads $Identity identity, $Classification classification, and $Component component rules."
 $Left = $SizeLimit - $OutBytes.Length
 if ($Left -lt 0) { Stop-Build 1 "Output: $($OutBytes.Length) bytes, $(-$Left) bytes over the $SizeLimit-byte limit (Task 0.3). Intune refuses it, so nothing was built." }
 

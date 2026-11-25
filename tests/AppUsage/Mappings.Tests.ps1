@@ -526,7 +526,7 @@ Describe 'Get-AUMappings' {
         $r.Mappings.customer.componentRules[0].target.publisher | Should -BeExactly ''
         $r.RuleIds.Contains('ps-comp-a') | Should -BeTrue
         $r.RuleIds.Contains('c-comp-b') | Should -BeTrue
-        $r.RuleIds.Count | Should -Be 9
+        $r.RuleIds.Count | Should -Be ($script:AUReservedRuleIds.Count + 2)
         $none = Get-AUMappings -Embedded '' -BesideDir (New-TestDir 'components-none') -CustomerPath $Absent
         @($none.Mappings.powerStacks.componentRules).Count | Should -Be 0
         @($none.Mappings.customer.componentRules).Count | Should -Be 0
@@ -897,6 +897,12 @@ Describe 'Test-AppUsageMappings.ps1' {
         $After.Hash | Should -Be $Before.Hash
         $After.Written | Should -Be $Before.Written
         $After.Created | Should -Be $Before.Created
+    }
+
+    It 'counts each rule family, component rules included, for a valid file (D53 e)' {
+        $r = Invoke-Validator @('-Path', (Join-Path $RepoRoot 'customer-mappings.example.json'))
+        $r.ExitCode | Should -Be 0 -Because $r.Output
+        $r.Output | Should -Match ([regex]::Escape('is valid: 3 identity rules, 2 classification rules, and 1 component rules.'))
     }
 
     It 'exits 1 for an invalid file, prints the rule ID, and leaves it unchanged' {

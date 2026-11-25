@@ -5780,7 +5780,9 @@ function Get-AUAppUsage
     not), NoExeMapped (none known).
     An exe mapped to a target that no installed app is counts as unmapped here, so a rule whose
     target isn't installed never makes another app NotUsed. An exe mapped to another installed app
-    never makes this app Ambiguous. It's blank ($null) unless CollectionOk is true,
+    never makes this app Ambiguous, and a known exe that ran since WatchingSince mapped to another
+    installed app isn't one of this app's own: an app the guards leave NotUsed with no mapped exe
+    and no own known exe is NoExeMapped instead (D30; a plug-in sharing its main app's exe). It's blank ($null) unless CollectionOk is true,
     WatchingSince is known, and every scope holding the app in Apps (a blank Scope is Machine) is Read
     in ScopeRead, so missing coverage is never NotUsed. When CollectionOk is false, every field is
     blank.
@@ -5855,6 +5857,8 @@ function Get-AUAppUsage
     # An app whose known exe ran unmatched (an unverified build, say) is Ambiguous, never NotUsed (D30).
     # An entry matched to a target that isn't installed counts as unmatched here.
     $UnmatchedRan = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Exe keys of entries that ran since WatchingSince mapped to an installed app (any app).
+    $MappedRan = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # Every folder above the RunPath of those entries that also have credited use since WatchingSince
     # (Get-AUDerivedUse, the roll-up's own definition), ending with \, so an app whose own install
     # folder (Get-AUOwnInstallFolder) holds one is Ambiguous, never NotUsed: a sibling under a target
@@ -5929,6 +5933,7 @@ function Get-AUAppUsage
         # A target that isn't installed (a rule whose app is absent, or an uninstalled retained target):
         # the exe may belong to an installed app that knows it, so it counts as unmatched (final review A2).
         if ($Names.Count -eq 0 -and $RanSince) { & $AddUnmatched $Exe $Entry.Facts $UsedSince ([string]$Entry.Role) }
+        elseif ($RanSince -and $Exe) { [void]$MappedRan.Add($Exe) }
         foreach ($Name in $Names)
         {
             $State = $States[$Name]
@@ -5944,6 +5949,28 @@ function Get-AUAppUsage
         }
     }
     $UnmatchedNames = [string[]]@($UnmatchedRan)
+    $MappedRanNames = [string[]]@($MappedRan)
+    # A known exe that ran since WatchingSince mapped to another installed app is that app's, not this
+    # one's (D30): only a known exe that didn't is the app's own, so a plug-in whose only known exe is
+    # its main app's (a broad rule target) is NoExeMapped, never NotUsed. Same matching as the guards.
+    $HasOwnKnownExe = {
+        param ($KnownExes)
+        if ($null -eq $KnownExes) { return $false }
+        foreach ($Known in $KnownExes)
+        {
+            $Pattern = [string]$Known
+            if (-not $Pattern) { continue }
+            if ($MappedRanNames.Count -eq 0) { return $true }
+            $Elsewhere = $MappedRan.Contains($Pattern)
+            if (-not $Elsewhere -and $Pattern.IndexOfAny($script:AUWildcardChars) -ge 0)
+            {
+                try { $Elsewhere = (@($MappedRanNames -like $Pattern).Count -gt 0) }
+                catch { $Elsewhere = $false }
+            }
+            if (-not $Elsewhere) { return $true }
+        }
+        return $false
+    }
 
     # Coverage (D32): every scope holding the app must have been read this run.
     $ReadState = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -6023,6 +6050,8 @@ function Get-AUAppUsage
                         if ($Status -ceq 'Ambiguous') { break }
                     }
                 }
+                # After the guards, so Ambiguous is unchanged: NotUsed needs a mapped exe or a known exe of the app's own.
+                if ($Status -ceq 'NotUsed' -and $State.Exes.Count -eq 0 -and -not (& $HasOwnKnownExe $KnownExes)) { $Status = 'NoExeMapped' }
             }
             else { $Status = 'NoExeMapped' }
         }
