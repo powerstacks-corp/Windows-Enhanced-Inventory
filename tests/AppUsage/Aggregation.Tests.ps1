@@ -468,14 +468,12 @@ Describe 'Get-AUAppUsage known exe that ran unmatched (D30)' {
         }
     }
 
-    # Task 7 fix round 1 (D30): a known exe that ran mapped to another installed app is that app's, so
-    # Studio 7, with no other known exe, is NoExeMapped. Before the ruling it was NotUsed.
-    It 'is NoExeMapped, not NotUsed, for an app whose only known exe ran but resolved to another app (sample 11)' {
+    It 'keeps NotUsed for an app whose known exe ran but resolved to another app (sample 11)' {
         $apps = @((New-TestApp 'Fabrikam Studio 7' 'Fabrikam' @{ ProductCode = '{77777777-7777-7777-7777-777777777777}' }), (New-TestApp 'Fabrikam Studio Pro 7' 'Fabrikam'))
         $editor = New-TestUsedEntry $script:Today @{ ExeInfo = '!!editor.exe!2026/09/15:00:00:00!cccc3!'; ExeName = 'editor.exe'; Target = (New-TestTarget 'Fabrikam Studio Pro 7' @{ TargetPublisher = 'Fabrikam'; MatchRuleId = 'ps-resolve-path' }) }
         $known = Get-AUKnownExes $apps @{ 'c:\program files\fabrikam\studio\editor.exe' = '{77777777-7777-7777-7777-777777777777}' } $null @($editor)
         $result = Invoke-TestAppUsage -Entries @($editor) -Apps $apps -Known $known
-        $result['Fabrikam Studio 7'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $result['Fabrikam Studio 7'].AppUsageStatus | Should -BeExactly 'NotUsed'
         $result['Fabrikam Studio Pro 7'].AppUsageStatus | Should -BeExactly 'Used'
     }
 }
@@ -713,18 +711,16 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         $script:SiblingApps[1].InstallLocation = $null
         $script:SiblingApps[1].DisplayIcon = '"C:\Program Files\Contoso\Beta\beta.exe",0'
         $script:SiblingApps[1].UninstallString = '"C:\Program Files\Contoso\Beta\uninstall.exe" /x'
-        # Not Ambiguous; and Beta's only known exe, alpha.exe, ran mapped to Alpha, so NoExeMapped (Task 7 fix round 1).
-        try { Get-TestSiblingStatus @($script:AlphaRun, (New-TestBetaRun)) | Should -BeExactly 'NoExeMapped' }
+        try { Get-TestSiblingStatus @($script:AlphaRun, (New-TestBetaRun)) | Should -BeExactly 'NotUsed' }
         finally { $script:SiblingApps[1].InstallLocation = 'C:\Program Files\Contoso\Beta'; $script:SiblingApps[1].DisplayIcon = $null; $script:SiblingApps[1].UninstallString = $null }
     }
 
-    # Not Ambiguous. Beta's only known exe ran mapped to Alpha, so NoExeMapped, not NotUsed (Task 7 fix round 1).
-    It 'counts only an unmatched exe with credited use: one that ran only in the background, or only as SYSTEM, isn''t Ambiguous (re-review)' {
+    It 'counts only an unmatched exe with credited use: one that ran only in the background, or only as SYSTEM, leaves NotUsed (re-review)' {
         $background = New-TestBetaRun -Values @{ LastFocusOrInputTime = $null; FocusTotal = [double]0 }
         $system = New-TestBetaRun -Values @{ UserSid = $script:SystemSid; UserType = 'System' }
         foreach ($Entry in @($background, $system))
         {
-            Get-TestSiblingStatus @($script:AlphaRun, $Entry) | Should -BeExactly 'NoExeMapped' -Because $Entry.UserType
+            Get-TestSiblingStatus @($script:AlphaRun, $Entry) | Should -BeExactly 'NotUsed' -Because $Entry.UserType
         }
     }
 
@@ -755,15 +751,14 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         (Invoke-TestAppUsage -Entries @($tool) -Apps $apps -Known $known)['Fabrikam Legacy Tool'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 
-    # Not Ambiguous. Beta's only known exe ran mapped to Alpha, so NoExeMapped, not NotUsed (Task 7 fix round 1).
-    It 'isn''t Ambiguous when the unmatched exe ran outside the folder, before WatchingSince, or is ignored' {
+    It 'stays NotUsed when the unmatched exe ran outside the folder, before WatchingSince, or is ignored' {
         $old = (New-TestUtc '2026-09-01T00:00:00')
         $outside = New-TestBetaRun 'C:\Program Files\Contoso\Betamax\beta.exe'
         $early = New-TestBetaRun -Values @{ LastRanTime = $old; LastFocusOrInputTime = $old; LastInteractiveRunTime = $old }
         $ignored = New-TestBetaRun -Values @{ Classification = (New-TestClassification 'ps-ignore-1') }
         foreach ($Entry in @($outside, $early, $ignored))
         {
-            Get-TestSiblingStatus @($script:AlphaRun, $Entry) | Should -BeExactly 'NoExeMapped' -Because $Entry.Facts.RunPath
+            Get-TestSiblingStatus @($script:AlphaRun, $Entry) | Should -BeExactly 'NotUsed' -Because $Entry.Facts.RunPath
         }
     }
 
@@ -775,10 +770,7 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
 
     It 'keeps a matched exe from another app out of the folder check' {
         $other = New-TestUsedEntry $script:Today @{ ExeInfo = '!!tool.exe!2026/11/01:00:00:00!c1c1!'; ExeName = 'tool.exe'; Target = (New-TestTarget 'Contoso Alpha'); Facts = (New-TestFacts @{ ExeName = 'tool.exe'; RunPath = 'C:\Program Files\Contoso\Beta\tool.exe' }) }
-        # Not Ambiguous; NoExeMapped because Beta's only known exe ran mapped to Alpha (Task 7 fix round 1).
-        Get-TestSiblingStatus @($script:AlphaRun, $other) | Should -BeExactly 'NoExeMapped'
-        # Without Alpha's run, Beta's known exe didn't run, and it's NotUsed.
-        Get-TestSiblingStatus @($other) | Should -BeExactly 'NotUsed'
+        Get-TestSiblingStatus @($script:AlphaRun, $other) | Should -BeExactly 'NotUsed'
     }
 }
 
@@ -811,15 +803,14 @@ Describe 'Get-AUAppUsage exes matched to a target that is not installed (final r
         finally { $script:SuiteApps[0].InstallLocation = $null }
     }
 
-    It 'stays NotUsed when that exe ran before WatchingSince, and isn''t Ambiguous when its target is installed' {
+    It 'stays NotUsed when that exe ran before WatchingSince, or when its target is installed' {
         $old = (New-TestUtc '2026-09-01T00:00:00')
         Get-TestSuiteStatus @((New-TestAbsentTargetRun @{ LastRanTime = $old; LastFocusOrInputTime = $old; LastInteractiveRunTime = $old })) | Should -BeExactly 'NotUsed'
         $apps = @($script:SuiteApps[0], (New-TestApp 'Contoso Cloud Suite' 'Contoso'))
         $run = New-TestAbsentTargetRun @{ Target = (New-TestTarget 'Contoso Cloud Suite' @{ TargetPattern = 'Contoso Cloud Suite*' }); InstallStatus = 'Installed' }
         $known = Get-AUKnownExes $apps $script:SuiteMsi $null @($run)
         $result = Invoke-TestAppUsage -Entries @($run) -Apps $apps -Known $known
-        # Its known exe ran mapped to the installed Cloud Suite, so it's NoExeMapped (Task 7 fix round 1).
-        $result['Contoso Suite 2016'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $result['Contoso Suite 2016'].AppUsageStatus | Should -BeExactly 'NotUsed'
         $result['Contoso Cloud Suite'].AppUsageStatus | Should -BeExactly 'Used'
     }
 }
@@ -1410,56 +1401,30 @@ Describe 'Component (D53 e)' {
     }
 }
 
-Describe 'A known exe that ran mapped to another installed app (D30, Task 7 fix round 1)' {
+Describe 'An add-in under a pattern target (known limitation, Task 7 fix round 2)' {
+    # Pins current behavior so a change is deliberate: a rule whose target pattern matches an app and
+    # its add-in gives the add-in the app's exe, so the add-in reads NotUsed while the app is in use.
+    # A component rule is the fix (PowerStacks ships them for the Zoom and Webex plug-ins).
     BeforeAll {
-        # A broad target gives the plug-in the main app's exe as a known exe; the exe runs mapped to the main app.
-        $script:Main = New-TestApp 'Contoso Alpha'
-        $script:Plugin = New-TestApp 'Contoso Alpha Plugin'
-        $script:PairApps = @($script:Main, $script:Plugin)
-        function New-TestAlphaRun([hashtable]$Values = @{})
-        {
-            $Base = @{ ExeInfo = '!!alpha.exe!2026/11/01:00:00:00!1a2b!'; ExeName = 'alpha.exe'; Target = (New-TestTarget 'Contoso Alpha') }
-            foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
-            return New-TestUsedEntry $script:Today $Base
-        }
+        $script:AddinMappings = New-TestMappings @('{ "id": "ps-contoso-alpha-1", "type": "identity", "when": { "exeName": "alpha.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Alpha*", "publisher": "Contoso*" } }')
+        $script:AddinApps = @((New-TestApp 'Contoso Alpha'), (New-TestApp 'Contoso Alpha Outlook Add-in'))
+        $script:AlphaUsed = New-TestUsedEntry $script:Today @{ Target = (New-TestTarget 'Contoso Alpha' @{ MatchRuleId = 'ps-resolve-product' }) }
+        $script:AddinKnown = Get-AUKnownExes $script:AddinApps @{} $script:AddinMappings @($script:AlphaUsed)
     }
 
-    It 'is NoExeMapped, not NotUsed, for an app whose only known exe ran mapped to another app: <Pattern>' -ForEach @(
-        @{ Pattern = 'alpha.exe' }
-        @{ Pattern = 'alpha*.exe' }
-    ) {
-        $known = New-TestKnown @{ 'Contoso Alpha' = $Pattern; 'Contoso Alpha Plugin' = $Pattern }
-        $usage = Invoke-TestAppUsage -Entries @((New-TestAlphaRun)) -Apps $script:PairApps -Known $known
+    It 'gives the add-in the rule''s exe as a known exe' {
+        @($script:AddinKnown['Contoso Alpha Outlook Add-in']) | Should -Contain 'alpha.exe'
+    }
+
+    It 'reads NotUsed for the add-in without a component rule, while the app is Used' {
+        $usage = Invoke-TestAppUsage -Entries @($script:AlphaUsed) -Apps $script:AddinApps -Known $script:AddinKnown
         $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Used'
-        $usage['Contoso Alpha Plugin'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $usage['Contoso Alpha Outlook Add-in'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 
-    It 'counts a run in the background or as SYSTEM mapped to the other app the same way' {
-        $known = New-TestKnown @{ 'Contoso Alpha' = 'alpha.exe'; 'Contoso Alpha Plugin' = 'alpha.exe' }
-        $system = New-TestAlphaRun @{ UserSid = $script:SystemSid; UserType = 'System'; LastFocusOrInputTime = $null; LastInteractiveRunTime = $null; FocusTotal = [double]0 }
-        $usage = Invoke-TestAppUsage -Entries @($system) -Apps $script:PairApps -Known $known
-        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
-        $usage['Contoso Alpha Plugin'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
-    }
-
-    It 'stays NotUsed when the app has a known exe of its own that didn''t run' {
-        $known = New-TestKnown @{ 'Contoso Alpha' = 'alpha.exe'; 'Contoso Alpha Plugin' = @('alpha.exe', 'alphaplugin.exe') }
-        $usage = Invoke-TestAppUsage -Entries @((New-TestAlphaRun)) -Apps $script:PairApps -Known $known
-        $usage['Contoso Alpha Plugin'].AppUsageStatus | Should -BeExactly 'NotUsed'
-    }
-
-    It 'stays NotUsed when the shared known exe didn''t run since the watching-since date' {
-        $known = New-TestKnown @{ 'Contoso Alpha' = 'alpha.exe'; 'Contoso Alpha Plugin' = 'alpha.exe' }
-        $old = New-TestUsedEntry (New-TestUtc '2026-09-01T00:00:00') @{ ExeInfo = '!!alpha.exe!2026/08/01:00:00:00!1a2b!'; ExeName = 'alpha.exe'; Target = (New-TestTarget 'Contoso Alpha') }
-        $usage = Invoke-TestAppUsage -Entries @($old) -Apps $script:PairApps -Known $known
-        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NotUsed'
-        $usage['Contoso Alpha Plugin'].AppUsageStatus | Should -BeExactly 'NotUsed'
-    }
-
-    It 'doesn''t count a run mapped to a target that isn''t installed' {
-        $known = New-TestKnown @{ 'Contoso Alpha Plugin' = 'alpha.exe' }
-        $elsewhere = New-TestAlphaRun @{ Target = (New-TestTarget 'Contoso Gone') }
-        # The run is unmapped here (final review A2), so the plug-in is Ambiguous, as before.
-        (Invoke-TestAppUsage -Entries @($elsewhere) -Apps @($script:Plugin) -Known $known)['Contoso Alpha Plugin'].AppUsageStatus | Should -BeExactly 'Ambiguous'
+    It 'reads Component for the add-in with a component rule' {
+        $usage = Invoke-TestAppUsage -Entries @($script:AlphaUsed) -Apps $script:AddinApps -Known $script:AddinKnown -ComponentApps @{ 'Contoso Alpha Outlook Add-in' = 'c-comp-alpha-addin-1' }
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Used'
+        $usage['Contoso Alpha Outlook Add-in'].AppUsageStatus | Should -BeExactly 'Component'
     }
 }

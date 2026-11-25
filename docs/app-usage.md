@@ -131,7 +131,7 @@ When App Usage is off, or fails on a run, these fields are blank. An executable 
 | `NoExeMapped` | No executable is mapped to the app: App Usage knows no executable for it, so it can't measure its use. |
 | Blank | App Usage didn't run or failed on this run, the watching-since date isn't known yet, or the script couldn't read every place the app is installed (the device's apps, or a user's apps). Blank never means `NotUsed`. |
 
-App Usage knows an app's executables when Windows Installer lists them as part of the app, when an identity rule whose target matches the app names them in `when.exeName` (a pattern such as `contoso*.exe` covers every name it matches), or when it has seen one of them run and mapped it to the app. An executable that an ignore rule matches isn't one of the app's known executables, so an app whose only known executable is ignored is `NoExeMapped`. An executable mapped to a different app doesn't count as a run of this one. When a known executable ran since the watching-since date but was mapped to a different installed app, it's that app's executable, not this one's: an app left with no known executable of its own is `NoExeMapped`, not `NotUsed`. For example, a rule whose target matches both an app and its plug-in gives the plug-in the app's executable, and when the app runs, the plug-in isn't reported as unused because of it.
+App Usage knows an app's executables when Windows Installer lists them as part of the app, when an identity rule whose target matches the app names them in `when.exeName` (a pattern such as `contoso*.exe` covers every name it matches), or when it has seen one of them run and mapped it to the app. An executable that an ignore rule matches isn't one of the app's known executables, so an app whose only known executable is ignored is `NoExeMapped`. An executable mapped to a different app doesn't count as a run of this one.
 
 ### Executable Usage
 
@@ -312,7 +312,7 @@ The rule that wins sets the app's name pattern, and the installed apps that patt
 | Architecture | Entry is 32-bit, for an executable under `Program Files (x86)`, or 64-bit, for one under `Program Files`. | `ps-resolve-arch` |
 | Install scope | Per-user install belongs to the user who ran the executable from their own profile. | `ps-resolve-scope` |
 
-A target pattern also makes the rule's executable one of the known executables of every installed app the pattern matches. In the `Contoso*` example, Contoso Beta knows the rule's executable too, and when that executable runs and is mapped to Contoso Alpha, it isn't a run of Contoso Beta, and it no longer counts as one of Contoso Beta's known executables: with no known executable of its own, Contoso Beta is reported as `NoExeMapped`, not `NotUsed`. So when someone uses an unmapped executable from inside Contoso Beta's install folder, Contoso Beta is reported as `Ambiguous`, not `NotUsed`. An unmapped executable that runs only in the background or under SYSTEM, such as an updater, doesn't count. To measure each app, give each one its own rule with a target that matches only that app, for example `Contoso Alpha*` and `Contoso Beta*`.
+A target pattern also makes the rule's executable one of the known executables of every installed app the pattern matches. In the `Contoso*` example, Contoso Beta knows the rule's executable too, and when that executable runs and is mapped to Contoso Alpha, it isn't a run of Contoso Beta. So when someone uses an unmapped executable from inside Contoso Beta's install folder, Contoso Beta is reported as `Ambiguous`, not `NotUsed`. An unmapped executable that runs only in the background or under SYSTEM, such as an updater, doesn't count. To measure each app, give each one its own rule with a target that matches only that app, for example `Contoso Alpha*` and `Contoso Beta*`.
 
 A check that has nothing to go on, or that would rule out every app, is skipped. When a check leaves one app, the executable is mapped to it. If the candidates came from one of your rules, your rule's ID is reported, so if you delete the rule, the executable is mapped again from the rules that remain. If they came from PowerStacks rules, the check's ID is reported as the rule ID.
 
@@ -454,6 +454,8 @@ An app that any component rule matches is reported as `Component`, unless it's `
 A component never owns executables by its install folder. When a component shares its main app's folder, for example the Python core interpreter beside Python itself, an executable in that folder is mapped to the main app.
 
 You can add components in your file. Known limitation: you can't unmark an app that a PowerStacks rule marks as a component.
+
+Known limitation: an add-in or plug-in whose name matches a mapping rule's target pattern, for example Zoom Outlook Plugin under `Zoom*`, is given that rule's executable, so it can be reported as `NotUsed` while its main app is in use. Mark such an app with a component rule. PowerStacks ships component rules for the Zoom and Webex plug-ins.
 
 ### Examples
 
