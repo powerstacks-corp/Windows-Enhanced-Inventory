@@ -3306,8 +3306,9 @@ function Get-AUOwnInstallFolder
     clarified), ProgramData, Windows and any folder under it, Users, a user profile root
     (Users\<name>, Public included), and a user's AppData, AppData\Local, AppData\Local\Programs,
     AppData\Roaming, and AppData\LocalLow, on any drive. Compared ignoring case, with trailing \
-    trimmed. A folder that holds another app's own folder is a vendor root too, but that takes the
-    whole app list (New-AUAppIndex VendorRoots), so callers check it there.
+    trimmed. A folder that holds another app's own folder is a vendor root, left out of ps-own-folder
+    mapping only (New-AUAppIndex VendorRoots); the install-folder check still uses it, so an app
+    installed in a vendor folder is Ambiguous, never a false NotUsed (D30).
 .PARAMETER App
     The installed-app entry.
 #>
@@ -5433,8 +5434,8 @@ function New-AUAppIndex
     decides. An app in ComponentApps never enters ByOwnFolder, so a component that shares its main
     app's folder can't tie with it (Ruling 16). VendorRoots (ignoring case) holds each own folder
     that holds another app's own folder below it, one with a different trimmed DisplayName that
-    isn't a component: a vendor folder, never one app's own (D53 b clarified), so it's left out of
-    ByOwnFolder, and Get-AUAppUsage's install-folder check skips it. Components (ComponentApps, or
+    isn't a component: a vendor folder, never one app's own for mapping (D53 b clarified), so it's
+    left out of ByOwnFolder. Get-AUAppUsage's install-folder check doesn't use it (D30). Components (ComponentApps, or
     $null) lets Resolve-AUIdentity tell components from the other candidates (D53 e clarified).
 .PARAMETER Apps
     The installed-app entries (Task 13 shape).
@@ -5835,8 +5836,8 @@ function Get-AUAppUsage
     app among its CandidateTargets ran since then, or, for an app that would otherwise be NotUsed, an
     unmapped exe ran since then whose name is one of the app's known or mapped exes, a wildcard known
     exe compared with -like (D30), or an unmapped exe with credited use since then whose RunPath is
-    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root or a vendor
-    root, New-AUAppIndex VendorRoots), as for a
+    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root; a vendor root
+    still counts here), as for a
     sibling under a target pattern that matches several apps, or an unmapped exe with credited use
     since then, not ignored and not of the Windows role, whose normalized company is the app's
     normalized publisher and whose ProductName or FileDescription shares a word with the app's
@@ -5898,7 +5899,7 @@ function Get-AUAppUsage
         return $Result
     }
 
-    $Index = New-AUAppIndex $Apps -ComponentApps $ComponentApps
+    $Index = New-AUAppIndex $Apps
     $States = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Trimmed in $Inventory.Values)
     {
@@ -6067,14 +6068,14 @@ function Get-AUAppUsage
                             if ($Hit) { $Status = 'Ambiguous'; break }
                         }
                     }
-                    # An unmatched exe with credited use from inside the app's own install folder (final review A1),
-                    # never a vendor root (D53 b clarified).
+                    # An unmatched exe with credited use from inside the app's own install folder (final review A1).
+                    # A vendor root still counts here, so its app is never a false NotUsed (D30).
                     if ($Status -ceq 'NotUsed' -and $UnmatchedFolders.Count -gt 0 -and $null -ne $AppsByName[$Trimmed])
                     {
                         foreach ($App in $AppsByName[$Trimmed])
                         {
                             $Folder = Get-AUOwnInstallFolder $App
-                            if ($Folder -and $UnmatchedFolders.Contains($Folder) -and -not $Index.VendorRoots.Contains($Folder)) { $Status = 'Ambiguous'; break }
+                            if ($Folder -and $UnmatchedFolders.Contains($Folder)) { $Status = 'Ambiguous'; break }
                         }
                     }
                 }

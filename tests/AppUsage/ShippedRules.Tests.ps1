@@ -263,6 +263,20 @@ Describe 'Shipped rules on the final review''s layouts (D53 clarified)' {
             $run.Usage[$script:TrueViewName].AppLastUsedDate | Should -BeNullOrEmpty
         }
 
+        It 'keeps TrueView in C:\Program Files\Autodesk from reading Used or Ambiguous from the ignored AdODIS exes (correction ruling)' {
+            # The install-folder Ambiguous check reads the raw InstallLocation again (vendor roots are left
+            # out of ps-own-folder mapping only), and C:\Program Files\Autodesk is a shared location; the
+            # ignore rules keep the AdODIS runs out of every check, the publisher guard included.
+            $run = Get-TestRunUsage $script:AdOdis $script:AutodeskApps
+            foreach ($Entry in $run.Entries) { $Entry.Classification.Ignored | Should -BeTrue -Because $Entry.ExeName }
+            $usage = $run.Usage[$script:TrueViewName]
+            $usage.AppUsageStatus | Should -BeExactly 'NotUsed'
+            $usage.AppUsersWithUse | Should -Be 0
+            $usage.AppMappedExeCount | Should -Be 0
+            # Without the ignore rules, the same runs would be unmapped use from Autodesk, Inc.
+            @($run.Entries | Where-Object { $_.Classification.IgnoreRuleId -like 'ps-ignore-adodis-*' }).Count | Should -Be $script:AdOdis.Count
+        }
+
         It 'maps dwgviewr.exe to TrueView by ps-dwgtrueview-1, not by the vendor folder' {
             $facts = New-TestFacts 'dwgviewr.exe' 'Autodesk, Inc.' @{ RunPath = 'C:\Program Files\Autodesk\DWG TrueView 2026 - English\dwgviewr.exe'; FileProductName = 'DWG TrueView'; FileDescription = 'DWG TrueView' }
             $run = Get-TestRunUsage (@($facts) + $script:AdOdis) $script:AutodeskApps

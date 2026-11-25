@@ -777,14 +777,16 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         (Invoke-TestAppUsage -Entries @($tool) -Apps $apps -Known $known)['Fabrikam Legacy Tool'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 
-    It 'never counts a vendor root, a folder that holds another app''s own folder, for the folder check (D53 b clarified)' {
-        # Another publisher's exe, so only the folder check can make Beta Ambiguous.
+    It 'still counts a vendor root, a folder that holds another app''s own folder, for the folder check, so the app is Ambiguous, never NotUsed (D30, correction ruling)' {
+        # Another publisher's exe, so only the folder check can make Beta Ambiguous. A vendor root is
+        # left out of ps-own-folder mapping only.
         $facts = New-TestFacts @{ ExeName = 'update.exe'; RunPath = 'C:\Program Files\Contoso\Beta\bin\update.exe'; FileCompanyName = 'Fabrikam'; FileProductName = 'Fabrikam Updater'; FileDescription = 'Fabrikam Updater' }
         $update = New-TestBetaRun $facts.RunPath -Values @{ ExeName = 'update.exe'; ExeInfo = '!!update.exe!2026/11/01:00:00:00!b2b2!'; Facts = $facts }
         Get-TestSiblingStatus @($script:AlphaRun, $update) | Should -BeExactly 'Ambiguous'
         $apps = @($script:SiblingApps) + @((New-TestApp 'Contoso Beta Viewer' 'Contoso' @{ InstallLocation = 'C:\Program Files\Contoso\Beta\Viewer' }))
         $known = Get-AUKnownExes $apps @{} $script:SiblingMappings @($script:AlphaRun, $update)
-        (Invoke-TestAppUsage -Entries @($script:AlphaRun, $update) -Apps $apps -Known $known)['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        (New-AUAppIndex $apps).VendorRoots.Contains('C:\Program Files\Contoso\Beta\') | Should -BeTrue
+        (Invoke-TestAppUsage -Entries @($script:AlphaRun, $update) -Apps $apps -Known $known)['Contoso Beta'].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
     It 'stays NotUsed when the unmatched exe ran outside the folder, before WatchingSince, or is ignored' {
