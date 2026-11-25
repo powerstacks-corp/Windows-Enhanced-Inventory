@@ -1,0 +1,20 @@
+{
+    "apps": [
+        { "AppName": "Contoso Alpha", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "Used" },
+        { "AppName": "Contoso Beta", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "RanNotUsed" },
+        { "AppName": "Contoso Gamma", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "NotUsed" },
+        { "AppName": "Contoso Delta", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "Ambiguous" },
+        { "AppName": "Contoso Epsilon", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "NoExeMapped" },
+        { "AppName": "Contoso Zeta", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "NotCovered" },
+        { "AppName": "Contoso Runtime A", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "Component" },
+        { "AppName": "Contoso Runtime B", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": "Component" },
+        { "AppName": "Contoso Eta", "AppPublisher": "Contoso", "AppType": "Win32", "AppUsageStatus": null },
+        { "AppName": "ContosoStore.App", "AppPublisher": "Contoso", "AppType": "UWP", "AppUsageStatus": "Used" },
+        { "AppName": "ContosoStore.Other", "AppPublisher": "Contoso", "AppType": "UWP", "AppUsageStatus": "NoExeMapped" }
+    ],
+    "exes": [
+        { "ExeName": "alpha.exe", "AppName": "Contoso Alpha" },
+        { "ExeName": "beta.exe", "AppName": "Contoso Beta" },
+        { "ExeName": "gamma.exe", "AppName": "Contoso Gamma" }
+    ]
+}
