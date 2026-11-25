@@ -662,6 +662,32 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
             (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeNullOrEmpty
         }
 
+        It 'counts a run with zero focus as use for a customer-file identity rule with backgroundUse (D38, D53 d)' {
+            $Dir = Join-Path (Resolve-Path 'TestDrive:\').ProviderPath 'customer-background'
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            $CustomerPath = Join-Path $Dir 'customer-mappings.json'
+            [IO.File]::WriteAllText($CustomerPath, '{ "schemaVersion": 1, "customer": { "identityRules": [ { "id": "c-sync-1", "type": "identity", "when": { "exeName": "contososync.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Sync", "publisher": "Contoso*" }, "backgroundUse": true } ] } }')
+            $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+            $m = Get-AUMappings -Embedded '' -BesideDir $RepoRoot -CustomerPath $CustomerPath
+            $m.Errors | Should -BeNullOrEmpty
+            $sync = New-TestApp 'Contoso Sync' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso Sync' }
+            $facts = New-TestFacts @{ ExeName = 'contososync.exe'; RunPath = 'C:\Program Files\Contoso Sync\contososync.exe'; LocationClass = 'ProgramFiles'; FileCompanyName = 'Contoso Ltd.'; FileProductName = 'Contoso Sync'; FileDescription = 'Contoso Sync' }
+            $entry = New-TestRuleEntry $facts @($sync) $m @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+            $entry.Target.MatchSection | Should -BeExactly 'Customer'
+            $entry.Target.MatchRuleId | Should -BeExactly 'c-sync-1'
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            (ConvertTo-AUStoredTarget $entry.Target).BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($sync) @{} $m
+            $usage['Contoso Sync'].AppUsageStatus | Should -BeExactly 'Used'
+            $usage['Contoso Sync'].AppLastUsedDate | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+            # Without the flag, the same run is only a background run.
+            [IO.File]::WriteAllText($CustomerPath, [IO.File]::ReadAllText($CustomerPath).Replace(', "backgroundUse": true', ''))
+            $m = Get-AUMappings -Embedded '' -BesideDir $RepoRoot -CustomerPath $CustomerPath
+            $entry = New-TestRuleEntry $facts @($sync) $m @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+            $entry.Target.BackgroundUse | Should -BeExactly $false
+            (Get-TestRuleUsage @($entry) @($sync) @{} $m)['Contoso Sync'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+        }
+
         It 'gives no credited use from the flag while the exe is unmapped (Ruling 13)' {
             $entry = New-TestOneDriveEntry @{ Target = (New-TestUnresolved @('Microsoft OneDrive', 'Microsoft OneDrive Beta')) }
             $entry.Target | Add-Member -NotePropertyName BackgroundUse -NotePropertyValue $true
@@ -749,6 +775,16 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         $tool = New-TestBetaRun $Run -Values @{ ExeName = 'tool.exe'; ExeInfo = '!!tool.exe!2026/11/01:00:00:00!f1f1!' }
         $known = Get-AUKnownExes $apps @{ 'c:\program files\fabrikam\legacy.exe' = $code } $null @($tool)
         (Invoke-TestAppUsage -Entries @($tool) -Apps $apps -Known $known)['Fabrikam Legacy Tool'].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+
+    It 'never counts a vendor root, a folder that holds another app''s own folder, for the folder check (D53 b clarified)' {
+        # Another publisher's exe, so only the folder check can make Beta Ambiguous.
+        $facts = New-TestFacts @{ ExeName = 'update.exe'; RunPath = 'C:\Program Files\Contoso\Beta\bin\update.exe'; FileCompanyName = 'Fabrikam'; FileProductName = 'Fabrikam Updater'; FileDescription = 'Fabrikam Updater' }
+        $update = New-TestBetaRun $facts.RunPath -Values @{ ExeName = 'update.exe'; ExeInfo = '!!update.exe!2026/11/01:00:00:00!b2b2!'; Facts = $facts }
+        Get-TestSiblingStatus @($script:AlphaRun, $update) | Should -BeExactly 'Ambiguous'
+        $apps = @($script:SiblingApps) + @((New-TestApp 'Contoso Beta Viewer' 'Contoso' @{ InstallLocation = 'C:\Program Files\Contoso\Beta\Viewer' }))
+        $known = Get-AUKnownExes $apps @{} $script:SiblingMappings @($script:AlphaRun, $update)
+        (Invoke-TestAppUsage -Entries @($script:AlphaRun, $update) -Apps $apps -Known $known)['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 
     It 'stays NotUsed when the unmatched exe ran outside the folder, before WatchingSince, or is ignored' {

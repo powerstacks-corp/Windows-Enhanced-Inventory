@@ -632,6 +632,64 @@ Describe 'Resolve-AUIdentity' {
             $r.ResolvedAppName | Should -BeExactly 'Contoso Beta'
         }
     }
+
+    Context 'Component candidates (D53 e, final review B1)' {
+        BeforeAll {
+            $script:ContosoRule = New-TestMappings -PowerStacks @($script:RuleContoso)
+            $script:AlphaCode = '{aaaaaaaa-0000-0000-0000-00000000a1fa}'
+            $script:Alpha = New-TestApp 'Contoso Alpha' 'Contoso'
+            $script:AlphaParts = New-TestApp 'Contoso Alpha Parts' 'Contoso' @{ ProductCode = $script:AlphaCode }
+            $script:AlphaApps = @($script:AlphaParts, $script:Alpha)
+            $script:AlphaComponents = @{ 'Contoso Alpha Parts' = 'c-comp-alpha-1' }
+            $script:AlphaIndex = New-AUAppIndex $script:AlphaApps -ComponentApps $script:AlphaComponents
+            # The Installer owner is the component; the product name names the main app.
+            $script:AlphaFacts = @{ FileCompanyName = 'Contoso'; FileProductName = 'Contoso Alpha'; MsiProductCode = $script:AlphaCode; RunPath = 'C:\Apps\Alpha\tool.exe' }
+        }
+
+        It 'drops a component from a rule''s candidates when another app is left' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:ContosoRule $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-contoso-1'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+        }
+
+        It 'lets a later rule map the exe when every candidate of a hit is a component' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp)
+            $r = Resolve-AUIdentity (New-TestFacts $script:AlphaFacts) $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchRuleId | Should -BeExactly 'ps-arp-compare'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha'
+        }
+
+        It 'uses the component hit when no later rule maps the exe' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp)
+            $facts = New-TestFacts @{ FileCompanyName = 'Contoso'; FileProductName = 'Contoso Updater'; MsiProductCode = $script:AlphaCode }
+            $r = Resolve-AUIdentity $facts $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-own-msi'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+            # A later rule whose app isn't installed is no hit while the component hit waits.
+            $absent = '{ "id": "ps-contoso-absent-1", "type": "identity", "when": { "exeName": "tool.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Omega*", "publisher": "Contoso*" } }'
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp, $absent)
+            $r = Resolve-AUIdentity $facts $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchRuleId | Should -BeExactly 'ps-own-msi'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+        }
+
+        It 'keeps a customer rule''s component match over a later PowerStacks rule (D38)' {
+            $m = New-TestMappings -Customer @('{ "id": "c-parts-1", "type": "identity", "when": { "exeName": "tool.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Alpha Parts", "publisher": "Contoso*" } }') -PowerStacks @($script:RuleArp)
+            $r = Resolve-AUIdentity (New-TestFacts $script:AlphaFacts) $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'Customer'
+            $r.MatchRuleId | Should -BeExactly 'c-parts-1'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+        }
+
+        It 'treats every app as a candidate when the index has no components' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:ContosoRule $script:AlphaApps
+            $r.MatchSection | Should -BeExactly 'None'
+            @($r.CandidateTargets) | Should -Be @('Contoso Alpha Parts', 'Contoso Alpha')
+        }
+    }
 }
 
 Describe 'ps-own-folder (D53 b)' {
@@ -691,12 +749,62 @@ Describe 'ps-own-folder (D53 b)' {
         @{ Location = 'C:\Users\Public' }
         @{ Location = 'C:\Users\a\AppData\Roaming' }
         @{ Location = 'C:\ProgramData' }
+        @{ Location = 'C:\Program Files\Autodesk' }
+        @{ Location = 'C:\Program Files (x86)\Autodesk\' }
+        @{ Location = 'C:\Program Files\Dell' }
+        @{ Location = 'C:\Program Files (x86)\Dell' }
+        @{ Location = 'C:\Program Files\Adobe' }
+        @{ Location = 'C:\Program Files (x86)\Adobe' }
     ) {
         Get-AUOwnInstallFolder (New-TestApp 'Shared' 'Fabrikam' @{ InstallLocation = $Location }) | Should -BeNullOrEmpty
     }
 
     It 'Get-AUOwnInstallFolder returns an app''s own folder ending with \' {
         Get-AUOwnInstallFolder (New-TestApp 'Git' 'The Git Development Community' @{ InstallLocation = 'C:\Program Files\Git' }) | Should -BeExactly 'C:\Program Files\Git\'
+    }
+
+    It 'Get-AUOwnInstallFolder still returns an app''s own folder below a vendor folder' {
+        Get-AUOwnInstallFolder (New-TestApp 'Adobe Photoshop 2026' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe\Adobe Photoshop 2026' }) | Should -BeExactly 'C:\Program Files\Adobe\Adobe Photoshop 2026\'
+        Get-AUOwnInstallFolder (New-TestApp 'Dell Display Manager' 'Dell Inc.' @{ InstallLocation = 'C:\Program Files (x86)\Dell\Dell Display Manager 2' }) | Should -BeExactly 'C:\Program Files (x86)\Dell\Dell Display Manager 2\'
+    }
+
+    Context 'A vendor root is never an own folder (D53 b, final review A1)' {
+        BeforeAll {
+            # Contoso Suite records the vendor folder that also holds Contoso Viewer's own folder.
+            $script:VendorApps = @(
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso' })
+                (New-TestApp 'Contoso Viewer' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\Viewer\' })
+            )
+        }
+
+        It 'doesn''t map the vendor''s other exes to the app whose install folder holds another app''s own folder' {
+            $index = New-AUAppIndex $script:VendorApps
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeFalse
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\Viewer\') | Should -BeTrue
+            $index.VendorRoots.Contains('C:\PROGRAM FILES\CONTOSO\') | Should -BeTrue
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'update.exe'; RunPath = 'C:\Program Files\Contoso\Updater\update.exe' }) $script:Folder $script:VendorApps -AppIndex $index
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'viewer.exe'; RunPath = 'C:\Program Files\Contoso\Viewer\bin\viewer.exe' }) $script:Folder $script:VendorApps -AppIndex $index
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Viewer'
+        }
+
+        It 'keeps the folder when only the same app, or a component, records a folder below it' {
+            $apps = @(
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso' })
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\x64'; Scope = $script:TestSid })
+                (New-TestApp 'Contoso Runtime' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\Runtime' })
+            )
+            $index = New-AUAppIndex $apps -ComponentApps @{ 'Contoso Runtime' = 'c-comp-runtime-1' }
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeTrue
+            $index.VendorRoots.Count | Should -Be 0
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'suite.exe'; RunPath = 'C:\Program Files\Contoso\suite.exe' }) $script:Folder $apps -AppIndex $index
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Suite'
+            # Without the component rule, the runtime is another app, so the folder is a vendor root.
+            (New-AUAppIndex $apps).ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeFalse
+        }
     }
 
     It 'never maps an unverified build by folder (Ruling 10)' {

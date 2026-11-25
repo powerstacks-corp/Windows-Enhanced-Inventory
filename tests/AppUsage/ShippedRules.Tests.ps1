@@ -196,3 +196,158 @@ Describe 'Plug-ins beside their main app (Task 7 fix round 1)' {
         $usage[$Plugin].AppUsageStatus | Should -BeExactly 'Component'
     }
 }
+
+Describe 'Shipped rules on the final review''s layouts (D53 clarified)' {
+    BeforeAll {
+        $script:Watching = [datetime]::SpecifyKind([datetime]'2026-10-01T00:00:00', 'Utc')
+        $script:Today = [datetime]::SpecifyKind([datetime]'2026-11-21T09:45:12', 'Utc')
+
+        # Each exe used today by an interactive user, matched and classified the way Invoke-AppUsage does
+        # it, with the run's component apps and app index; then the apps' usage.
+        function Get-TestRunUsage([object[]]$FactsList, [object[]]$Apps, [hashtable]$MsiFileMap = @{})
+        {
+            $Components = Get-AUComponentApps -Apps $Apps -Mappings $script:Shipped
+            $Index = New-AUAppIndex $Apps -ComponentApps $Components
+            $Entries = @(foreach ($Facts in $FactsList)
+                {
+                    $Identity = Resolve-AUIdentity -Facts $Facts -Mappings $script:Shipped -InstalledApps $Apps -AppIndex $Index
+                    $Target = Resolve-AUTarget -Identity $Identity -StoredTarget $null -Mappings $script:Shipped
+                    $Classification = Get-AUClassification -Facts $Facts -Mappings $script:Shipped -MatchSection $Target.MatchSection
+                    $Role = Get-AURole -Facts $Facts -Target $Target -Classification $Classification -InstalledApps $Apps -AppIndex $Index
+                    $Exe = [string]$Facts.ExeName
+                    [pscustomobject][ordered]@{
+                        UserSid = [string]$Facts.UserSid; ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; FirstSeen = $script:Watching
+                        Counted = @{}; ArchivedFocus = [double]0; ArchivedInput = [double]0
+                        LastFocusOrInputTime = $script:Today; LastInteractiveRunTime = $script:Today; LastRanTime = $script:Today
+                        Facts = $Facts; FactsVerified = $true; StoredTarget = $null; FocusTotal = [double]120
+                        Target = $Target; Classification = $Classification; Role = $Role; UserType = 'Local'; InstallStatus = 'Installed'
+                    }
+                })
+            $Known = Get-AUKnownExes $Apps $MsiFileMap $script:Shipped $Entries
+            $Inventory = @(foreach ($App in $Apps) { [pscustomobject]@{ AppName = $App.DisplayName } })
+            $ScopeRead = @{ Machine = 'Read'; 'S-1-5-21-1111111111-2222222222-3333333333-1001' = 'Read' }
+            $Usage = Get-AUAppUsage -Entries $Entries -InventoryApps $Inventory -KnownExesByApp $Known -WatchingSince $script:Watching -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $true -ComponentApps $Components
+            return [pscustomobject]@{ Entries = $Entries; Usage = $Usage }
+        }
+    }
+
+    Context 'Autodesk on John''s PC (final review A1)' {
+        BeforeAll {
+            $script:TrueViewName = 'Autodesk DWG TrueView 2026 - English'
+            $script:TrueView = New-TestApp $script:TrueViewName 'Autodesk, Inc.' @{ InstallLocation = 'C:\Program Files\Autodesk' }
+            $script:AutodeskApps = @($script:Neighbors) + @($script:TrueView, (New-TestApp 'Autodesk CER' 'Autodesk Inc.'))
+            $Setup = 'C:\Program Files\Autodesk\AdODIS\V1\Setup\'
+            $Delivery = 'Autodesk Desktop Delivery Application'
+            # The AdODIS installer and updater exes the user ran, with their file facts from john-run.json.
+            $script:AdOdis = @(
+                (New-TestFacts 'AdskExecutorProxy.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'AdskExecutorProxy.exe'; FileProductName = $Delivery; FileDescription = "$Delivery CLI"; Subsystem = 'Console' })
+                (New-TestFacts 'AdskUpdateCheck.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'AdskUpdateCheck.exe'; FileProductName = $Delivery; FileDescription = "$Delivery CLI"; Subsystem = 'Console' })
+                (New-TestFacts 'DownloadManager.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'DownloadManager.exe'; FileProductName = $Delivery; FileDescription = "$Delivery CLI"; Subsystem = 'Console' })
+                (New-TestFacts 'AdskAccessServiceHost.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'AdskAccessServiceHost.exe'; FileProductName = $Delivery; FileDescription = "$Delivery Service" })
+                (New-TestFacts 'AdskAccessService.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'AdskAccessService.exe'; FileProductName = 'Autodesk Installer'; FileDescription = 'Autodesk Desktop Agent' })
+                (New-TestFacts 'Installer.exe' 'Autodesk, Inc.' @{ RunPath = 'C:\Program Files\Autodesk\AdODIS\V1\Installer.exe'; FileProductName = 'Autodesk Installer'; FileDescription = 'Autodesk Installer' })
+                (New-TestFacts 'install_manager.exe' 'Autodesk, Inc.' @{ RunPath = $Setup + 'install_manager.exe'; FileProductName = 'Autodesk Installer'; FileDescription = 'Autodesk Installer'; Subsystem = 'Console' })
+                (New-TestFacts 'upi.exe' $null @{ RunPath = $Setup + 'CER\CER\upi.exe'; FileProductName = 'Autodesk Upi'; FileDescription = 'Autodesk Upi'; Subsystem = 'Console' })
+            )
+        }
+
+        It 'ignores the AdODIS installer and updater exes, so TrueView reads NotUsed, not Used, from them' {
+            $run = Get-TestRunUsage $script:AdOdis $script:AutodeskApps
+            foreach ($Entry in $run.Entries)
+            {
+                $Entry.Classification.Ignored | Should -BeTrue -Because $Entry.ExeName
+                $Entry.Classification.IgnoreRuleId | Should -Match '^ps-ignore-adodis-' -Because $Entry.ExeName
+                $Entry.Target.MatchSection | Should -BeExactly 'None' -Because $Entry.ExeName
+            }
+            $run.Usage[$script:TrueViewName].AppUsageStatus | Should -BeExactly 'NotUsed'
+            $run.Usage[$script:TrueViewName].AppLastUsedDate | Should -BeNullOrEmpty
+        }
+
+        It 'maps dwgviewr.exe to TrueView by ps-dwgtrueview-1, not by the vendor folder' {
+            $facts = New-TestFacts 'dwgviewr.exe' 'Autodesk, Inc.' @{ RunPath = 'C:\Program Files\Autodesk\DWG TrueView 2026 - English\dwgviewr.exe'; FileProductName = 'DWG TrueView'; FileDescription = 'DWG TrueView' }
+            $run = Get-TestRunUsage (@($facts) + $script:AdOdis) $script:AutodeskApps
+            $run.Entries[0].Target.MatchRuleId | Should -BeExactly 'ps-dwgtrueview-1'
+            $run.Entries[0].Target.ResolvedAppName | Should -BeExactly $script:TrueViewName
+            $run.Usage[$script:TrueViewName].AppUsageStatus | Should -BeExactly 'Used'
+            $run.Usage[$script:TrueViewName].AppMappedExeCount | Should -Be 1
+        }
+    }
+
+    Context 'Components as rule candidates (final review B1)' {
+        It 'maps python.exe in a python.org install to Python, not its Executables part, and Python reads Used' {
+            $code = '{8a5d8c2f-3e3e-4b1e-9c7a-313300000001}'
+            $apps = @($script:Neighbors) + @(
+                (New-TestApp 'Python 3.13.3 (64-bit)' 'Python Software Foundation')
+                (New-TestApp 'Python 3.13.3 Executables (64-bit)' 'Python Software Foundation' @{ ProductCode = $code })
+                (New-TestApp 'Python 3.13.3 Core Interpreter (64-bit)' 'Python Software Foundation' @{ ProductCode = '{8a5d8c2f-3e3e-4b1e-9c7a-313300000002}' })
+                (New-TestApp 'Python 3.13.3 Standard Library (64-bit)' 'Python Software Foundation' @{ ProductCode = '{8a5d8c2f-3e3e-4b1e-9c7a-313300000003}' })
+                (New-TestApp 'Python Launcher' 'Python Software Foundation')
+            )
+            $path = 'C:\Program Files\Python313\python.exe'
+            $facts = New-TestFacts 'python.exe' 'Python Software Foundation' @{ RunPath = $path; FileProductName = 'Python'; FileDescription = 'Python'; FileVersion = '3.13.3'; ProductVersion = '3.13.3'; MsiProductCode = $code; Subsystem = 'Console' }
+            $run = Get-TestRunUsage @($facts) $apps @{ $path.ToLowerInvariant() = $code }
+            $run.Entries[0].Target.MatchRuleId | Should -BeExactly 'ps-arp-compare'
+            $run.Entries[0].Target.ResolvedAppName | Should -BeExactly 'Python 3.13.3 (64-bit)'
+            $run.Usage['Python 3.13.3 (64-bit)'].AppUsageStatus | Should -BeExactly 'Used'
+            $run.Usage['Python 3.13.3 Executables (64-bit)'].AppUsageStatus | Should -BeExactly 'Component'
+        }
+
+        It 'resolves the same-publisher Zoom Workplace and Zoom Outlook Plugin tie to Workplace' {
+            $apps = @($script:Neighbors) + @((New-TestApp 'Zoom Workplace' 'Zoom Communications, Inc.'), (New-TestApp 'Zoom Outlook Plugin' 'Zoom Communications, Inc.'))
+            $run = Get-TestRunUsage @((New-TestFacts 'Zoom.exe' 'Zoom Communications, Inc.')) $apps
+            $run.Entries[0].Target.MatchRuleId | Should -BeExactly 'ps-zoom-1'
+            $run.Entries[0].Target.ResolvedAppName | Should -BeExactly 'Zoom Workplace'
+            $run.Usage['Zoom Workplace'].AppUsageStatus | Should -BeExactly 'Used'
+            $run.Usage['Zoom Outlook Plugin'].AppUsageStatus | Should -BeExactly 'Component'
+        }
+
+        It 'keeps dotnet.exe mapped to .NET Host when nothing else claims it' {
+            $code = '{5a66e598-37bd-4c8a-a7cb-a71c32ab0001}'
+            $name = 'Microsoft .NET Host - 8.0.34 (x64)'
+            $apps = @($script:Neighbors) + @((New-TestApp $name 'Microsoft Corporation' @{ ProductCode = $code }))
+            $path = 'C:\Program Files\dotnet\dotnet.exe'
+            $facts = New-TestFacts 'dotnet.exe' 'Microsoft Corporation' @{ RunPath = $path; FileProductName = "Microsoft$([char]0x00AE) .NET"; FileDescription = '.NET Host'; MsiProductCode = $code; Subsystem = 'Console' }
+            $run = Get-TestRunUsage @($facts) $apps @{ $path.ToLowerInvariant() = $code }
+            $run.Entries[0].Target.MatchRuleId | Should -BeExactly 'ps-own-msi'
+            $run.Entries[0].Target.ResolvedAppName | Should -BeExactly $name
+            $run.Usage[$name].AppUsageStatus | Should -BeExactly 'Used'
+        }
+    }
+
+    Context 'Microsoft 365 Access Runtime (final review B2)' {
+        It 'is a component' {
+            (Get-AUComponentApps -Apps @((New-TestApp 'Microsoft 365 Access Runtime - en-us' 'Microsoft Corporation')) -Mappings $script:Shipped)['Microsoft 365 Access Runtime - en-us'] | Should -Match '^ps-comp-'
+        }
+
+        It 'maps WINWORD.EXE to Microsoft 365 Apps beside the Access Runtime, <Layout>, and Microsoft 365 Apps reads Used' -ForEach @(
+            @{ Layout = 'in one Click-to-Run folder'; Folder = 'C:\Program Files\Microsoft Office' }
+            @{ Layout = 'with no install folder recorded'; Folder = $null }
+        ) {
+            $apps = @($script:Neighbors) + @(
+                (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = $Folder })
+                (New-TestApp 'Microsoft 365 Access Runtime - en-us' 'Microsoft Corporation' @{ InstallLocation = $Folder })
+            )
+            $facts = New-TestFacts 'WINWORD.EXE' 'Microsoft Corporation' @{ RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word' }
+            $run = Get-TestRunUsage @($facts) $apps
+            $run.Entries[0].Target.ResolvedAppName | Should -BeExactly 'Microsoft 365 Apps for enterprise - en-us'
+            $run.Entries[0].Target.CandidateTargets | Should -BeNullOrEmpty
+            $run.Usage['Microsoft 365 Apps for enterprise - en-us'].AppUsageStatus | Should -BeExactly 'Used'
+            $run.Usage['Microsoft 365 Access Runtime - en-us'].AppUsageStatus | Should -BeExactly 'Component'
+        }
+    }
+
+    Context 'Narrowed named-rule targets (final review B Minor 4)' {
+        It '<Id> no longer gives <Sibling> the main exe as a known exe, and still maps <Exe> to <App>' -ForEach @(
+            @{ Id = 'ps-imazing-1'; Exe = 'iMazing.exe'; Company = 'DigiDNA'; App = 'iMazing'; AppPublisher = 'DigiDNA'; Sibling = 'iMazing Converter' }
+            @{ Id = 'ps-acrobat-1'; Exe = 'Acrobat.exe'; Company = 'Adobe Systems Incorporated'; App = 'Adobe Acrobat (64-bit)'; AppPublisher = 'Adobe'; Sibling = 'Adobe Acrobat Reader' }
+        ) {
+            $apps = @($script:Neighbors) + @((New-TestApp $App $AppPublisher), (New-TestApp $Sibling $AppPublisher))
+            $r = Resolve-AUIdentity (New-TestFacts $Exe $Company) $script:Shipped $apps
+            $r.MatchRuleId | Should -BeExactly $Id
+            $r.ResolvedAppName | Should -BeExactly $App
+            $known = Get-AUKnownExes $apps @{} $script:Shipped @()
+            @($known[$App]) | Should -Contain $Exe.ToLowerInvariant()
+            @($known[$Sibling]) | Should -Not -Contain $Exe.ToLowerInvariant()
+        }
+    }
+}

@@ -3302,10 +3302,12 @@ function Get-AUOwnInstallFolder
     ByOwnFolder), which must not take a shared folder for the app's own: only InstallLocation counts
     (a DisplayIcon or UninstallString folder can be a shared updater's, such as Click-to-Run's), and
     a shared location never does (Ruling 9): a drive root, Program Files, Program Files (x86), their
-    Common Files and WindowsApps, ProgramData, Windows and any folder under it, Users, a user profile
-    root (Users\<name>, Public included), and a user's AppData, AppData\Local, AppData\Local\Programs,
+    Common Files and WindowsApps, the Autodesk, Dell, and Adobe vendor folders in either (D53 b
+    clarified), ProgramData, Windows and any folder under it, Users, a user profile root
+    (Users\<name>, Public included), and a user's AppData, AppData\Local, AppData\Local\Programs,
     AppData\Roaming, and AppData\LocalLow, on any drive. Compared ignoring case, with trailing \
-    trimmed.
+    trimmed. A folder that holds another app's own folder is a vendor root too, but that takes the
+    whole app list (New-AUAppIndex VendorRoots), so callers check it there.
 .PARAMETER App
     The installed-app entry.
 #>
@@ -3320,7 +3322,7 @@ function Get-AUOwnInstallFolder
 }#endfunction
 
 # Folders that hold many apps, never one app's install folder (Get-AUOwnInstallFolder, Ruling 9). -match ignores case.
-$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Windows(\\.*)?|Program Files|Program Files \(x86\)|Program Files( \(x86\))?\\(Common Files|WindowsApps)|ProgramData|Users(\\[^\\]+(\\AppData(\\(Local(\\Programs)?|Roaming|LocalLow))?)?)?)$'
+$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Windows(\\.*)?|Program Files|Program Files \(x86\)|Program Files( \(x86\))?\\(Common Files|WindowsApps|Autodesk|Dell|Adobe)|ProgramData|Users(\\[^\\]+(\\AppData(\\(Local(\\Programs)?|Roaming|LocalLow))?)?)?)$'
 
 function Select-AUCandidate
 {
@@ -3465,7 +3467,11 @@ function Resolve-AUIdentity
     ownership folder rule doesn't end the search (D53 b): the later rules still get the exe, the
     first that maps it wins, and only when none does is the exe unresolved, with the folder tie's
     apps (and a later rule's tied apps) in CandidateTargets; while the folder tie is pending, a
-    later identity rule with no installed candidate is no hit. Otherwise an identity
+    later identity rule with no installed candidate is no hit. A component (AppIndex Components) is
+    dropped from a rule's candidates when another candidate is left (D53 e clarified). A hit whose
+    candidates are all components waits like a folder tie: the later rules still get the exe, and
+    the first such hit is used only when none of them maps it or ties, and a customer one is used
+    before any PowerStacks rule runs (D38). Otherwise an identity
     rule with no installed candidate still matches: TargetPattern is set and ResolvedAppName is $null.
     Verified facts come first; an unverified build may match on the current file's CompanyName and
     ProductName (EvidenceUsed CurrentFileAtPath), never on a version condition (D30).
@@ -3526,6 +3532,11 @@ function Resolve-AUIdentity
     $FolderTieRule = $null
     $Tie = $null
     $TieRule = $null
+    # The first hit whose candidates are all components (D53 e clarified) waits the same way: it's
+    # used only when no later rule maps the exe, so python.exe that the Installer gives a Python
+    # sub-package still reaches the rule that finds Python itself.
+    $Components = $AppIndex.Components
+    $Pending = $null
     foreach ($Pair in @(@('Customer', $Mappings.Mappings.customer), @('PowerStacks', $Mappings.Mappings.powerStacks)))
     {
         foreach ($Candidate in @($Pair[1].identityRules))
@@ -3545,11 +3556,20 @@ function Resolve-AUIdentity
             }
             $Found = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
             if (-not $Found) { continue }
-            # While a folder tie is pending, a rule whose target isn't installed is no hit: the search
-            # goes on, so the tie's apps stay candidates unless a later rule maps the exe.
-            if ($null -ne $FolderTie -and @($Found.Candidates).Count -eq 0) { continue }
+            # While a folder tie or a component hit is pending, a rule whose target isn't installed is no
+            # hit: the search goes on, so the pending apps stay candidates unless a later rule maps the exe.
+            if (($null -ne $FolderTie -or $null -ne $Pending) -and @($Found.Candidates).Count -eq 0) { continue }
 
             $Left = @($Found.Candidates)
+            # A component is never the app a rule means while another candidate is left.
+            $OnlyComponents = $false
+            if ($null -ne $Components -and $Components.Count -gt 0 -and $Left.Count -gt 0)
+            {
+                $Kept = [System.Collections.Generic.List[object]]::new()
+                foreach ($App in $Left) { if (-not $Components.ContainsKey(([string]$App.DisplayName).Trim())) { $Kept.Add($App) } }
+                if ($Kept.Count -gt 0) { $Left = $Kept.ToArray() }
+                else { $OnlyComponents = $true }
+            }
             $LeftId = [string]$Candidate.id
             if ($Left.Count -gt 1)
             {
@@ -3567,6 +3587,11 @@ function Resolve-AUIdentity
                 foreach ($App in $Left) { if ($Seen.Add(([string]$App.DisplayName).Trim())) { $Names.Add(([string]$App.DisplayName).Trim()) } }
                 if ($Names.Count -gt 1)
                 {
+                    if ($OnlyComponents)
+                    {
+                        if ($null -eq $Pending) { $Pending = @{ Tie = $Names; Rule = $Candidate } }
+                        continue
+                    }
                     if ($Candidate.type -ceq 'ownership' -and $Candidate.source -ceq 'folder')
                     {
                         if ($null -eq $FolderTie) { $FolderTie = $Names; $FolderTieRule = $Candidate }
@@ -3577,8 +3602,24 @@ function Resolve-AUIdentity
                     break
                 }
             }
+            if ($OnlyComponents)
+            {
+                if ($null -eq $Pending) { $Pending = @{ Found = $Found; Rule = $Candidate; Section = $Pair[0]; Candidates = $Left; RuleId = $LeftId } }
+                continue
+            }
             $Hit = $Found; $Rule = $Candidate; $Section = $Pair[0]; $Candidates = $Left; $RuleId = $LeftId
             break
+        }
+        # No later rule mapped the exe, so the component hit stands, as it did before components were
+        # told apart. A customer one stands before any PowerStacks rule runs (D38).
+        if (-not $Hit -and $null -ne $Pending)
+        {
+            if ($Pending.ContainsKey('Tie')) { $Tie = $Pending.Tie; $TieRule = $Pending.Rule }
+            else
+            {
+                $Hit = $Pending.Found; $Rule = $Pending.Rule; $Section = $Pending.Section; $Candidates = $Pending.Candidates; $RuleId = $Pending.RuleId
+                $Tie = $null; $TieRule = $null
+            }
         }
         if ($Hit -or $Tie) { break }
     }
@@ -5390,7 +5431,11 @@ function New-AUAppIndex
     invariant lowercasing doesn't (the Kelvin sign and k). Candidates caches
     Get-AUTargetAppCandidates. The index only narrows the apps to check; Test-AUTargetApp still
     decides. An app in ComponentApps never enters ByOwnFolder, so a component that shares its main
-    app's folder can't tie with it (Ruling 16).
+    app's folder can't tie with it (Ruling 16). VendorRoots (ignoring case) holds each own folder
+    that holds another app's own folder below it, one with a different trimmed DisplayName that
+    isn't a component: a vendor folder, never one app's own (D53 b clarified), so it's left out of
+    ByOwnFolder, and Get-AUAppUsage's install-folder check skips it. Components (ComponentApps, or
+    $null) lets Resolve-AUIdentity tell components from the other candidates (D53 e clarified).
 .PARAMETER Apps
     The installed-app entries (Task 13 shape).
 .PARAMETER ComponentApps
@@ -5417,6 +5462,8 @@ function New-AUAppIndex
         ByPublisherKey  = & $NewMap ([StringComparer]::Ordinal)
         ByIconFile      = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
         ByOwnFolder     = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
+        VendorRoots     = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Components      = $ComponentApps
         OtherNames      = [Collections.Generic.List[int]]::new()
         OtherPublishers = [Collections.Generic.List[int]]::new()
         Candidates      = [Collections.Generic.Dictionary[string,object[]]]::new([StringComparer]::Ordinal)
@@ -5466,6 +5513,24 @@ function New-AUAppIndex
         $OwnFolder = Get-AUOwnInstallFolder $App
         if ($OwnFolder -and -not ($null -ne $ComponentApps -and $Name -and $ComponentApps.ContainsKey($Name))) { & $Add $Index.ByOwnFolder $OwnFolder $Position }
     }
+    # Vendor roots: each own folder's parent folders, one lookup each. Components never entered
+    # ByOwnFolder, so they never make a vendor root.
+    foreach ($Folder in @($Index.ByOwnFolder.Keys))
+    {
+        for ($At = $Folder.LastIndexOf('\', $Folder.Length - 2); $At -gt 0; $At = $Folder.LastIndexOf('\', $At - 1))
+        {
+            $Parent = $Folder.Substring(0, $At + 1)
+            $Outer = $null
+            if ($Index.VendorRoots.Contains($Parent) -or -not $Index.ByOwnFolder.TryGetValue($Parent, [ref]$Outer)) { continue }
+            $OuterNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($Position in $Outer) { [void]$OuterNames.Add(([string]$List[$Position].DisplayName).Trim()) }
+            foreach ($Position in $Index.ByOwnFolder[$Folder])
+            {
+                if (-not $OuterNames.Contains(([string]$List[$Position].DisplayName).Trim())) { [void]$Index.VendorRoots.Add($Parent); break }
+            }
+        }
+    }
+    foreach ($Root in $Index.VendorRoots) { [void]$Index.ByOwnFolder.Remove($Root) }
     $Index.Apps = $List.ToArray()
     return $Index
 }#endfunction
@@ -5770,7 +5835,8 @@ function Get-AUAppUsage
     app among its CandidateTargets ran since then, or, for an app that would otherwise be NotUsed, an
     unmapped exe ran since then whose name is one of the app's known or mapped exes, a wildcard known
     exe compared with -like (D30), or an unmapped exe with credited use since then whose RunPath is
-    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root), as for a
+    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root or a vendor
+    root, New-AUAppIndex VendorRoots), as for a
     sibling under a target pattern that matches several apps, or an unmapped exe with credited use
     since then, not ignored and not of the Windows role, whose normalized company is the app's
     normalized publisher and whose ProductName or FileDescription shares a word with the app's
@@ -5832,7 +5898,7 @@ function Get-AUAppUsage
         return $Result
     }
 
-    $Index = New-AUAppIndex $Apps
+    $Index = New-AUAppIndex $Apps -ComponentApps $ComponentApps
     $States = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Trimmed in $Inventory.Values)
     {
@@ -6001,13 +6067,14 @@ function Get-AUAppUsage
                             if ($Hit) { $Status = 'Ambiguous'; break }
                         }
                     }
-                    # An unmatched exe with credited use from inside the app's own install folder (final review A1).
+                    # An unmatched exe with credited use from inside the app's own install folder (final review A1),
+                    # never a vendor root (D53 b clarified).
                     if ($Status -ceq 'NotUsed' -and $UnmatchedFolders.Count -gt 0 -and $null -ne $AppsByName[$Trimmed])
                     {
                         foreach ($App in $AppsByName[$Trimmed])
                         {
                             $Folder = Get-AUOwnInstallFolder $App
-                            if ($Folder -and $UnmatchedFolders.Contains($Folder)) { $Status = 'Ambiguous'; break }
+                            if ($Folder -and $UnmatchedFolders.Contains($Folder) -and -not $Index.VendorRoots.Contains($Folder)) { $Status = 'Ambiguous'; break }
                         }
                     }
                 }
