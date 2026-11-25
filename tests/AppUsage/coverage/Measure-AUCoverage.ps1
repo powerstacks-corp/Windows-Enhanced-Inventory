@@ -13,6 +13,9 @@
     - Mapped is Used, RanNotUsed, NotUsed, or Ambiguous.
     - The old token NotCovered counts as NoExeMapped. A null or empty status counts as Blank: not
       mapped, and listed in BlankApps.
+    - Any other status value isn't one it knows: it counts as not mapped, gets its own StatusCounts
+      entry, and is listed in OtherStatusApps, so a misspelled or new token can't lower coverage
+      unseen.
     - A -UsedApps pattern is matched with -like against AppName over every app type. It's Ok when it
       matches at least one app and every match reads Used.
     - The bar is met when MappedPercent is at least MinPercent and every -UsedApps check is Ok.
@@ -27,8 +30,10 @@
     Print report lines instead of returning the result object.
 .OUTPUTS
     One object with Path, Win32Apps, ComponentApps, CountedApps, MappedApps, MappedPercent, MinPercent,
-    BarMet, StatusCounts, UsedAppChecks, NoExeMappedApps, BlankApps, and ExeRows; or report lines with -Text.
-    Exit code 0 when the bar is met, 1 when it isn't, 2 when the file can't be read or has no Win32 apps.
+    BarMet, StatusCounts, UsedAppChecks, NoExeMappedApps, BlankApps, OtherStatusApps, and ExeRows; or
+    report lines with -Text.
+    Exit code 0 when the bar is met, 1 when it isn't, 2 when it couldn't measure: the file can't be
+    read or has no Win32 apps, or an unexpected error stopped it. The reason goes to the error stream.
 .EXAMPLE
     powershell.exe -NoProfile -File tests\AppUsage\coverage\Measure-AUCoverage.ps1 -Path .\run.json -UsedApps 'Microsoft Teams*', 'Telegram*' -Text
 #>
@@ -42,11 +47,16 @@ param (
 
 $ErrorActionPreference = 'Stop'
 
+# Exit 2 always means it couldn't measure. The error stream, not the console, so a caller can capture
+# or discard the reason.
 function Stop-AUCoverage([string]$Message)
 {
-    [Console]::Error.WriteLine("Measure-AUCoverage: $Message")
+    Write-Error -Message "Measure-AUCoverage: $Message" -ErrorAction Continue
     exit 2
 }
+
+# Any other terminating error is also "couldn't measure", never exit 1 ("bar not met").
+trap { Stop-AUCoverage "unexpected error: $($_.Exception.Message)" }
 
 function Get-AUCoverageProperty($Object, [string[]]$Names)
 {
@@ -93,12 +103,17 @@ $StatusCounts = [ordered]@{}
 foreach ($Name in @('Used', 'RanNotUsed', 'Ambiguous', 'Component', 'NotUsed', 'NoExeMapped', 'Blank')) { $StatusCounts[$Name] = 0 }
 $NoExeMapped = New-Object 'System.Collections.Generic.List[string]'
 $Blank = New-Object 'System.Collections.Generic.List[string]'
+$OtherApps = New-Object 'System.Collections.Generic.List[string]'
 $Other = @{}
 foreach ($App in $Win32)
 {
     $Status = & $StatusOf $App
     if ($StatusCounts.Contains($Status)) { $StatusCounts[$Status]++ }
-    else { $Other[$Status] = 1 + [int]$Other[$Status] }
+    else
+    {
+        $Other[$Status] = 1 + [int]$Other[$Status]
+        $OtherApps.Add(('{0} = {1}' -f (& $LabelOf $App), $Status))
+    }
     if ($Status -eq 'NoExeMapped') { $NoExeMapped.Add((& $LabelOf $App)) }
     elseif ($Status -eq 'Blank') { $Blank.Add((& $LabelOf $App)) }
 }
@@ -139,6 +154,7 @@ $Result = [pscustomobject]@{
     UsedAppChecks   = $Checks
     NoExeMappedApps = @($NoExeMapped | Sort-Object)
     BlankApps       = @($Blank | Sort-Object)
+    OtherStatusApps = @($OtherApps | Sort-Object)
     ExeRows         = $ExeRows
 }
 
@@ -160,6 +176,11 @@ if ($Text)
     {
         "Blank-status apps ($($Result.BlankApps.Count)):"
         foreach ($Label in $Result.BlankApps) { "  $Label" }
+    }
+    if ($Result.OtherStatusApps.Count -gt 0)
+    {
+        "Apps with an unknown status ($($Result.OtherStatusApps.Count)):"
+        foreach ($Label in $Result.OtherStatusApps) { "  $Label" }
     }
     $Verdict = if ($Result.BarMet) { 'MET' } else { 'NOT MET' }
     "Bar: $Verdict"

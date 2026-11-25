@@ -91,6 +91,34 @@ Describe 'Measure-AUCoverage' {
         @(Get-ChildItem -LiteralPath $Dir).Count | Should -Be $Count
     }
 
+    It 'lists the apps whose status is a value it doesn''t know, and counts them as not mapped' {
+        $Path = New-TestFile 'unknown-status.json' '{ "apps": [ { "AppName": "A", "AppPublisher": "P", "AppType": "Win32", "AppUsageStatus": "Used" }, { "AppName": "B", "AppPublisher": "P", "AppType": "Win32", "AppUsageStatus": "NotCoverd" }, { "AppName": "C", "AppPublisher": "P", "AppType": "Win32", "AppUsageStatus": "Future" } ] }'
+        $r = & $Script -Path $Path
+        $LASTEXITCODE | Should -Be 1
+        $r.MappedPercent | Should -Be 33.3
+        $r.OtherStatusApps | Should -Be @('B | P = NotCoverd', 'C | P = Future')
+        $r.StatusCounts['NotCoverd'] | Should -Be 1
+        $Text = (& $Script -Path $Path -Text) -join "`n"
+        $Text | Should -Match 'Apps with an unknown status \(2\):'
+        $Text | Should -Match '  B \| P = NotCoverd'
+        (& $Script -Path $Fixture).OtherStatusApps | Should -BeNullOrEmpty
+        (& $Script -Path $Fixture -Text) -join "`n" | Should -Not -Match 'unknown status'
+    }
+
+    It 'exits 2, not 1, for an unexpected error after the file is read' {
+        # An exact name with an unclosed [ isn't a valid -like pattern, so the check throws.
+        & $Script -Path $Fixture -UsedApps 'Contoso [x64' 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 2
+    }
+
+    It 'writes its error to the error stream, so a caller can capture or discard it' {
+        $Path = New-TestFile 'no-win32-stream.json' '{ "apps": [ { "AppName": "ContosoStore.App", "AppPublisher": "Contoso", "AppType": "UWP", "AppUsageStatus": "Used" } ] }'
+        $Errors = $null
+        & $Script -Path $Path -ErrorVariable Errors 2>$null | Out-Null
+        $LASTEXITCODE | Should -Be 2
+        ($Errors | Out-String) | Should -Match 'has no Win32 apps'
+    }
+
     It 'exits 2 for a file with no Win32 apps' {
         $Path = New-TestFile 'no-win32.json' '{ "apps": [ { "AppName": "ContosoStore.App", "AppPublisher": "Contoso", "AppType": "UWP", "AppUsageStatus": "Used" } ] }'
         & $Script -Path $Path 2>$null | Out-Null
@@ -119,5 +147,11 @@ Describe 'Measure-AUCoverage from powershell.exe -File' {
         $Text = $Output | Out-String
         $Text | Should -Match "Used app check OK: 'Contoso Alpha'"
         $Text | Should -Match "Used app check OK: 'ContosoStore.App'"
+    }
+
+    It 'exits 2, not 1, for an unexpected error, and says why on stderr' {
+        $Output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script -Path $Fixture -UsedApps 'Contoso [x64' 2>&1
+        $LASTEXITCODE | Should -Be 2
+        ($Output | Out-String) | Should -Match 'Measure-AUCoverage: unexpected error'
     }
 }
