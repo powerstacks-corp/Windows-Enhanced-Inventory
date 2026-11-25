@@ -126,6 +126,7 @@ When App Usage is off, or fails on a run, these fields are blank. An executable 
 | `Used` | Someone used one of the app's executables since the device's watching-since date, the earliest usage App Usage has for the device. |
 | `RanNotUsed` | One of the app's executables ran since then, but nobody used it: for example, it ran only in the background or only under SYSTEM. Not a reclamation candidate on its own. |
 | `Ambiguous` | Nothing is credited to the app, but an executable that might be the app's ran: one that could belong to it or to another app (see [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps)), an unmapped executable with the name of one of the app's known executables, for example a build the script couldn't verify, an unmapped executable that someone used (not only a background or SYSTEM run) from inside the app's install folder, its `InstallLocation`, or an unmapped executable someone used whose publisher is the app's publisher and whose product name or description shares a distinctive word with the app's name, such as a renamed copy of the app's executable. A Store or MSIX app's known executables are the ones in its package, so an unmapped executable outside the package that only shares a file name with one of them, such as `msedgewebview2.exe`, doesn't make the app `Ambiguous`. A shared folder never counts as an app's install folder: a drive root, `Program Files`, `Program Files (x86)`, their `Common Files` and `WindowsApps` folders, `ProgramData`, `Windows` and any folder in it, `Users`, a user profile folder such as `Users\Public`, and a user's `AppData`, `AppData\Local`, `AppData\Local\Programs`, `AppData\Roaming`, and `AppData\LocalLow` folders. An executable mapped to an app that isn't installed counts as unmapped here. Not a reclamation candidate. |
+| `Component` | A rule marks the app as a component, such as a runtime, a driver, or part of a larger product, with nothing of its own to run. Not a reclamation candidate. |
 | `NotUsed` | App Usage knows the app's executables, and none of them ran since the watching-since date, whether mapped to the app or not. The only value that marks a reclamation candidate. |
 | `NoExeMapped` | No executable is mapped to the app: App Usage knows no executable for it, so it can't measure its use. |
 | Blank | App Usage didn't run or failed on this run, the watching-since date isn't known yet, or the script couldn't read every place the app is installed (the device's apps, or a user's apps). Blank never means `NotUsed`. |
@@ -285,7 +286,7 @@ PowerStacks rules map an executable by what owns it before they compare names. I
 
 1. The Windows Installer product that owns the file.
 1. The Store or MSIX package the executable runs from.
-1. The install folder it runs from. When the script verified the build, and it runs from inside an installed app's own install folder (the app's `InstallLocation`), the executable is mapped to that app, whatever its name. For example, `KeePass.exe` in `C:\Program Files\KeePass Password Safe 2\` is mapped to KeePass Password Safe, and a `python.exe` that Inkscape bundles in `C:\Program Files\Inkscape\bin\` is mapped to Inkscape, not to an installed Python. When one app's install folder is inside another's, the deepest folder wins. When two or more apps have the same install folder, the checks in [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps) decide. If they can't, the next checks still apply. For example, Microsoft 365 Apps, Visio, and Project all have the install folder `C:\Program Files\Microsoft Office`, so Word is mapped to Microsoft 365 Apps by the PowerStacks rule for Word. The executable is reported as unmapped, with those apps in `CandidateTargets`, only when no later check maps it. A shared folder, such as `C:\Program Files` or a user's `AppData\Local`, never counts as an install folder (see `Ambiguous` in [Usage Status](#usage-status) for the full list), and a build the script couldn't verify is never mapped by its folder.
+1. The install folder it runs from. When the script verified the build, and it runs from inside an installed app's own install folder (the app's `InstallLocation`), the executable is mapped to that app, whatever its name. For example, `KeePass.exe` in `C:\Program Files\KeePass Password Safe 2\` is mapped to KeePass Password Safe, and a `python.exe` that Inkscape bundles in `C:\Program Files\Inkscape\bin\` is mapped to Inkscape, not to an installed Python. When one app's install folder is inside another's, the deepest folder wins. When two or more apps have the same install folder, the checks in [When a Rule Matches Several Installed Apps](#when-a-rule-matches-several-installed-apps) decide. If they can't, the next checks still apply. For example, Microsoft 365 Apps, Visio, and Project all have the install folder `C:\Program Files\Microsoft Office`, so Word is mapped to Microsoft 365 Apps by the PowerStacks rule for Word. The executable is reported as unmapped, with those apps in `CandidateTargets`, only when no later check maps it. A later rule whose app isn't installed doesn't count as mapping it. For example, when Office LTSC and Visio LTSC share the folder, the PowerStacks rule for Word finds no Microsoft 365 app, so Word is reported as unmapped and both apps as `Ambiguous` when it runs. An app that a [component rule](#component-rules) marks never counts for this check. A shared folder, such as `C:\Program Files` or a user's `AppData\Local`, never counts as an install folder (see `Ambiguous` in [Usage Status](#usage-status) for the full list), and a build the script couldn't verify is never mapped by its folder.
 1. The executable's ProductName or FileDescription and publisher, compared with each installed app's name and publisher.
 1. PowerStacks rules for specific executables, such as Word in Microsoft 365 Apps, which apply when none of the checks above maps the executable.
 
@@ -368,7 +369,8 @@ An executable that's mapped to an app stays `App` or `Helper` after the app is u
   "schemaVersion": 1,
   "customer": {
     "identityRules": [],
-    "classificationRules": []
+    "classificationRules": [],
+    "componentRules": []
   }
 }
 ```
@@ -376,6 +378,7 @@ An executable that's mapped to an app stays `App` or `Helper` after the app is u
 - `schemaVersion` is `1`.
 - `identityRules` holds rules of type `identity`. They map an executable to an installed app.
 - `classificationRules` holds rules of type `classification` and `ignore`. They describe the executable itself.
+- `componentRules` holds rules of type `component`. They mark an installed app as a component.
 - Every rule has an `id` and a `type`, and can have a `description` for your own notes.
 
 #### Rule IDs
@@ -437,6 +440,21 @@ An ignore rule has the same `when` conditions as a classification rule and no `r
 
 The validator rejects any field it doesn't know, so a misspelled condition can't quietly make a rule match more than you meant.
 
+#### Component Rules
+
+A component rule marks an installed app that has nothing of its own to run, such as a runtime, a driver, or part of a larger product. It has a `target` and no conditions:
+
+| Field | Required | Matches |
+|---|---|---|
+| `target.displayName` | Yes | The installed app's name in **Installed apps** (its uninstall entry DisplayName). |
+| `target.publisher` | Yes | The installed app's publisher. `""` matches only an app with no publisher. |
+
+An app that any component rule matches is reported as `Component`, unless it's `Used`, `RanNotUsed`, or `Ambiguous`, so its activity still shows, and it's never reported as `NotUsed`. PowerStacks rules mark common components, such as the Visual C++ and .NET runtimes, SQL Server and Visual Studio parts, and vendor drivers.
+
+A component never owns executables by its install folder. When a component shares its main app's folder, for example the Python core interpreter beside Python itself, an executable in that folder is mapped to the main app.
+
+You can add components in your file. Known limitation: you can't unmark an app that a PowerStacks rule marks as a component.
+
 ### Examples
 
 `customer-mappings.example.json`, published with the script, has these examples ready to copy.
@@ -460,6 +478,16 @@ An app that PowerStacks rules map to the wrong installed app. Your rule wins:
   "type": "identity",
   "when": { "exeName": "designer.exe", "publisher": "Fabrikam*" },
   "target": { "displayName": "Fabrikam Designer*", "publisher": "Fabrikam*" }
+}
+```
+
+An installed app with nothing of its own to run:
+
+```json
+{
+  "id": "c-component-contoso-runtime-1",
+  "type": "component",
+  "target": { "displayName": "Contoso Runtime*", "publisher": "Contoso*" }
 }
 ```
 

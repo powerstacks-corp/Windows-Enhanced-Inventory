@@ -725,6 +725,19 @@ Describe 'ps-own-folder (D53 b)' {
         $r.CandidateTargets | Should -Contain 'Python 3.14.3 Core Interpreter (64-bit)'
     }
 
+    It 'never takes a component for a folder candidate, so python.exe maps to Python itself (Review Focus 5, D53 e)' {
+        $components = @{ 'Python 3.14.3 Core Interpreter (64-bit)' = 'ps-comp-python-1' }
+        $index = New-AUAppIndex $script:PythonApps -ComponentApps $components
+        $r = Resolve-AUIdentity (New-TestFacts $script:PythonRun) $script:Folder $script:PythonApps -AppIndex $index
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Python 3.14.3 (64-bit)'
+        $r.CandidateTargets | Should -BeNullOrEmpty
+        # Matched ignoring case, as DisplayNames are.
+        $index = New-AUAppIndex $script:PythonApps -ComponentApps @{ 'PYTHON 3.14.3 CORE INTERPRETER (64-BIT)' = 'ps-comp-python-1' }
+        $index.ByOwnFolder['C:\Python314\'].Count | Should -Be 1
+    }
+
     It 'sends a folder tie through the D47 steps: the product step separates it' {
         $run = $script:PythonRun.Clone()
         $run.FileProductName = 'Python'
@@ -767,6 +780,30 @@ Describe 'ps-own-folder (D53 b)' {
             $r.MatchSection | Should -BeExactly 'None'
             $r.EvidenceUsed | Should -BeExactly 'Verified'
             @($r.CandidateTargets) | Should -Be @('Microsoft Visio - en-us', 'Microsoft Project - en-us', 'Microsoft 365 Apps for enterprise - en-us', 'Microsoft 365 Apps for enterprise - de-de')
+        }
+
+        It 'counts a later identity rule with no installed app as no hit while a folder tie is pending (Task 3 carry-over)' {
+            $apps = @(
+                (New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Visio LTSC Professional 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+            )
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.MatchRuleId | Should -BeNullOrEmpty
+            $r.TargetPattern | Should -BeNullOrEmpty
+            @($r.CandidateTargets) | Should -Be @('Microsoft Office LTSC Professional Plus 2021 - en-us', 'Microsoft Visio LTSC Professional 2021 - en-us')
+            # The search goes on past the empty hit: a later rule that maps the exe still wins.
+            $later = '{ "id": "ps-word-ltsc-1", "type": "identity", "when": { "exeName": "WINWORD.EXE", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft Office LTSC*", "publisher": "Microsoft Corporation" } }'
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord, $later)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-word-ltsc-1'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
+            # With no folder tie, a rule with no installed app still matches (unchanged).
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m @($apps[0].PSObject.Copy() | ForEach-Object { $_.InstallLocation = $null; $_ })
+            $r.MatchRuleId | Should -BeExactly 'ps-word-1'
+            $r.ResolvedAppName | Should -BeNullOrEmpty
         }
 
         It 'still lets a folder hit that resolves win before the later rules' {

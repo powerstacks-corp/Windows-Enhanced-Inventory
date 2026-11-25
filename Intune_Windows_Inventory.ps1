@@ -2209,12 +2209,13 @@ function Test-AUMappings
 .DESCRIPTION
     Kind PowerStacks needs a powerStacks section (with a version) and no customer section; Kind
     Customer needs a customer section and no powerStacks section; Kind Merged needs both. Each
-    section holds identityRules (identity, ownership, arpCompare) and classificationRules
-    (classification, ignore). Customer rule IDs start with c-, PowerStacks rule IDs with ps-, and
-    ps-resolve-* IDs are reserved (F11). IDs are unique across the sections, ignoring case. Unknown
-    keys are rejected, so a misspelled condition can't silently widen a rule. Patterns must be valid
-    -like wildcards. Only an identity rule may have backgroundUse, and it must be true or false
-    (D53 d). It never throws.
+    section holds identityRules (identity, ownership, arpCompare), classificationRules
+    (classification, ignore), and componentRules (component, with a target like an identity rule's;
+    Ruling 15). Customer rule IDs start with c-, PowerStacks rule IDs with ps-, and ps-resolve-* IDs
+    are reserved (F11). IDs are unique across the sections, ignoring case. Unknown keys are
+    rejected, so a misspelled condition can't silently widen a rule. Patterns must be valid -like
+    wildcards. Only an identity rule may have backgroundUse, and it must be true or false (D53 d).
+    It never throws.
 .PARAMETER Mappings
     The object ConvertFrom-Json returned for the file (or the Merged object from Get-AUMappings).
 .PARAMETER Kind
@@ -2252,6 +2253,9 @@ function Test-AUMappings
         $SeenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         $IdentityTypes = @('identity', 'ownership', 'arpCompare')
         $ClassificationTypes = @('classification', 'ignore')
+        $ComponentTypes = @('component')
+        # The family each type belongs in, for the wrong-family error.
+        $TypeFamilies = @{ identityRules = $IdentityTypes; classificationRules = $ClassificationTypes; componentRules = $ComponentTypes }
         $ClassificationKeys = @('locationClass', 'companyName', 'fileDescription', 'exeName')
 
         foreach ($Section in $Sections)
@@ -2264,7 +2268,7 @@ function Test-AUMappings
                 $Errors.Add("The '$SectionName' section is missing or isn't an object.")
                 continue
             }
-            $AllowedSectionKeys = @('identityRules', 'classificationRules')
+            $AllowedSectionKeys = @('identityRules', 'classificationRules', 'componentRules')
             if ($SectionName -eq 'powerStacks')
             {
                 $AllowedSectionKeys += 'version'
@@ -2279,7 +2283,7 @@ function Test-AUMappings
                 if ($Property.Name -notin $AllowedSectionKeys) { $Errors.Add("Unknown key '$($Property.Name)' in the '$SectionName' section.") }
             }
 
-            foreach ($Family in @('identityRules', 'classificationRules'))
+            foreach ($Family in @('identityRules', 'classificationRules', 'componentRules'))
             {
                 $ListProperty = $Body.PSObject.Properties[$Family]
                 if ($null -eq $ListProperty) { continue }
@@ -2288,8 +2292,7 @@ function Test-AUMappings
                     $Errors.Add("$SectionName.$Family must be an array.")
                     continue
                 }
-                $FamilyTypes = if ($Family -eq 'identityRules') { $IdentityTypes } else { $ClassificationTypes }
-                $OtherFamily = if ($Family -eq 'identityRules') { 'classificationRules' } else { 'identityRules' }
+                $FamilyTypes = $TypeFamilies[$Family]
                 $Index = -1
                 foreach ($Rule in $ListProperty.Value)
                 {
@@ -2320,13 +2323,16 @@ function Test-AUMappings
 
                     # The rule type, in its own family (D24).
                     $Type = $R['type']
-                    if ($Type -isnot [string] -or $Type -cnotin ($IdentityTypes + $ClassificationTypes))
+                    if ($Type -isnot [string] -or $Type -cnotin ($IdentityTypes + $ClassificationTypes + $ComponentTypes))
                     {
-                        $Errors.Add("${Where}: unknown type '$Type'; use identity, ownership, arpCompare, classification, or ignore.")
+                        $Errors.Add("${Where}: unknown type '$Type'; use identity, ownership, arpCompare, classification, ignore, or component.")
                         continue
                     }
                     if ($Type -cnotin $FamilyTypes)
                     {
+                        $OtherFamily = 'componentRules'
+                        if ($Type -cin $IdentityTypes) { $OtherFamily = 'identityRules' }
+                        elseif ($Type -cin $ClassificationTypes) { $OtherFamily = 'classificationRules' }
                         $Errors.Add("${Where}: a '$Type' rule belongs in $OtherFamily, not $Family.")
                         continue
                     }
@@ -2338,6 +2344,7 @@ function Test-AUMappings
                         'ownership' { $Allowed += 'source' }
                         'classification' { $Allowed += @('when', 'role') }
                         'ignore' { $Allowed += 'when' }
+                        'component' { $Allowed += 'target' }
                     }
                     foreach ($Name in $R.Keys)
                     {
@@ -2422,6 +2429,11 @@ function Test-AUMappings
                             {
                                 $Errors.Add("${Where}: 'when' needs at least one of $($ClassificationKeys -join ', ').")
                             }
+                        }
+                        'component'
+                        {
+                            # The same target as an identity rule's: both keys required, publisher may be '' (Ruling 15).
+                            & $CheckPatterns $R['target'] 'target' @('displayName', 'publisher') @() @('publisher')
                         }
                         'classification'
                         {
@@ -2599,8 +2611,9 @@ function Get-AUMappings
     embedded, from powerstacks-mappings.json in BesideDir (D41). The customer's rules come only from
     CustomerPath, used when the file is at most 1 MB and valid, whoever owns it (D45); it's read as
     data, never run, and never written. Returns Source (Embedded, Beside, None), CustomerSource
-    (File, Absent, Invalid, TooLarge), Mappings (schemaVersion, powerStacks, customer; a section
-    that isn't used has empty rule arrays), Errors, PowerStacksVersion, CustomerHash (SHA-256 hex,
+    (File, Absent, Invalid, TooLarge), Mappings (schemaVersion, powerStacks, customer; each section
+    holds identityRules, classificationRules, and componentRules, and a section that isn't used has
+    empty rule arrays), Errors, PowerStacksVersion, CustomerHash (SHA-256 hex,
     blank unless CustomerSource is File), CustomerDetail (UnsafePath or ReparsePoint when the customer
     file is refused before it's read, so CustomerSource is Invalid; else ''), and RuleIds (every rule
     ID in use plus the reserved ps-resolve-* IDs, case-insensitive). It never throws.
@@ -2624,8 +2637,8 @@ function Get-AUMappings
     $CustomerSource = 'Absent'
     $CustomerHash = ''
     $CustomerDetail = ''
-    $Ours = [pscustomobject]@{ version = ''; identityRules = @(); classificationRules = @() }
-    $Theirs = [pscustomobject]@{ identityRules = @(); classificationRules = @() }
+    $Ours = [pscustomobject]@{ version = ''; identityRules = @(); classificationRules = @(); componentRules = @() }
+    $Theirs = [pscustomobject]@{ identityRules = @(); classificationRules = @(); componentRules = @() }
 
     try
     {
@@ -2665,6 +2678,7 @@ function Get-AUMappings
                         version             = $Parsed.powerStacks.version
                         identityRules       = @($Parsed.powerStacks.identityRules | Where-Object { $null -ne $_ })
                         classificationRules = @($Parsed.powerStacks.classificationRules | Where-Object { $null -ne $_ })
+                        componentRules      = @($Parsed.powerStacks.componentRules | Where-Object { $null -ne $_ })
                     }
                 }
             }
@@ -2698,12 +2712,13 @@ function Get-AUMappings
                     $Theirs = [pscustomobject]@{
                         identityRules       = @($File.Data.customer.identityRules | Where-Object { $null -ne $_ })
                         classificationRules = @($File.Data.customer.classificationRules | Where-Object { $null -ne $_ })
+                        componentRules      = @($File.Data.customer.componentRules | Where-Object { $null -ne $_ })
                     }
                 }
             }
         }
 
-        foreach ($Rule in @($Ours.identityRules) + @($Ours.classificationRules) + @($Theirs.identityRules) + @($Theirs.classificationRules))
+        foreach ($Rule in @($Ours.identityRules) + @($Ours.classificationRules) + @($Ours.componentRules) + @($Theirs.identityRules) + @($Theirs.classificationRules) + @($Theirs.componentRules))
         {
             [void]$RuleIds.Add($Rule.id)
         }
@@ -3449,7 +3464,8 @@ function Resolve-AUIdentity
     survive, the exe stays unresolved: MatchSection None, with CandidateTargets (F26). A tie from an
     ownership folder rule doesn't end the search (D53 b): the later rules still get the exe, the
     first that maps it wins, and only when none does is the exe unresolved, with the folder tie's
-    apps (and a later rule's tied apps) in CandidateTargets. An identity
+    apps (and a later rule's tied apps) in CandidateTargets; while the folder tie is pending, a
+    later identity rule with no installed candidate is no hit. Otherwise an identity
     rule with no installed candidate still matches: TargetPattern is set and ResolvedAppName is $null.
     Verified facts come first; an unverified build may match on the current file's CompanyName and
     ProductName (EvidenceUsed CurrentFileAtPath), never on a version condition (D30).
@@ -3529,6 +3545,9 @@ function Resolve-AUIdentity
             }
             $Found = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
             if (-not $Found) { continue }
+            # While a folder tie is pending, a rule whose target isn't installed is no hit: the search
+            # goes on, so the tie's apps stay candidates unless a later rule maps the exe.
+            if ($null -ne $FolderTie -and @($Found.Candidates).Count -eq 0) { continue }
 
             $Left = @($Found.Candidates)
             $LeftId = [string]$Candidate.id
@@ -5300,6 +5319,58 @@ function Get-AUExeKey
     return $Name.ToLowerInvariant()
 }#endfunction
 
+function Get-AUComponentApps
+{
+    <#
+.SYNOPSIS
+    Returns the installed apps that component rules mark: trimmed DisplayName (ignoring case) to the rule ID (D53 e).
+.DESCRIPTION
+    A component rule's target matches an app as an identity rule's does: Test-AUTextPattern on the
+    DisplayName and the Publisher, so a "" publisher matches only a blank Publisher. The customer
+    section's rules are tried first, then ours, each in file order, and the first that matches
+    gives the ID (D38). An app with no DisplayName is never a component. Built once per run.
+.PARAMETER Apps
+    The installed-app entries (Task 13 shape).
+.PARAMETER Mappings
+    The whole Get-AUMappings result (F18).
+#>
+    param (
+        [object[]]$Apps,
+        [pscustomobject]$Mappings
+    )
+
+    $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $Rules = [Collections.Generic.List[object]]::new()
+    if ($null -ne $Mappings -and $null -ne $Mappings.Mappings)
+    {
+        foreach ($Section in @($Mappings.Mappings.customer, $Mappings.Mappings.powerStacks))
+        {
+            if ($null -eq $Section) { continue }
+            foreach ($Rule in @($Section.componentRules))
+            {
+                if ($null -eq $Rule -or $Rule.type -cne 'component' -or $null -eq $Rule.target) { continue }
+                $Rules.Add($Rule)
+            }
+        }
+    }
+    if ($Rules.Count -eq 0) { return $Result }
+    foreach ($App in @($Apps))
+    {
+        if ($null -eq $App) { continue }
+        $Name = ([string]$App.DisplayName).Trim()
+        if (-not $Name -or $Result.ContainsKey($Name)) { continue }
+        foreach ($Rule in $Rules)
+        {
+            if ((Test-AUTextPattern $Name $Rule.target.displayName) -and (Test-AUTextPattern ([string]$App.Publisher) $Rule.target.publisher))
+            {
+                $Result[$Name] = [string]$Rule.id
+                break
+            }
+        }
+    }
+    return $Result
+}#endfunction
+
 function New-AUAppIndex
 {
     <#
@@ -5318,12 +5389,16 @@ function New-AUAppIndex
     OtherNames or OtherPublishers instead, because -like may match it to an ASCII pattern in ways
     invariant lowercasing doesn't (the Kelvin sign and k). Candidates caches
     Get-AUTargetAppCandidates. The index only narrows the apps to check; Test-AUTargetApp still
-    decides.
+    decides. An app in ComponentApps never enters ByOwnFolder, so a component that shares its main
+    app's folder can't tie with it (Ruling 16).
 .PARAMETER Apps
     The installed-app entries (Task 13 shape).
+.PARAMETER ComponentApps
+    The Get-AUComponentApps result, or $null.
 #>
     param (
-        [object[]]$Apps
+        [object[]]$Apps,
+        [hashtable]$ComponentApps = $null
     )
 
     $NewMap = {
@@ -5389,7 +5464,7 @@ function New-AUAppIndex
             if ($IconFile) { & $Add $Index.ByIconFile $IconFile $Position }
         }
         $OwnFolder = Get-AUOwnInstallFolder $App
-        if ($OwnFolder) { & $Add $Index.ByOwnFolder $OwnFolder $Position }
+        if ($OwnFolder -and -not ($null -ne $ComponentApps -and $Name -and $ComponentApps.ContainsKey($Name))) { & $Add $Index.ByOwnFolder $OwnFolder $Position }
     }
     $Index.Apps = $List.ToArray()
     return $Index
@@ -5699,8 +5774,10 @@ function Get-AUAppUsage
     sibling under a target pattern that matches several apps, or an unmapped exe with credited use
     since then, not ignored and not of the Windows role, whose normalized company is the app's
     normalized publisher and whose ProductName or FileDescription shares a word with the app's
-    DisplayName (Get-AUDistinctiveWords; the publisher guard, D53 c), such as a renamed exe), NotUsed
-    (the app has known exes, or mapped exes, and none ran, mapped or not), NoExeMapped (none known).
+    DisplayName (Get-AUDistinctiveWords; the publisher guard, D53 c), such as a renamed exe),
+    Component (a component rule marks the app, ComponentApps; decided before NotUsed and its
+    guards, Ruling 16), NotUsed (the app has known exes, or mapped exes, and none ran, mapped or
+    not), NoExeMapped (none known).
     An exe mapped to a target that no installed app is counts as unmapped here, so a rule whose
     target isn't installed never makes another app NotUsed. An exe mapped to another installed app
     never makes this app Ambiguous. It's blank ($null) unless CollectionOk is true,
@@ -5721,6 +5798,8 @@ function Get-AUAppUsage
     The installed-app entries (Task 13 shape), with their internal Scope.
 .PARAMETER CollectionOk
     True when App Usage collected usage successfully this run.
+.PARAMETER ComponentApps
+    The Get-AUComponentApps result (trimmed DisplayName to rule ID), or $null for none.
 #>
     param (
         [object[]]$Entries,
@@ -5729,7 +5808,8 @@ function Get-AUAppUsage
         [Nullable[datetime]]$WatchingSince,
         [hashtable]$ScopeRead,
         [object[]]$Apps,
-        [bool]$CollectionOk
+        [bool]$CollectionOk,
+        [hashtable]$ComponentApps = $null
     )
 
     $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5895,6 +5975,8 @@ function Get-AUAppUsage
             if ($State.Credited) { $Status = 'Used' }
             elseif ($State.Ran) { $Status = 'RanNotUsed' }
             elseif ($State.Ambiguous) { $Status = 'Ambiguous' }
+            # A component has nothing of its own to run, so it's never NotUsed and the guards never run for it (Ruling 16).
+            elseif ($null -ne $ComponentApps -and $ComponentApps.ContainsKey($Trimmed)) { $Status = 'Component' }
             elseif ($State.Exes.Count -gt 0 -or ($null -ne $KnownExes -and @($KnownExes).Count -gt 0))
             {
                 $Status = 'NotUsed'
@@ -11373,7 +11455,8 @@ function Invoke-AUCollection
     5. Interactive ledger SIDs missing from ProfileList become Deleted in ScopeRead (F29), after the
        merge so a deleted user's new rows count too. Service and virtual accounts become NoProfile.
     6. Every ledger entry is recalculated (Set-AUEntryResult; Package-kind entries only with
-       IncludeStore), with one read budget and one service map for the run (F36).
+       IncludeStore), with one read budget and one service map for the run (F36), and with the
+       component apps (Get-AUComponentApps, once) left out of the folder index (D53 e).
     7. Invoke-AULedgerFold, then Get-AUKnownExes, Get-AUAppUsage, ConvertTo-AUExeUsage, and
        Get-AUUnmatchedExeCount over the folded ledger, so the output matches what's stored.
     8. The results go into Run.Result, then Write-AULedger; a failed write is LedgerWriteFailed.
@@ -11523,11 +11606,14 @@ function Invoke-AUCollection
             }
         }
         $ReadBudget = New-AUReadBudget
+        # Components (D53 e): never folder candidates, and Component rather than NotUsed (Ruling 16).
+        $ComponentApps = Get-AUComponentApps -Apps $Apps -Mappings $Run.Mappings
+        Write-CMTraceLog -Message "App Usage: $($ComponentApps.Count) installed apps are components." -Component 'AppUsage'
         $Context = [pscustomobject]@{
             Mappings                 = $Run.Mappings
             CustomerRulesUnavailable = [bool]$Run.CustomerRulesUnavailable
             Apps                     = $Apps
-            AppIndex                 = (New-AUAppIndex $Apps)
+            AppIndex                 = (New-AUAppIndex $Apps -ComponentApps $ComponentApps)
             ScopeRead                = $ScopeRead
             MsiFileMap               = $MsiFileMap
             ServiceBinaries          = (Get-AUServiceBinaries)
@@ -11564,7 +11650,7 @@ function Invoke-AUCollection
         {
             $InventoryApps = @(ConvertTo-AUInventoryApps -Apps $Apps)
             $Known = Get-AUKnownExes -Apps $Apps -MsiFileMap $MsiFileMap -Mappings $Run.Mappings -Entries $Entries
-            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk
+            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk -ComponentApps $ComponentApps
         }
         $ExeEntries = @(ConvertTo-AUExeUsage -Entries $Entries)
         $UnmatchedCount = [int](Get-AUUnmatchedExeCount -Entries $Entries)

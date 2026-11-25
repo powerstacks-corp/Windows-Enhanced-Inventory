@@ -176,6 +176,70 @@ Describe 'Test-AUMappings' {
         $e[0] | Should -Match "'ps-arp-compare'.*identityRules"
     }
 
+    Context 'Component rules (D53 e, Ruling 15)' {
+        BeforeAll {
+            function New-TestComponentRule([string]$Id, [string]$Publisher = 'Contoso*')
+            {
+                $Rule = [pscustomobject]@{ id = $Id; type = 'component'; description = 'A runtime.'; target = [pscustomobject]@{ displayName = 'Contoso Runtime*'; publisher = $Publisher } }
+                return $Rule
+            }
+        }
+
+        It 'accepts a valid componentRules array in a PowerStacks file and in a customer file' {
+            $m = Read-TestJson 'mappings-powerstacks-valid.json'
+            $m.powerStacks | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'ps-comp-contoso-1'), (New-TestComponentRule 'ps-comp-contoso-2' ''))
+            (Test-AUMappings $m -Kind PowerStacks).Count | Should -Be 0
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'c-comp-contoso-1'))
+            (Test-AUMappings $m -Kind Customer).Count | Should -Be 0
+        }
+
+        It 'gives the wrong-family error for a component rule in identityRules' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer.identityRules += New-TestComponentRule 'c-comp-contoso-1'
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("Rule 'c-comp-contoso-1': a 'component' rule belongs in componentRules, not identityRules."))
+        }
+
+        It 'gives the wrong-family error for another type in componentRules' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($m.customer.classificationRules[0])
+            $m.customer.classificationRules = @($m.customer.classificationRules[1])
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("Rule 'c-class-updater': a 'classification' rule belongs in classificationRules, not componentRules."))
+        }
+
+        It 'needs target.publisher on a component rule' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $Rule = New-TestComponentRule 'c-comp-contoso-1'
+            $Rule.target.PSObject.Properties.Remove('publisher')
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($Rule)
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("'target' needs 'publisher'"))
+        }
+
+        It 'gives the duplicate error for a component ID equal to an identity ID' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'c-timesheets-1'))
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match "duplicate rule ID 'c-timesheets-1'"
+        }
+
+        It 'rejects a field a component rule doesn''t have' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $Rule = New-TestComponentRule 'c-comp-contoso-1'
+            $Rule | Add-Member -NotePropertyName when -NotePropertyValue ([pscustomobject]@{ exeName = 'x.exe' })
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($Rule)
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("'when' isn't a field of a 'component' rule."))
+        }
+    }
+
     It 'rejects schemaVersion other than 1' {
         $m = Read-TestJson 'mappings-customer-valid.json'
         $m.schemaVersion = 2
@@ -445,6 +509,27 @@ Describe 'Get-AUMappings' {
         foreach ($Id in 'ps-own-msi', 'ps-7zip-1', 'ps-arp-compare', 'ps-class-windows', 'ps-ignore-noise', 'c-timesheets-1', 'c-class-updater', 'c-ignore-kiosk') { $r.RuleIds.Contains($Id) | Should -BeTrue }
         $r.RuleIds.Count | Should -Be 15
         $r.RuleIds.Contains('PS-OWN-MSI') | Should -BeTrue
+    }
+
+    It 'carries componentRules for both sections, with their IDs in RuleIds (D53 e)' {
+        $Dir = New-TestDir 'components'
+        $Ours = '{ "schemaVersion": 1, "powerStacks": { "version": "1", "identityRules": [], "componentRules": [ { "id": "ps-comp-a", "type": "component", "target": { "displayName": "Contoso Runtime*", "publisher": "Contoso*" } } ] } }'
+        $Theirs = '{ "schemaVersion": 1, "customer": { "componentRules": [ { "id": "c-comp-b", "type": "component", "target": { "displayName": "Fabrikam Driver*", "publisher": "" } } ] } }'
+        [IO.File]::WriteAllText((Join-Path $Dir 'powerstacks-mappings.json'), $Ours)
+        [IO.File]::WriteAllText((Join-Path $Dir 'customer-mappings.json'), $Theirs)
+        $r = Get-AUMappings -Embedded '' -BesideDir $Dir -CustomerPath (Join-Path $Dir 'customer-mappings.json')
+        $r.Errors.Count | Should -Be 0
+        $r.CustomerSource | Should -Be 'File'
+        @($r.Mappings.powerStacks.componentRules).Count | Should -Be 1
+        $r.Mappings.powerStacks.componentRules[0].id | Should -BeExactly 'ps-comp-a'
+        @($r.Mappings.customer.componentRules).Count | Should -Be 1
+        $r.Mappings.customer.componentRules[0].target.publisher | Should -BeExactly ''
+        $r.RuleIds.Contains('ps-comp-a') | Should -BeTrue
+        $r.RuleIds.Contains('c-comp-b') | Should -BeTrue
+        $r.RuleIds.Count | Should -Be 9
+        $none = Get-AUMappings -Embedded '' -BesideDir (New-TestDir 'components-none') -CustomerPath $Absent
+        @($none.Mappings.powerStacks.componentRules).Count | Should -Be 0
+        @($none.Mappings.customer.componentRules).Count | Should -Be 0
     }
 
     It 'uses valid embedded text over a beside file' {

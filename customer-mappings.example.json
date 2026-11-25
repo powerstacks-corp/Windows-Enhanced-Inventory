@@ -38,6 +38,14 @@
         "when": { "exeName": "contoso*agent.exe", "companyName": "Contoso*" },
         "role": "Helper"
       }
+    ],
+    "componentRules": [
+      {
+        "id": "c-component-contoso-runtime-1",
+        "type": "component",
+        "description": "Runtime other Contoso apps use: nothing to run on its own.",
+        "target": { "displayName": "Contoso Runtime*", "publisher": "Contoso*" }
+      }
     ]
   }
 }

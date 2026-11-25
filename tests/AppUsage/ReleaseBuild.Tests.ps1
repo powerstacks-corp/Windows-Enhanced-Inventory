@@ -435,10 +435,11 @@ Describe 'Seed rules in powerstacks-mappings.json' {
         )
 
         # The typical device's apps, plus a case's own extra entry when it names one.
-        function Get-TestCaseApps([string]$Extra)
+        function Get-TestCaseApps([string]$Extra, [string]$ExtraPublisher)
         {
             if (-not $Extra) { return , $Apps }
-            return , @($Apps + @((New-TestApp $Extra 'Microsoft Corporation')))
+            if (-not $ExtraPublisher) { $ExtraPublisher = 'Microsoft Corporation' }
+            return , @($Apps + @((New-TestApp $Extra $ExtraPublisher)))
         }
     }
 
@@ -460,6 +461,30 @@ Describe 'Seed rules in powerstacks-mappings.json' {
             @{ Id = 'ps-adobecc-3'; Exe = 'Creative Cloud UI Helper.exe'; Path = 'C:\Program Files\Adobe\Adobe Creative Cloud\ACC\Creative Cloud UI Helper.exe'; Company = 'Adobe Inc.'; Product = 'Creative Cloud UI Helper'; Description = 'Creative Cloud UI Helper'; App = 'Adobe Creative Cloud' }
             @{ Id = 'ps-adobecc-4'; Exe = 'Adobe Desktop Service.exe'; Path = 'C:\Program Files (x86)\Common Files\Adobe\Adobe Desktop Common\ADS\Adobe Desktop Service.exe'; Company = 'Adobe Inc.'; Product = 'Adobe Desktop Service'; Description = 'Adobe Desktop Service'; App = 'Adobe Creative Cloud' }
             @{ Id = 'ps-adobecc-5'; Exe = 'CoreSync.exe'; Path = 'C:\Program Files (x86)\Adobe\Adobe Sync\CoreSync\CoreSync.exe'; Company = 'Adobe Inc.'; Product = 'Core Sync'; Description = 'Core Sync'; App = 'Adobe Creative Cloud' }
+            # The named rules from the QA PCs (D53 e), with the CompanyName read from each file. Where
+            # the file's ProductName equals the entry's name, the ARP comparison maps a verified build
+            # first, so those cases leave the names blank to test the rule itself.
+            @{ Id = 'ps-acrobat-1'; Exe = 'Acrobat.exe'; Path = 'C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe'; Company = 'Adobe Systems Incorporated'; Product = 'Adobe Acrobat'; Description = 'Adobe Acrobat'; App = 'Adobe Acrobat (64-bit)' }
+            @{ Id = 'ps-photoshop-1'; Exe = 'Photoshop.exe'; Path = 'C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe'; Company = 'Adobe'; Product = $null; Description = $null; App = 'Adobe Photoshop 2026'; Extra = 'Adobe Photoshop 2026'; ExtraPublisher = 'Adobe Inc.' }
+            @{ Id = 'ps-7zip-1'; Exe = '7zFM.exe'; Path = 'C:\Program Files\7-Zip\7zFM.exe'; Company = 'Igor Pavlov'; Product = $null; Description = $null; App = '7-Zip 23.01 (x64)'; Extra = '7-Zip 23.01 (x64)'; ExtraPublisher = 'Igor Pavlov' }
+            @{ Id = 'ps-notepadpp-1'; Exe = 'notepad++.exe'; Path = 'C:\Program Files\Notepad++\notepad++.exe'; Company = 'Don HO'; Product = 'Notepad++'; Description = 'Notepad++'; App = 'Notepad++ (64-bit x64)'; Extra = 'Notepad++ (64-bit x64)'; ExtraPublisher = 'Notepad++ Team' }
+            @{ Id = 'ps-irfanview-1'; Exe = 'i_view64.exe'; Path = 'C:\Program Files\IrfanView\i_view64.exe'; Company = 'Irfan Skiljan'; Product = $null; Description = $null; App = 'IrfanView 4.73 (64-bit)'; Extra = 'IrfanView 4.73 (64-bit)'; ExtraPublisher = 'Irfan Skiljan' }
+            @{ Id = 'ps-githubdesktop-1'; Exe = 'GitHubDesktop.exe'; Path = 'C:\Users\a\AppData\Local\GitHubDesktop\app-3.5.8\GitHubDesktop.exe'; Company = 'GitHub, Inc.'; Product = $null; Description = $null; App = 'GitHub Desktop'; Extra = 'GitHub Desktop'; ExtraPublisher = 'GitHub, Inc.' }
+            @{ Id = 'ps-cursor-1'; Exe = 'Cursor.exe'; Path = 'C:\Users\a\AppData\Local\Programs\cursor\Cursor.exe'; Company = 'Anysphere'; Product = $null; Description = $null; App = 'Cursor (User)'; Extra = 'Cursor (User)'; ExtraPublisher = 'Anysphere' }
+            @{ Id = 'ps-asana-1'; Exe = 'Asana.exe'; Path = 'C:\Users\a\AppData\Local\Asana\app-2.10.6\Asana.exe'; Company = 'Asana, Inc.'; Product = $null; Description = $null; App = 'Asana'; Extra = 'Asana'; ExtraPublisher = 'Asana, Inc.' }
+            @{ Id = 'ps-logioptionsplus-1'; Exe = 'logioptionsplus_agent.exe'; Path = 'C:\Program Files\LogiOptionsPlus\logioptionsplus_agent.exe'; Company = 'Logitech, Inc.'; Product = 'Logi Options+ Agent'; Description = 'Logi Options+ Agent'; App = 'Logi Options+'; Extra = 'Logi Options+'; ExtraPublisher = 'Logitech' }
+            @{ Id = 'ps-imazing-1'; Exe = 'iMazing.exe'; Path = 'C:\Program Files\DigiDNA\iMazing\iMazing.exe'; Company = 'DigiDNA'; Product = $null; Description = $null; App = 'iMazing'; Extra = 'iMazing'; ExtraPublisher = 'DigiDNA' }
+            @{ Id = 'ps-insta360studio-1'; Exe = 'Insta360 Studio.exe'; Path = 'C:\Program Files\Insta360 Studio\Insta360 Studio.exe'; Company = 'Insta360'; Product = 'Insta360 Studio'; Description = 'Insta360 Studio'; App = 'Insta360 Studio version 5.9.10'; Extra = 'Insta360 Studio version 5.9.10'; ExtraPublisher = 'Insta360' }
+            @{ Id = 'ps-insta360link-1'; Exe = 'Insta360 Link Controller.exe'; Path = 'C:\Program Files\Insta360 Link Controller\Insta360 Link Controller.exe'; Company = 'Arashi Vision Inc.'; Product = 'Insta360 Link Controller'; Description = 'Insta360 Link Controller'; App = 'Insta360 Link Controller version 2.2.3.13'; Extra = 'Insta360 Link Controller version 2.2.3.13'; ExtraPublisher = 'Arashi Vision Inc.' }
+            @{ Id = 'ps-dwgtrueview-1'; Exe = 'dwgviewr.exe'; Path = 'C:\Program Files\Autodesk\DWG TrueView 2026 - English\dwgviewr.exe'; Company = 'Autodesk, Inc.'; Product = 'DWG TrueView'; Description = 'DWG TrueView Application'; App = 'Autodesk DWG TrueView 2026 - English'; Extra = 'Autodesk DWG TrueView 2026 - English'; ExtraPublisher = 'Autodesk, Inc.' }
+            @{ Id = 'ps-ssms-1'; Exe = 'SSMS.exe'; Path = 'C:\Program Files\Microsoft SQL Server Management Studio 22\Release\Common7\IDE\SSMS.exe'; Company = 'Microsoft Corporation'; Product = $null; Description = $null; App = 'SQL Server Management Studio 22'; Extra = 'SQL Server Management Studio 22'; ExtraPublisher = 'Microsoft Corporation' }
+            @{ Id = 'ps-pandoc-1'; Exe = 'pandoc.exe'; Path = 'C:\Users\a\AppData\Local\Pandoc\pandoc.exe'; Company = ''; Product = $null; Description = $null; App = 'Pandoc 3.10'; Extra = 'Pandoc 3.10'; ExtraPublisher = 'John MacFarlane' }
+            @{ Id = 'ps-terraform-1'; Exe = 'terraform.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\WinGet\Packages\Hashicorp.Terraform_Microsoft.Winget.Source_8wekyb3d8bbwe\terraform.exe'; Company = ''; Product = $null; Description = $null; App = 'HashiCorp Terraform'; Extra = 'HashiCorp Terraform'; ExtraPublisher = 'HashiCorp' }
+            @{ Id = 'ps-canonijscan-1'; Exe = 'SCANUTILITY.exe'; Path = 'C:\Program Files (x86)\Canon\IJ Scan Utility\SCANUTILITY.exe'; Company = 'CANON INC.'; Product = $null; Description = $null; App = 'Canon IJ Scan Utility'; Extra = 'Canon IJ Scan Utility'; ExtraPublisher = 'Canon Inc.' }
+            @{ Id = 'ps-canonwifi-1'; Exe = 'cnwidadr2.exe'; Path = 'C:\Program Files (x86)\Canon\Wi-Fi Connection Assistant\cnwidadr2.exe'; Company = 'CANON INC.'; Product = $null; Description = 'Wi-Fi Connection Assistant'; App = 'Canon Wi-Fi Connection Assistant'; Extra = 'Canon Wi-Fi Connection Assistant'; ExtraPublisher = 'Canon Inc.' }
+            @{ Id = 'ps-keepass-1'; Exe = 'KeePass.exe'; Path = 'C:\Program Files\KeePass Password Safe 2\KeePass.exe'; Company = 'Dominik Reichl'; Product = 'KeePass'; Description = 'KeePass'; App = 'KeePass Password Safe 2.57.1'; Extra = 'KeePass Password Safe 2.57.1'; ExtraPublisher = 'Dominik Reichl' }
+            @{ Id = 'ps-zoom-1'; Exe = 'Zoom.exe'; Path = 'C:\Users\a\AppData\Roaming\Zoom\bin\Zoom.exe'; Company = 'Zoom Communications, Inc.'; Product = $null; Description = $null; App = 'Zoom Workplace'; Extra = 'Zoom Workplace'; ExtraPublisher = 'Zoom Communications, Inc.' }
+            @{ Id = 'ps-webex-1'; Exe = 'CiscoCollabHost.exe'; Path = 'C:\Users\a\AppData\Local\Programs\Cisco Spark\CiscoCollabHost.exe'; Company = 'Cisco Systems, Inc.'; Product = $null; Description = $null; App = 'Webex'; Extra = 'Webex'; ExtraPublisher = 'Cisco Systems, Inc' }
         )
         $ClassificationCases = @(
             @{ Id = 'ps-class-windows-msftcorp'; Exe = 'Defrag.exe'; Path = 'C:\Windows\System32\Defrag.exe'; Company = 'Microsoft Corp.'; Role = 'Windows' }
@@ -492,7 +517,7 @@ Describe 'Seed rules in powerstacks-mappings.json' {
     }
 
     It '<Id> maps <Exe> to <App>' -ForEach $IdentityCases {
-        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path $Company $Product $Description) $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path $Company $Product $Description) $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchSection | Should -Be 'PowerStacks'
         $r.MatchRuleId | Should -Be $Id
         $r.ResolvedAppName | Should -Be $App
@@ -503,13 +528,13 @@ Describe 'Seed rules in powerstacks-mappings.json' {
         $Facts = New-TestFacts $Exe $Path $null $null $null
         $Facts.FactsVerified = $false
         $Facts.PathEvidence = [pscustomobject]@{ CompanyName = $Company; ProductName = $Product }
-        $r = Resolve-AUIdentity $Facts $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity $Facts $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchRuleId | Should -Be $Id
         $r.EvidenceUsed | Should -Be 'CurrentFileAtPath'
     }
 
     It '<Id> leaves <Exe> from another publisher unmatched' -ForEach $IdentityCases {
-        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path 'Contoso Ltd.' $Product $Description) $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path 'Contoso Ltd.' $Product $Description) $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchSection | Should -Be 'None'
         $r.MatchRuleId | Should -BeNullOrEmpty
     }

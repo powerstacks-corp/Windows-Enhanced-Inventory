@@ -771,6 +771,17 @@ Describe 'Invoke-AppUsage results' {
         Should -Invoke Remove-AUSnapshot -Times 1 -Exactly
     }
 
+    It 'reports an installed runtime Component, with the shipped component rules (D53 e)' {
+        $Shipped = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\powerstacks-mappings.json'))
+        $script:AppUsageMappingsEmbedded = ConvertTo-TestEmbedded $Shipped
+        $Name = 'Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.51.36247'
+        $script:Discovery = New-TestDiscovery @{ Apps = @((New-TestApp 'Contoso Alpha'), (New-TestApp $Name 'Microsoft Corporation')) }
+        $Result = Invoke-AppUsage -RunId $script:Run
+        @($Result.InventoryApps.AppName) | Should -Contain $Name
+        $Result.AppFields[$Name].AppUsageStatus | Should -BeExactly 'Component'
+        $Result.AppFields['Contoso Alpha'].AppUsageStatus | Should -Not -BeExactly 'Component'
+    }
+
     It 'writes the ledger with the merged rows and the stored target' {
         $Facts = New-TestFacts 'alpha.exe'
         Save-TestLedger @((New-TestEntry $script:UserA 'alpha.exe' @{ Facts = $Facts }))

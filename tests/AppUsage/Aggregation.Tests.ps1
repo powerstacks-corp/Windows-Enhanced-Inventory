@@ -164,10 +164,14 @@ BeforeAll {
             [hashtable]$Known = $null,
             [object]$WatchingSince = $script:Watching,
             [hashtable]$ScopeRead = (New-TestScopeRead),
-            [bool]$CollectionOk = $true
+            [bool]$CollectionOk = $true,
+            [hashtable]$ComponentApps = $null
         )
         if ($null -eq $Known) { $Known = Get-AUKnownExes $Apps @{} $null $Entries }
-        return Get-AUAppUsage -Entries $Entries -InventoryApps @(ConvertTo-TestInventory $Apps) -KnownExesByApp $Known -WatchingSince $WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $CollectionOk
+        # ComponentApps only when a test gives it (D53 e).
+        $More = @{}
+        if ($null -ne $ComponentApps) { $More['ComponentApps'] = $ComponentApps }
+        return Get-AUAppUsage -Entries $Entries -InventoryApps @(ConvertTo-TestInventory $Apps) -KnownExesByApp $Known -WatchingSince $WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $CollectionOk @More
     }
 
     function New-TestKnown([hashtable]$Values)
@@ -554,6 +558,23 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         $word.Target.MatchRuleId | Should -BeExactly 'ps-m365apps-1'
         $usage = Get-TestRuleUsage @($word) $apps
         $usage['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+    }
+
+    It 'reports Office LTSC 2021 and Visio LTSC Ambiguous when they tie on Word''s folder and the Microsoft 365 Apps rule finds no installed app (Task 3 carry-over)' {
+        $office = 'C:\Program Files\Microsoft Office'
+        $ltsc = New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $visio = New-TestApp 'Microsoft Visio LTSC Professional 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $apps = @($ltsc, $visio)
+        $wordPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = $wordPath; LocationClass = (Get-AULocationClass $wordPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
+        $word = New-TestRuleEntry $facts $apps
+        # While the folder tie is pending, a rule with no installed app is no hit (the ruling).
+        $word.Target.MatchSection | Should -BeExactly 'None'
+        $word.Target.MatchRuleId | Should -BeNullOrEmpty
+        @($word.Target.CandidateTargets) | Should -Be @($ltsc.DisplayName, $visio.DisplayName)
+        $usage = Get-TestRuleUsage @($word) $apps
+        $usage[$ltsc.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
+        $usage[$visio.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
     It 'maps Word to Office LTSC 2021 by its install folder before the Microsoft 365 Apps rule (Ruling 11)' {
@@ -1292,5 +1313,90 @@ Describe 'Publisher guard (D53 c)' {
         Get-TestKeePassStatus @((New-TestRenamedRun)) (New-TestKnown @{}) | Should -BeExactly 'NoExeMapped'
         $keepass = New-TestUsedEntry $script:Today @{ ExeInfo = '!!keepass.exe!2026/10/01:00:00:00!3a3a!'; ExeName = 'keepass.exe'; Target = (New-TestTarget $script:KeePassName @{ TargetPublisher = 'Dominik Reichl' }); Facts = (New-TestFacts @{ ExeName = 'keepass.exe'; RunPath = 'C:\Program Files\KeePass Password Safe 2\KeePass.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass' }) }
         Get-TestKeePassStatus @($keepass, (New-TestRenamedRun)) | Should -BeExactly 'Used'
+    }
+}
+
+Describe 'Component (D53 e)' {
+    BeforeAll {
+        $script:VcName = 'Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.51.36247'
+        $script:DotnetName = 'Microsoft .NET Runtime - 8.0.34 (x64)'
+        $script:DotnetCode = '{5A66E598-37BD-4C8A-A7CB-A71C32ABCD6B}'
+        $script:Vc = New-TestApp $script:VcName 'Microsoft Corporation'
+        $script:Dotnet = New-TestApp $script:DotnetName 'Microsoft Corporation' @{ ProductCode = $script:DotnetCode }
+        $script:Components = @{ $script:VcName = 'ps-comp-vcredist-2'; $script:DotnetName = 'ps-comp-dotnet-2' }
+
+        # Both files through the real loader: our component rules, and the customer's when given.
+        function New-TestComponentMappings([string[]]$Ours, [string[]]$Theirs = @())
+        {
+            $script:MappingsCount++
+            $Dir = Join-Path 'TestDrive:\' "components$($script:MappingsCount)"
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            $Dir = (Resolve-Path $Dir).ProviderPath
+            [IO.File]::WriteAllText((Join-Path $Dir 'powerstacks-mappings.json'), '{ "schemaVersion": 1, "powerStacks": { "version": "test", "identityRules": [], "componentRules": [' + ($Ours -join ',') + '] } }')
+            $CustomerPath = Join-Path $Dir 'customer-mappings.json'
+            if ($Theirs.Count -gt 0) { [IO.File]::WriteAllText($CustomerPath, '{ "schemaVersion": 1, "customer": { "componentRules": [' + ($Theirs -join ',') + '] } }') }
+            $Result = Get-AUMappings -Embedded '' -BesideDir $Dir -CustomerPath $CustomerPath
+            if ($Result.Errors.Count -gt 0) { throw "Test mappings are invalid: $($Result.Errors -join ' | ')" }
+            return $Result
+        }
+    }
+
+    It 'is Component for a runtime with no known exe' {
+        $apps = @($script:Vc)
+        (Invoke-TestAppUsage -Entries @() -Apps $apps)[$script:VcName].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -ComponentApps $script:Components)[$script:VcName].AppUsageStatus | Should -BeExactly 'Component'
+    }
+
+    It 'is Component, not NotUsed, for a runtime whose known exe (Windows Installer) didn''t run' {
+        $apps = @($script:Dotnet)
+        $known = Get-AUKnownExes $apps @{ 'c:\program files\dotnet\dotnet.exe' = $script:DotnetCode } $null @()
+        @($known[$script:DotnetName]) | Should -Contain 'dotnet.exe'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -Known $known)[$script:DotnetName].AppUsageStatus | Should -BeExactly 'NotUsed'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -Known $known -ComponentApps $script:Components)[$script:DotnetName].AppUsageStatus | Should -BeExactly 'Component'
+    }
+
+    It 'is Used for a component whose mapped exe has credited use' {
+        $apps = @($script:Dotnet)
+        $used = New-TestUsedEntry $script:Today @{ ExeInfo = '!!dotnet.exe!2026/11/01:00:00:00!7e7e!'; ExeName = 'dotnet.exe'; Target = (New-TestTarget $script:DotnetName @{ TargetPublisher = 'Microsoft Corporation' }) }
+        $usage = Invoke-TestAppUsage -Entries @($used) -Apps $apps -ComponentApps $script:Components
+        $usage[$script:DotnetName].AppUsageStatus | Should -BeExactly 'Used'
+        $usage[$script:DotnetName].AppLastUsedDate | Should -Not -BeNullOrEmpty
+    }
+
+    It 'is Ambiguous for a component among an unresolved exe''s CandidateTargets that ran' {
+        $apps = @($script:Vc, (New-TestApp 'Contoso Alpha'))
+        $ran = New-TestUsedEntry $script:Today @{ Target = (New-TestUnresolved @($script:VcName, 'Contoso Alpha')) }
+        $usage = Invoke-TestAppUsage -Entries @($ran) -Apps $apps -ComponentApps $script:Components
+        $usage[$script:VcName].AppUsageStatus | Should -BeExactly 'Ambiguous'
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'is blank for a component whose scope wasn''t read' {
+        $apps = @((New-TestApp $script:VcName 'Microsoft Corporation' @{ Scope = $script:UserB }))
+        $usage = Invoke-TestAppUsage -Entries @() -Apps $apps -ScopeRead (New-TestScopeRead @{ $script:UserB = 'Unread' }) -ComponentApps $script:Components
+        $usage[$script:VcName].AppUsageStatus | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUComponentApps gives a customer rule over a PowerStacks rule for the same app' {
+        $m = New-TestComponentMappings @('{ "id": "ps-comp-vc-1", "type": "component", "target": { "displayName": "Microsoft Visual C++ *", "publisher": "Microsoft Corporation" } }') @('{ "id": "c-comp-vc-1", "type": "component", "target": { "displayName": "Microsoft Visual C++ 2022*", "publisher": "Microsoft*" } }')
+        $other = New-TestApp 'Microsoft Visual C++ 2013 x86 Additional Runtime - 12.0.40664' 'Microsoft Corporation'
+        $r = Get-AUComponentApps -Apps @($script:Vc, $other, (New-TestApp 'Contoso Alpha')) -Mappings $m
+        $r.Count | Should -Be 2
+        $r[$script:VcName] | Should -BeExactly 'c-comp-vc-1'
+        $r[$script:VcName.ToUpperInvariant()] | Should -BeExactly 'c-comp-vc-1'
+        $r[$other.DisplayName] | Should -BeExactly 'ps-comp-vc-1'
+        $r.ContainsKey('Contoso Alpha') | Should -BeFalse
+    }
+
+    It 'Get-AUComponentApps matches a "" target publisher only to a blank Publisher' {
+        $m = New-TestComponentMappings @('{ "id": "ps-comp-shim-1", "type": "component", "target": { "displayName": "Microsoft Windows Application Compatibility Fix Database", "publisher": "" } }')
+        $name = 'Microsoft Windows Application Compatibility Fix Database'
+        foreach ($Blank in @('', '  ', $null))
+        {
+            $app = New-TestApp $name 'Microsoft'
+            $app.Publisher = $Blank
+            (Get-AUComponentApps -Apps @($app) -Mappings $m)[$name] | Should -BeExactly 'ps-comp-shim-1' -Because "Publisher '$Blank'"
+        }
+        (Get-AUComponentApps -Apps @((New-TestApp $name 'Microsoft')) -Mappings $m).Count | Should -Be 0
     }
 }
