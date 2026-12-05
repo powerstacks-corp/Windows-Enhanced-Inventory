@@ -2075,26 +2075,6 @@ function ConvertFrom-AUExeInfo
     return $Result
 }#endfunction
 
-function ConvertFrom-AUFileTime
-{
-    <#
-.SYNOPSIS
-    Converts a Windows FILETIME (100-ns intervals since 1601-01-01 UTC) to a Utc-kind date.
-.DESCRIPTION
-    Returns $null for 0 (SRUM's unset value), a negative value, or a value past the last
-    representable date. It never throws.
-.PARAMETER FileTime
-    The FILETIME as a 64-bit integer.
-#>
-    param (
-        [long]$FileTime
-    )
-
-    if ($FileTime -le 0) { return $null }
-    try { return [datetime]::FromFileTimeUtc($FileTime) }
-    catch { return $null }
-}#endfunction
-
 function ConvertFrom-AUOleDate
 {
     <#
@@ -7718,78 +7698,6 @@ function Get-AUEseHeader
     return $Header
 }#endfunction
 
-function Add-AUIdMapEntry
-{
-    <#
-.SYNOPSIS
-    Adds one SruDbIdMapTable row to the id map: Apps, Sids, and KnownIds.
-.DESCRIPTION
-    IdType 3 is a binary user SID; 0 to 2 are UTF-16 app identifiers. An entry with an empty blob is
-    still known: the kernel's System and IsrDpc rows use one for "no user". A SID blob that doesn't
-    parse is removed from KnownIds and counted in BadSids, so its rows count as unresolved and the
-    read as incomplete (Task 15 then archives nothing).
-.PARAMETER IdMap
-    A hashtable with Apps, Sids, and KnownIds (hashtables keyed by IdIndex) and BadSids (a count).
-.PARAMETER IdType
-    The row's IdType.
-.PARAMETER IdIndex
-    The row's IdIndex; a null one is skipped.
-.PARAMETER Blob
-    The row's IdBlob.
-#>
-    param (
-        [hashtable]$IdMap,
-        $IdType,
-        $IdIndex,
-        [byte[]]$Blob
-    )
-
-    if ($null -eq $IdIndex) { return }
-    $Index = [int]$IdIndex
-    $IdMap.KnownIds[$Index] = $true
-    if ($null -eq $Blob -or $Blob.Length -eq 0) { return }
-    if ($IdType -eq 3)
-    {
-        try { $IdMap.Sids[$Index] = (New-Object Security.Principal.SecurityIdentifier($Blob, 0)).Value }
-        catch
-        {
-            $IdMap.KnownIds.Remove($Index)
-            $IdMap.BadSids++
-        }
-        return
-    }
-    $Text = [Text.Encoding]::Unicode.GetString($Blob).TrimEnd([char]0)
-    if ($Text) { $IdMap.Apps[$Index] = $Text }
-}#endfunction
-
-function Test-AUTimelineRowResolved
-{
-    <#
-.SYNOPSIS
-    Returns true when a timeline row has an AutoIncId and its AppId and UserId are known in the id map.
-.DESCRIPTION
-    A row that fails this can't be keyed reliably in the ledger, so the read counts as incomplete
-    and Task 15 merges with -NoArchive.
-.PARAMETER AppId
-    The row's AppId.
-.PARAMETER UserId
-    The row's UserId.
-.PARAMETER AutoIncId
-    The row's AutoIncId.
-.PARAMETER KnownIds
-    The id map's KnownIds.
-#>
-    param (
-        $AppId,
-        $UserId,
-        $AutoIncId,
-        [hashtable]$KnownIds
-    )
-
-    if ($null -eq $AutoIncId -or $null -eq $AppId -or $null -eq $UserId) { return $false }
-    return ($KnownIds.ContainsKey([int]$AppId) -and $KnownIds.ContainsKey([int]$UserId))
-}#endfunction
-
 function Read-AUSrumTables
 {
     <#
@@ -7800,15 +7708,23 @@ function Read-AUSrumTables
     temp paths in the copy's folder, so ESE writes nothing in the working directory (F28). Returns
     Timeline, Resource, Complete, and Failure ($null, or the reason the read stopped: OpenFailed,
     IdMapFailed, NoTimeline, or TimelineFailed).
+    The id map (SruDbIdMapTable) gives each id its value: IdType 3 is a binary user SID, and 0 to 2
+    are UTF-16 app identifiers. An id with an empty value is still known: the kernel's System and
+    IsrDpc rows use one for "no user". A user id whose SID doesn't parse isn't known, and is counted
+    in the log.
     Timeline holds every row, unfiltered by time, because the ledger archives a missing key only by
-    its AutoIncId (Task 9). A row whose AppId or UserId is null or isn't in the id map is still
-    returned, with a $null ExeInfo or UserSid, and makes Complete false, as does a row with no
-    AutoIncId or a user id whose SID doesn't parse (Test-AUTimelineRowResolved, Add-AUIdMapEntry).
-    An id map entry with an empty value (the kernel's System and IsrDpc rows have no user) is known,
-    so its $null UserSid doesn't. EndTimeUtc is the EndTime FILETIME, or the row's TimeStamp when EndTime is unset. Focus
-    and input are seconds, with null read as 0.
-    Resource holds one row per user and kernel path (identifiers containing a backslash), with the
-    newest TimeStamp. A resource read failure is logged and leaves Resource empty; usage still counts.
+    its AutoIncId (Task 9). A row with no AutoIncId, or whose AppId or UserId is null or isn't a
+    known id, can't be keyed reliably in the ledger: it's still returned, with a $null ExeInfo or
+    UserSid, and makes Complete false, so Task 15 merges with -NoArchive. A known id with an empty
+    value gives a $null UserSid without that. EndTimeUtc is the EndTime FILETIME (Utc kind), or the
+    row's TimeStamp when EndTime is unset (0), negative, or past the last date a DateTime holds.
+    Focus and input are seconds, with null read as 0.
+    Resource holds one row per user and kernel path (identifiers containing a backslash): UserSid,
+    ExeName, and KernelPath. A resource read failure is logged and leaves Resource empty; usage
+    still counts.
+    The three loops call none of this script's functions for a row, apart from the rare TimeStamp
+    fallback: the tables hold hundreds of thousands of rows, and one function call costs more than
+    everything else done for a row.
 .PARAMETER DbPath
     The clean database copy.
 #>
@@ -7851,28 +7767,47 @@ function Read-AUSrumTables
         $Tables = @($Api::GetTableNames($Session, $DbId))
 
         $Stage = 'IdMapFailed'
-        $IdMap = @{ Apps = @{}; Sids = @{}; KnownIds = @{}; BadSids = 0 }
-        $Apps = $IdMap.Apps
-        $Sids = $IdMap.Sids
-        $KnownIds = $IdMap.KnownIds
+        $Apps = @{}
+        $Sids = @{}
+        $KnownIds = @{}
+        $BadSids = 0
         $Table = New-Object Microsoft.Isam.Esent.Interop.Table($Session, $DbId, 'SruDbIdMapTable', [Microsoft.Isam.Esent.Interop.OpenTableGrbit]::ReadOnly)
         try
         {
             $Columns = @{}
             foreach ($Column in $Api::GetTableColumns($Session, $Table.JetTableid)) { $Columns[$Column.Name] = $Column.Columnid }
-            if ($Api::TryMoveFirst($Session, $Table.JetTableid))
+            $Tid = $Table.JetTableid
+            $TypeColumn = $Columns['IdType']
+            $IndexColumn = $Columns['IdIndex']
+            $BlobColumn = $Columns['IdBlob']
+            if ($Api::TryMoveFirst($Session, $Tid))
             {
                 do
                 {
-                    $IdType = $Api::RetrieveColumnAsByte($Session, $Table.JetTableid, $Columns['IdType'])
-                    $IdIndex = $Api::RetrieveColumnAsInt32($Session, $Table.JetTableid, $Columns['IdIndex'])
-                    $Blob = $Api::RetrieveColumn($Session, $Table.JetTableid, $Columns['IdBlob'])
-                    Add-AUIdMapEntry -IdMap $IdMap -IdType $IdType -IdIndex $IdIndex -Blob $Blob
-                } while ($Api::TryMoveNext($Session, $Table.JetTableid))
+                    $IdType = $Api::RetrieveColumnAsByte($Session, $Tid, $TypeColumn)
+                    $IdIndex = $Api::RetrieveColumnAsInt32($Session, $Tid, $IndexColumn)
+                    $Blob = $Api::RetrieveColumn($Session, $Tid, $BlobColumn)
+                    if ($null -eq $IdIndex) { continue }
+                    $Index = [int]$IdIndex
+                    $KnownIds[$Index] = $true
+                    if ($null -eq $Blob -or $Blob.Length -eq 0) { continue }
+                    if ($IdType -eq 3)
+                    {
+                        try { $Sids[$Index] = (New-Object Security.Principal.SecurityIdentifier($Blob, 0)).Value }
+                        catch
+                        {
+                            $KnownIds.Remove($Index)
+                            $BadSids++
+                        }
+                        continue
+                    }
+                    $Text = [Text.Encoding]::Unicode.GetString($Blob).TrimEnd([char]0)
+                    if ($Text) { $Apps[$Index] = $Text }
+                } while ($Api::TryMoveNext($Session, $Tid))
             }
         }
         finally { $Table.Dispose() }
-        if ($IdMap.BadSids -gt 0) { Write-CMTraceLog -Message "App Usage: $($IdMap.BadSids) SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Component 'AppUsage' -Type 2 }
+        if ($BadSids -gt 0) { Write-CMTraceLog -Message "App Usage: $BadSids SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Component 'AppUsage' -Type 2 }
 
         $Stage = 'NoTimeline'
         if ($Tables -notcontains $script:AUTimelineTable) { throw "table $($script:AUTimelineTable) isn't in the database." }
@@ -7889,23 +7824,33 @@ function Read-AUSrumTables
                 if (-not $Columns.ContainsKey($Required)) { throw "column $Required isn't in the timeline table." }
             }
             $Tid = $Table.JetTableid
+            $AppColumn = $Columns['AppId']
+            $UserColumn = $Columns['UserId']
+            $FocusColumn = $Columns[$script:AUFocusColumn]
+            $InputColumn = $Columns[$script:AUInputColumn]
+            $EndColumn = $Columns['EndTime']
+            $AutoIncColumn = $Columns['AutoIncId']
             if ($Api::TryMoveFirst($Session, $Tid))
             {
                 do
                 {
-                    $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AppId'])
-                    $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['UserId'])
-                    $Focus = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns[$script:AUFocusColumn])
-                    $InputSeconds = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns[$script:AUInputColumn])
-                    $EndTime = $Api::RetrieveColumnAsInt64($Session, $Tid, $Columns['EndTime'])
-                    $AutoIncId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AutoIncId'])
+                    $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AppColumn)
+                    $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $UserColumn)
+                    $Focus = $Api::RetrieveColumnAsInt32($Session, $Tid, $FocusColumn)
+                    $InputSeconds = $Api::RetrieveColumnAsInt32($Session, $Tid, $InputColumn)
+                    $EndTime = $Api::RetrieveColumnAsInt64($Session, $Tid, $EndColumn)
+                    $AutoIncId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AutoIncColumn)
                     $ExeInfo = $null
                     if ($null -ne $AppId) { $ExeInfo = $Apps[[int]$AppId] }
                     $UserSid = $null
                     if ($null -ne $UserId) { $UserSid = $Sids[[int]$UserId] }
-                    if (-not (Test-AUTimelineRowResolved -AppId $AppId -UserId $UserId -AutoIncId $AutoIncId -KnownIds $KnownIds)) { $Unresolved++ }
+                    if ($null -eq $AutoIncId -or $null -eq $AppId -or $null -eq $UserId -or -not $KnownIds.ContainsKey([int]$AppId) -or -not $KnownIds.ContainsKey([int]$UserId)) { $Unresolved++ }
                     $EndTimeUtc = $null
-                    if ($null -ne $EndTime) { $EndTimeUtc = ConvertFrom-AUFileTime -FileTime $EndTime }
+                    if ($null -ne $EndTime -and $EndTime -gt 0)
+                    {
+                        try { $EndTimeUtc = [datetime]::FromFileTimeUtc($EndTime) }
+                        catch { $EndTimeUtc = $null }
+                    }
                     if ($null -eq $EndTimeUtc)
                     {
                         $Stamp = $Api::RetrieveColumnAsDouble($Session, $Tid, $Columns['TimeStamp'])
@@ -7933,44 +7878,43 @@ function Read-AUSrumTables
         try
         {
             if ($Tables -notcontains $script:AUResourceTable) { throw "table $($script:AUResourceTable) isn't in the database." }
-            $Newest = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+            $Paths = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+            # The table repeats a few thousand (AppId, UserId) pairs, so only the first row of each pair is looked up.
+            $Pairs = New-Object 'System.Collections.Generic.HashSet[string]'
             $Table = New-Object Microsoft.Isam.Esent.Interop.Table($Session, $DbId, $script:AUResourceTable, [Microsoft.Isam.Esent.Interop.OpenTableGrbit]::ReadOnly)
             try
             {
                 $Columns = @{}
                 foreach ($Column in $Api::GetTableColumns($Session, $Table.JetTableid)) { $Columns[$Column.Name] = $Column.Columnid }
                 $Tid = $Table.JetTableid
+                $AppColumn = $Columns['AppId']
+                $UserColumn = $Columns['UserId']
                 if ($Api::TryMoveFirst($Session, $Tid))
                 {
                     do
                     {
-                        $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AppId'])
+                        $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AppColumn)
                         if ($null -eq $AppId) { continue }
+                        $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $UserColumn)
+                        if (-not $Pairs.Add("$AppId|$UserId")) { continue }
                         $KernelPath = $Apps[[int]$AppId]
                         if (-not $KernelPath -or $KernelPath.IndexOf('\') -lt 0) { continue }
-                        $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['UserId'])
                         $UserSid = $null
                         if ($null -ne $UserId) { $UserSid = $Sids[[int]$UserId] }
-                        $Stamp = $Api::RetrieveColumnAsDouble($Session, $Tid, $Columns['TimeStamp'])
-                        $TimeStampUtc = $null
-                        if ($null -ne $Stamp) { $TimeStampUtc = ConvertFrom-AUOleDate -OleDate $Stamp }
                         $Key = "$UserSid|$KernelPath"
-                        $Known = $Newest[$Key]
-                        if ($null -eq $Known)
+                        if (-not $Paths.ContainsKey($Key))
                         {
-                            $Newest[$Key] = [pscustomobject]@{
-                                UserSid      = $UserSid
-                                ExeName      = $KernelPath.Split('\')[-1].ToLowerInvariant()
-                                KernelPath   = $KernelPath
-                                TimeStampUtc = $TimeStampUtc
+                            $Paths[$Key] = [pscustomobject]@{
+                                UserSid    = $UserSid
+                                ExeName    = $KernelPath.Split('\')[-1].ToLowerInvariant()
+                                KernelPath = $KernelPath
                             }
                         }
-                        elseif ($null -ne $TimeStampUtc -and ($null -eq $Known.TimeStampUtc -or $TimeStampUtc -gt $Known.TimeStampUtc)) { $Known.TimeStampUtc = $TimeStampUtc }
                     } while ($Api::TryMoveNext($Session, $Tid))
                 }
             }
             finally { $Table.Dispose() }
-            $Result.Resource = @($Newest.Values)
+            $Result.Resource = @($Paths.Values)
         }
         catch { Write-CMTraceLog -Message "App Usage: couldn't read the SRUM resource table, so no run paths this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
     }
@@ -8022,7 +7966,7 @@ function Read-AUSrum
     Epoch is the database signature from esentutl /mh (the ledger's record-key epoch), read before
     any repair. Timeline is every AppTimelineProvider row, unfiltered by time: UserSid, ExeInfo,
     AutoIncId, EndTimeUtc (Utc or $null), FocusSeconds, and InputSeconds. Resource is UserSid,
-    ExeName, KernelPath, and TimeStampUtc (see Read-AUSrumTables).
+    ExeName, and KernelPath (see Read-AUSrumTables).
     A copy not in a clean shutdown state is recovered with esentutl /r (its copied logs), then, if
     still not clean, repaired with esentutl /p; both run on the copy only, with their log, system,
     and temp paths and their working directory in the copy's folder (F28). The live SRUDB.dat is
