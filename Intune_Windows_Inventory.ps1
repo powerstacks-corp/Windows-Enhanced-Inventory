@@ -5362,6 +5362,7 @@ function Get-AUComponentApps
     )
 
     $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    # Each rule's ID and two patterns, read once. A rule with a pattern missing can't match (Test-AUTextPattern).
     $Rules = [Collections.Generic.List[object]]::new()
     if ($null -ne $Mappings -and $null -ne $Mappings.Mappings)
     {
@@ -5371,7 +5372,8 @@ function Get-AUComponentApps
             foreach ($Rule in @($Section.componentRules))
             {
                 if ($null -eq $Rule -or $Rule.type -cne 'component' -or $null -eq $Rule.target) { continue }
-                $Rules.Add($Rule)
+                if ($null -eq $Rule.target.displayName -or $null -eq $Rule.target.publisher) { continue }
+                $Rules.Add([pscustomobject]@{ Id = [string]$Rule.id; DisplayName = [string]$Rule.target.displayName; Publisher = [string]$Rule.target.publisher })
             }
         }
     }
@@ -5381,11 +5383,13 @@ function Get-AUComponentApps
         if ($null -eq $App) { continue }
         $Name = ([string]$App.DisplayName).Trim()
         if (-not $Name -or $Result.ContainsKey($Name)) { continue }
+        $Publisher = ([string]$App.Publisher).Trim()
+        # Test-AUTextPattern's test, inline: this runs for every app and rule.
         foreach ($Rule in $Rules)
         {
-            if ((Test-AUTextPattern $Name $Rule.target.displayName) -and (Test-AUTextPattern ([string]$App.Publisher) $Rule.target.publisher))
+            if ($Name -like $Rule.DisplayName -and $Publisher -like $Rule.Publisher)
             {
-                $Result[$Name] = [string]$Rule.id
+                $Result[$Name] = $Rule.Id
                 break
             }
         }
@@ -5671,12 +5675,15 @@ function Get-AUKnownExes
     The whole Get-AUMappings result (F18), or $null.
 .PARAMETER Entries
     The entries, with this run's Target and Classification.
+.PARAMETER AppIndex
+    New-AUAppIndex of Apps, built once per run; built here when it isn't given.
 #>
     param (
         [object[]]$Apps,
         [hashtable]$MsiFileMap,
         [pscustomobject]$Mappings,
-        [object[]]$Entries
+        [object[]]$Entries,
+        [pscustomobject]$AppIndex = $null
     )
 
     $Known = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5692,7 +5699,8 @@ function Get-AUKnownExes
         if (-not $IsPattern) { $Exe = ConvertTo-AUWildcardLiteral $Exe }
         [void]$Set.Add($Exe)
     }
-    $Index = New-AUAppIndex $Apps
+    $Index = $AppIndex
+    if ($null -eq $Index) { $Index = New-AUAppIndex $Apps }
     $AppsByName = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($App in $Index.Apps)
     {
@@ -5847,6 +5855,8 @@ function Get-AUAppUsage
     True when App Usage collected usage successfully this run.
 .PARAMETER ComponentApps
     The Get-AUComponentApps result (trimmed DisplayName to rule ID), or $null for none.
+.PARAMETER AppIndex
+    New-AUAppIndex of Apps, built once per run; built here when it isn't given.
 #>
     param (
         [object[]]$Entries,
@@ -5856,7 +5866,8 @@ function Get-AUAppUsage
         [hashtable]$ScopeRead,
         [object[]]$Apps,
         [bool]$CollectionOk,
-        [hashtable]$ComponentApps = $null
+        [hashtable]$ComponentApps = $null,
+        [pscustomobject]$AppIndex = $null
     )
 
     $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5879,7 +5890,8 @@ function Get-AUAppUsage
         return $Result
     }
 
-    $Index = New-AUAppIndex $Apps
+    $Index = $AppIndex
+    if ($null -eq $Index) { $Index = New-AUAppIndex $Apps }
     $States = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Trimmed in $Inventory.Values)
     {
@@ -8480,6 +8492,8 @@ function New-AUReadBudget
     roots that gave no facts because of their owner (Get-AUExeFacts). ProtectedRoots is read once
     (Get-AUProtectedRoots). The runspace is created on the first read. Cache holds every successful
     read by path and options (Read-AUFile), so a file that several entries name is read once a run.
+    FixedDrives is the Get-AUFixedDrives result, listed once a run by the first kernel path probed
+    (Get-AUKernelProbe).
 .PARAMETER TotalSeconds
     The run's total for timed reads.
 .PARAMETER FileTimeoutSeconds
@@ -8501,6 +8515,7 @@ function New-AUReadBudget
         UntrustedOwner = 0
         ProtectedRoots = (Get-AUProtectedRoots)
         Cache          = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+        FixedDrives    = $null
     }
 }#endfunction
 
@@ -8648,7 +8663,8 @@ function Get-AUKernelProbe
     fixed drive is probed, so a wrong cache entry never hides a file. Returns $null for a refused
     path: not \Device\HarddiskVolumeN\, an empty, . or .. segment, a stream name, wildcards, or
     invalid characters; or a Package, Other, or fingerprint-less entry. The fingerprints are read
-    with Read-AUFile.
+    with Read-AUFile. With a read budget, the fixed drives are listed once for the run and kept in
+    it; with none, they're listed for this probe.
 .PARAMETER KernelPath
     The Resource row's KernelPath.
 .PARAMETER ExeInfo
@@ -8697,7 +8713,13 @@ function Get-AUKernelProbe
     if ($Cached) { & $Probe $Cached }
     if (-not $Cached -or -not @($Candidates | Where-Object { $_.Verified }).Count)
     {
-        foreach ($Root in @(Get-AUFixedDrives))
+        if ($null -eq $ReadBudget) { $Roots = @(Get-AUFixedDrives) }
+        else
+        {
+            if ($null -eq $ReadBudget.FixedDrives) { $ReadBudget.FixedDrives = @(Get-AUFixedDrives) }
+            $Roots = $ReadBudget.FixedDrives
+        }
+        foreach ($Root in $Roots)
         {
             if (-not $Root -or ($Cached -and [string]::Equals([string]$Root, $Cached, [StringComparison]::OrdinalIgnoreCase))) { continue }
             & $Probe ([string]$Root)
@@ -9572,8 +9594,10 @@ function Read-AUMsiFileMap
                             if ($ValueName -notmatch '^[0-9A-Fa-f]{32}$' -or $ValueName -match '^0{32}$') { continue }
                             $Path = [string]$Key.GetValue($ValueName)
                             # C?\ marks a component path the same way as C:\.
+                            # Nearly every component is something else, so the cheap test comes first.
+                            if (-not $Path.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { continue }
                             if ($Path -match '^[A-Za-z]\?\\') { $Path = $Path.Substring(0, 1) + ':' + $Path.Substring(2) }
-                            if ($Path -notmatch '^[A-Za-z]:\\' -or -not $Path.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                            if ($Path -notmatch '^[A-Za-z]:\\') { continue }
                             $File = $Path.ToLowerInvariant()
                             if ($null -ne $Prefix -and ($Prefix -eq '' -or -not $File.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)))
                             {
@@ -11680,8 +11704,8 @@ function Invoke-AUCollection
         if ($DiscoveryOk)
         {
             $InventoryApps = @(ConvertTo-AUInventoryApps -Apps $Apps)
-            $Known = Get-AUKnownExes -Apps $Apps -MsiFileMap $MsiFileMap -Mappings $Run.Mappings -Entries $Entries
-            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk -ComponentApps $ComponentApps
+            $Known = Get-AUKnownExes -Apps $Apps -MsiFileMap $MsiFileMap -Mappings $Run.Mappings -Entries $Entries -AppIndex $Context.AppIndex
+            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk -ComponentApps $ComponentApps -AppIndex $Context.AppIndex
         }
         $ExeEntries = @(ConvertTo-AUExeUsage -Entries $Entries)
         $UnmatchedCount = [int](Get-AUUnmatchedExeCount -Entries $Entries)
