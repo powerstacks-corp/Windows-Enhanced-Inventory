@@ -56,6 +56,13 @@ BeforeAll {
     }
 
     function Get-TestVersionInfo([string]$Path) { [Diagnostics.FileVersionInfo]::GetVersionInfo($Path) }
+
+    # One kernel path through the probe, as Find-AUExePath runs it for each candidate: the one verified
+    # path (which caches the volume's drive), or $null when none, or more than one, verifies.
+    function Resolve-TestKernelPath([string]$KernelPath, $ExeInfo, $VolumeCache, $ReadBudget)
+    {
+        return (Select-AUVerifiedPath (Get-AUKernelProbe $KernelPath $ExeInfo $VolumeCache $ReadBudget) $KernelPath $VolumeCache)
+    }
 }
 
 Describe 'Get-AUPeFingerprint' {
@@ -121,7 +128,7 @@ Describe 'Get-AUPeFingerprint' {
     }
 }
 
-Describe 'Resolve-AUKernelPath' {
+Describe 'Kernel path probing (Get-AUKernelProbe and Select-AUVerifiedPath)' {
     BeforeAll {
         $script:RootC = Join-Path (Get-AULongPath $TestDrive) 'VolC'
         $script:RootE = Join-Path (Get-AULongPath $TestDrive) 'VolE'
@@ -138,7 +145,7 @@ Describe 'Resolve-AUKernelPath' {
     It 'returns the drive path whose fingerprint matches and caches the volume' {
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        $path = Resolve-AUKernelPath $script:Kernel $script:Info $cache
+        $path = Resolve-TestKernelPath $script:Kernel $script:Info $cache
         $path | Should -BeExactly (Join-Path $script:RootE $script:Rest)
         $path | Should -Not -Match '^\\\\\?\\|\\Device\\'
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
@@ -147,38 +154,38 @@ Describe 'Resolve-AUKernelPath' {
     It 'rejects a single candidate whose fingerprint does not match, and caches nothing' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:NewBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache.Count | Should -Be 0
     }
 
     It 'rejects a candidate with the right link time and the wrong CheckSum' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5151
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'returns $null when the same build verifies under two drives (ambiguous), and caches nothing' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache.Count | Should -Be 0
     }
 
     It 'picks the one drive that verifies when the file is on two drives with different builds' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:NewBuild 0x9999
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeExactly (Join-Path $script:RootE $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeExactly (Join-Path $script:RootE $script:Rest)
     }
 
     It 'returns $null when the file is on no drive' {
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'tries only the cached drive when the file there verifies' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootE $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootE $script:Rest)
         Should -Invoke Get-AUFixedDrives -Times 0
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
     }
@@ -186,21 +193,21 @@ Describe 'Resolve-AUKernelPath' {
     It 'falls back to every drive when nothing verifies on the cached drive, and corrects the cache' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
         Should -Invoke Get-AUFixedDrives -Times 1 -Exactly
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
     }
 
     It 'keeps the cache when the fallback finds nothing or is ambiguous' {
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:NewBuild 0x9999
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $other = Join-Path (Get-AULongPath $TestDrive) 'VolF'
         Mock Get-AUFixedDrives { @($script:RootC, $script:RootE, (Join-Path (Get-AULongPath $TestDrive) 'VolF')) }
         New-TestPe (Join-Path $other $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
     }
 
@@ -209,28 +216,28 @@ Describe 'Resolve-AUKernelPath' {
         $cache = @{ 'harddiskvolume6' = $script:RootC }
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         # C:'s own volume (3) still finds its file on C:.
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
         # And volume 6's file, really on E:, is found there once C: has no verified copy.
         $restE = 'probe\ProbeOnE.exe'
         $infoE = New-TestExeInfo 'probeone.exe' $script:NewBuild 0x6
         New-TestPe (Join-Path $script:RootE $restE) $script:NewBuild 0x6
-        Resolve-AUKernelPath ('\Device\HarddiskVolume6\' + $restE) $infoE $cache | Should -BeExactly (Join-Path $script:RootE $restE)
+        Resolve-TestKernelPath ('\Device\HarddiskVolume6\' + $restE) $infoE $cache | Should -BeExactly (Join-Path $script:RootE $restE)
         $cache['harddiskvolume6'] | Should -BeExactly $script:RootE
     }
 
     It 'works without a cache' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info $null | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $null | Should -BeExactly (Join-Path $script:RootC $script:Rest)
     }
 
     It 'never probes for a Package or Other entry, or a Win32 entry without a fingerprint' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         foreach ($text in @('Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe', 'C:\Program Files\Contoso\tool.exe', '!!tool.exe!not a date!zz!'))
         {
-            Resolve-AUKernelPath $script:Kernel (ConvertFrom-AUExeInfo $text) @{} | Should -BeNullOrEmpty
+            Resolve-TestKernelPath $script:Kernel (ConvertFrom-AUExeInfo $text) @{} | Should -BeNullOrEmpty
         }
-        Resolve-AUKernelPath $script:Kernel $null @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $null @{} | Should -BeNullOrEmpty
         Should -Invoke Get-AUFixedDrives -Times 0
     }
 
@@ -240,19 +247,19 @@ Describe 'Resolve-AUKernelPath' {
                 '\Device\HarddiskVolume3\Program Files\..\Program Files\Contoso\tool.exe', '\Device\HarddiskVolume3\Program Files\.\Contoso\tool.exe',
                 '\Device\HarddiskVolume3\Program Files\Contoso\\tool.exe', '\Device\HarddiskVolume3\Program Files\Contoso\tool.exe:evil'))
         {
-            Resolve-AUKernelPath $kernel $script:Info @{} | Should -BeNullOrEmpty
+            Resolve-TestKernelPath $kernel $script:Info @{} | Should -BeNullOrEmpty
         }
     }
 
     It 'rejects a file whose name is not the entry''s exe name, even when the fingerprint matches' {
         New-TestPe (Join-Path $script:RootC 'Program Files\Contoso\other.exe') $script:OldBuild 0x5150
-        Resolve-AUKernelPath '\Device\HarddiskVolume3\Program Files\Contoso\other.exe' $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath '\Device\HarddiskVolume3\Program Files\Contoso\other.exe' $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'matches the volume name and the drive path ignoring case' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath '\device\HARDDISKVOLUME3\program files\contoso\TOOL.EXE' $script:Info $cache | Should -Not -BeNullOrEmpty
+        Resolve-TestKernelPath '\device\HARDDISKVOLUME3\program files\contoso\TOOL.EXE' $script:Info $cache | Should -Not -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
     }
 }
@@ -271,7 +278,7 @@ Describe 'Get-AUFixedDrives and probing on this machine' {
         if ($path.Substring(0, 2).ToUpperInvariant() -notin @(Get-AUFixedDrives)) { Set-ItResult -Skipped -Because 'TestDrive is not on a fixed drive'; return }
         New-TestPe $path $script:OldBuild 0x77
         $cache = @{}
-        Resolve-AUKernelPath ('\Device\HarddiskVolume42\' + $path.Substring(3)) (New-TestExeInfo 'tool.exe' $script:OldBuild 0x77) $cache | Should -BeExactly $path
+        Resolve-TestKernelPath ('\Device\HarddiskVolume42\' + $path.Substring(3)) (New-TestExeInfo 'tool.exe' $script:OldBuild 0x77) $cache | Should -BeExactly $path
         $cache['harddiskvolume42'] | Should -BeExactly $path.Substring(0, 2).ToUpperInvariant()
     }
 }
@@ -633,7 +640,7 @@ Describe 'Timed reads' {
         $budget = New-AUReadBudget -FileTimeoutSeconds 0.4
         $kernel = '\Device\HarddiskVolume3\Users\alice\AppData\Local\Contoso\app.exe'
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        Resolve-AUKernelPath $kernel $script:Info @{} $budget | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $kernel $script:Info @{} $budget | Should -BeNullOrEmpty
         $found = Find-AUExePath @($kernel) $script:Info @{} $budget
         $timer.ElapsedMilliseconds | Should -BeLessThan 4000
         $found.Path | Should -BeExactly $script:Path

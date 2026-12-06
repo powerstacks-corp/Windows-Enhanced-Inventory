@@ -8761,43 +8761,6 @@ function Select-AUVerifiedPath
     return $Verified[0].Path
 }#endfunction
 
-function Resolve-AUKernelPath
-{
-    <#
-.SYNOPSIS
-    Translates a SRUM kernel path (\Device\HarddiskVolumeN\...) to the drive-letter path of the same build, or $null.
-.DESCRIPTION
-    Strips the volume prefix and tries the rest under each fixed drive (Get-AUKernelProbe). A
-    candidate counts only when its PE TimeDateStamp and CheckSum equal the ExeInfo fingerprint and
-    its file name is the ExeInfo exe name (D24). Exactly one verified candidate is returned, with
-    any 8.3 short names expanded; none, or two or more (ambiguous), gives $null. A verified path
-    caches the volume's drive: a cached volume tries that drive first, and every drive when nothing
-    there verifies. A Package or Other entry, or a Win32 entry without a fingerprint, is never
-    probed. Never throws.
-.PARAMETER KernelPath
-    The Resource row's KernelPath.
-.PARAMETER ExeInfo
-    The ConvertFrom-AUExeInfo result for the entry.
-.PARAMETER VolumeCache
-    The run's volume-to-drive map (lowercase volume name to drive root), or $null.
-.PARAMETER ReadBudget
-    The run's New-AUReadBudget result, or $null.
-#>
-    param (
-        [string]$KernelPath,
-        [pscustomobject]$ExeInfo,
-        [hashtable]$VolumeCache,
-        [pscustomobject]$ReadBudget
-    )
-
-    try { return (Select-AUVerifiedPath (Get-AUKernelProbe $KernelPath $ExeInfo $VolumeCache $ReadBudget) $KernelPath $VolumeCache) }
-    catch
-    {
-        Write-CMTraceLog -Message "App Usage: couldn't translate the path of $(Get-AUFileLeaf $KernelPath): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
-        return $null
-    }
-}#endfunction
-
 function Find-AUExePath
 {
     <#

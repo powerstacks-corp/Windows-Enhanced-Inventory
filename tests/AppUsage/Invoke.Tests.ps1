@@ -287,7 +287,7 @@ Describe 'App Usage log lines carry no other user''s identity (D18)' {
         $script:ForbiddenMembers = @('RunPath', 'ProfilePath', 'UserSid', 'Sid', 'KernelPath', 'Error', 'Result')
         # In these functions, these variables hold a user's file, a profile folder, or a hive copy.
         $script:UserFileVariables = @('Path', 'Source', 'Pair', 'Candidate')
-        $script:UserFileFunctions = @('Read-AUFile', 'Read-AUFileFacts', 'Get-AUFileOwner', 'Get-AUKernelProbe', 'Select-AUVerifiedPath', 'Resolve-AUKernelPath', 'Find-AUExePath',
+        $script:UserFileFunctions = @('Read-AUFile', 'Read-AUFileFacts', 'Get-AUFileOwner', 'Get-AUKernelProbe', 'Select-AUVerifiedPath', 'Find-AUExePath',
             'Get-AUExeFacts', 'Copy-AUShadowFile', 'Get-AUCopyBytes', 'New-AUSnapshot', 'Mount-AUHive', 'Dismount-AUHive', 'Read-AUUserApps', 'Read-AUArpEntries')
         $script:SafeCommands = @('Get-AUSafeLogText', 'Get-AUFileLeaf')
 
