@@ -1936,6 +1936,27 @@ function Start-PowerShellSysNative
 # App Usage (software metering). Function definitions and $script: constants only, so tests can load
 # this region without running the inventory. Keep this region ASCII.
 
+function Write-AULog
+{
+    <#
+.SYNOPSIS
+    Writes one App Usage line to the script log: "App Usage: <Message>", with the component AppUsage.
+.DESCRIPTION
+    Standard users can read the log, so a message never names a user, a SID, or a profile path
+    (D18): text that might, such as an exception message, goes through Get-AUSafeLogText first.
+.PARAMETER Message
+    The text after "App Usage: ".
+.PARAMETER Type
+    1 for information (the default), 2 for a warning, 3 for an error.
+#>
+    param (
+        [string]$Message,
+        [int]$Type = 1
+    )
+
+    Write-CMTraceLog -Message "App Usage: $Message" -Component 'AppUsage' -Type $Type
+}#endfunction
+
 function Get-AUUserType
 {
     <#
@@ -3560,7 +3581,7 @@ function Resolve-AUIdentity
                 {
                     # A customer match keeps the customer rule's ID, so the stored target goes when the rule
                     # does (D38, D41); ps-resolve-* IDs always exist (F11) and are only for PowerStacks matches.
-                    if ($Pair[0] -eq 'Customer') { Write-CMTraceLog -Message "App Usage: resolved $LeftId by $($Narrowed.Step)." -Component 'AppUsage' }
+                    if ($Pair[0] -eq 'Customer') { Write-AULog "resolved $LeftId by $($Narrowed.Step)." }
                     else { $LeftId = 'ps-resolve-' + $Narrowed.Step }
                 }
                 $Names = [System.Collections.Generic.List[string]]::new()
@@ -3621,7 +3642,7 @@ function Resolve-AUIdentity
         $Result.CandidateTargets = $All.ToArray()
         $Exe = $Facts.ExeName
         if (-not $Exe) { $Exe = $Facts.PackageFamily }
-        Write-CMTraceLog -Message "App Usage: rule $($TieFrom.id) left $($All.Count) candidate apps for $Exe after the D47 steps; identity unresolved." -Component 'AppUsage'
+        Write-AULog "rule $($TieFrom.id) left $($All.Count) candidate apps for $Exe after the D47 steps; identity unresolved."
         return $Result
     }
 
@@ -4010,7 +4031,7 @@ function Resolve-AUTarget
         }
         if (-not $Same)
         {
-            Write-CMTraceLog -Message "App Usage: kept stored target $($StoredTarget.MatchRuleId) ($($StoredTarget.TargetPattern)) over $($Identity.EvidenceUsed) match $($Identity.MatchRuleId) ($($Identity.TargetPattern))." -Component 'AppUsage'
+            Write-AULog "kept stored target $($StoredTarget.MatchRuleId) ($($StoredTarget.TargetPattern)) over $($Identity.EvidenceUsed) match $($Identity.MatchRuleId) ($($Identity.TargetPattern))."
         }
         return (& $FromStored)
     }
@@ -4830,14 +4851,14 @@ function Move-AUUnreadableLedger
             $Number++
         }
         [IO.File]::Move($Path, $Aside)
-        Write-CMTraceLog -Message "App Usage: moved the unreadable ledger aside to $Aside." -Component 'AppUsage' -Type 2
+        Write-AULog "moved the unreadable ledger aside to $Aside." -Type 2
         try { Set-AUProtectedAcl -Path $Aside }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Aside`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't restrict access to $Aside`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         return $Aside
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't move the unreadable ledger $Path aside, so it won't be written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't move the unreadable ledger $Path aside, so it won't be written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $null
     }
 }#endfunction
@@ -4900,7 +4921,7 @@ function Read-AULedger
     {
         $Type = 'error'
         try { $Type = $_.Exception.GetType().Name } catch { }
-        Write-CMTraceLog -Message "App Usage: the ledger $Path is unreadable ($Reason; $Type; $Characters characters), so it's rebuilt from SRUM." -Component 'AppUsage' -Type 3
+        Write-AULog "the ledger $Path is unreadable ($Reason; $Type; $Characters characters), so it's rebuilt from SRUM." -Type 3
         $Ledger = New-AULedger
         $Ledger.Status = [string[]]@('LedgerReset')
         if ($null -eq (Move-AUUnreadableLedger $Path)) { $Ledger.Writable = $false }
@@ -4934,7 +4955,7 @@ function Write-AULedger
 
     if ($Ledger.Writable -eq $false)
     {
-        Write-CMTraceLog -Message "App Usage: the ledger $Path wasn't written, because the unreadable file there couldn't be moved aside." -Component 'AppUsage' -Type 2
+        Write-AULog "the ledger $Path wasn't written, because the unreadable file there couldn't be moved aside." -Type 2
         return
     }
 
@@ -4958,7 +4979,7 @@ function Write-AULedger
         try
         {
             try { Set-AUProtectedAcl -Stream $Stream }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Temp`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't restrict access to $Temp`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
             $Stream.Write($Bytes, 0, $Bytes.Length)
             $Stream.Flush($true)
         }
@@ -4967,7 +4988,7 @@ function Write-AULedger
         if ([IO.File]::Exists($Path))
         {
             try { Set-AUProtectedAcl -Path $Path }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't restrict access to $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
         Move-AUFileAtomic -Source $Temp -Target $Path
     }
@@ -4975,7 +4996,7 @@ function Write-AULedger
     {
         $Failure = $_
         try { if ([IO.File]::Exists($Temp)) { [IO.File]::Delete($Temp) } } catch { }
-        Write-CMTraceLog -Message "App Usage: couldn't write the ledger $Path; the file is unchanged: $(Get-AUSafeLogText $Failure.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't write the ledger $Path; the file is unchanged: $(Get-AUSafeLogText $Failure.Exception.Message)" -Type 3
         throw $Failure
     }
 }#endfunction
@@ -5035,7 +5056,7 @@ function Merge-AUSrumRecords
     $Epoch = ([string]$Epoch).Trim()
     if (-not $Epoch)
     {
-        Write-CMTraceLog -Message 'App Usage: no SRUM epoch, so the ledger is unchanged.' -Component 'AppUsage' -Type 2
+        Write-AULog 'no SRUM epoch, so the ledger is unchanged.' -Type 2
         return
     }
 
@@ -5124,7 +5145,7 @@ function Merge-AUSrumRecords
     # out, and those keys would count again when SRUM is read next time (F10).
     if ($Merged -eq 0)
     {
-        Write-CMTraceLog -Message "App Usage: no usable SRUM rows to merge ($Skipped skipped); the ledger is unchanged." -Component 'AppUsage' -Type 2
+        Write-AULog "no usable SRUM rows to merge ($Skipped skipped); the ledger is unchanged." -Type 2
         return
     }
 
@@ -5154,7 +5175,7 @@ function Merge-AUSrumRecords
     }
 
     if ($null -eq $Ledger.WatchingSince -and $null -ne $Earliest) { $Ledger.WatchingSince = $Earliest }
-    Write-CMTraceLog -Message "App Usage: merged $Merged SRUM rows ($Skipped skipped) into $($Entries.Count) ledger entries; $Archived aged-out records archived." -Component 'AppUsage'
+    Write-AULog "merged $Merged SRUM rows ($Skipped skipped) into $($Entries.Count) ledger entries; $Archived aged-out records archived."
 }#endfunction
 
 function Get-AUFoldIdentity
@@ -5255,7 +5276,7 @@ function Invoke-AULedgerFold
         }
         Update-AULedgerEntryTotal $Kept
     }
-    if ($Folded -gt 0) { Write-CMTraceLog -Message "App Usage: folded $Folded aged-out builds into newer builds of the same app." -Component 'AppUsage' }
+    if ($Folded -gt 0) { Write-AULog "folded $Folded aged-out builds into newer builds of the same app." }
 }#endfunction
 
 # Device-level aggregation (D19, D30, D31, D32). Users are combined: the per-app fields and the
@@ -5292,7 +5313,7 @@ function ConvertTo-AUOutputDate
     try { return (Format-AUDate $Value) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: left a date out of the output: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "left a date out of the output: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $null
     }
 }#endfunction
@@ -6055,7 +6076,7 @@ function Get-AUAppUsage
                             if (-not $Hit -and $Pattern.IndexOfAny($script:AUWildcardChars) -ge 0)
                             {
                                 try { $Hit = (@($UnmatchedNames -like $Pattern).Count -gt 0) }
-                                catch { Write-CMTraceLog -Message "App Usage: known exe pattern '$Pattern' for $Trimmed isn't valid; compared exactly." -Component 'AppUsage' -Type 2 }
+                                catch { Write-AULog "known exe pattern '$Pattern' for $Trimmed isn't valid; compared exactly." -Type 2 }
                             }
                             if ($Hit) { $Status = 'Ambiguous'; break }
                         }
@@ -6530,7 +6551,7 @@ function Invoke-AUWithLock
                 if (-not (Test-AUExceptionType $_.Exception ([Threading.AbandonedMutexException]))) { throw }
                 $Outcome.Acquired = $true
                 $Outcome.Abandoned = $true
-                Write-CMTraceLog -Message "App Usage: an earlier run ended without releasing lock $Name; this run took it over." -Component 'AppUsage' -Type 2
+                Write-AULog "an earlier run ended without releasing lock $Name; this run took it over." -Type 2
             }
         }
         catch
@@ -6538,24 +6559,24 @@ function Invoke-AUWithLock
             $Outcome.Acquired = $false
             if (Test-AUExceptionType $_.Exception ([UnauthorizedAccessException])) { $Reason = 'access was denied' }
             else { $Reason = 'it could not be opened or waited on' }
-            Write-CMTraceLog -Message "App Usage: skipped this run because $Reason on lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "skipped this run because $Reason on lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
             return $Outcome
         }
         if (-not $Outcome.Acquired)
         {
-            Write-CMTraceLog -Message "App Usage: skipped this run because another run held lock $Name for $TimeoutSeconds seconds." -Component 'AppUsage' -Type 2
+            Write-AULog "skipped this run because another run held lock $Name for $TimeoutSeconds seconds." -Type 2
             return $Outcome
         }
         try { $Outcome.Result = & $Body }
         catch
         {
             $Outcome.Error = $_.Exception.Message
-            Write-CMTraceLog -Message "App Usage: the work under lock $Name failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the work under lock $Name failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
         finally
         {
             try { $Mutex.ReleaseMutex() }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't release lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't release lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
         return $Outcome
     }
@@ -6564,7 +6585,7 @@ function Invoke-AUWithLock
         if ($null -ne $Mutex)
         {
             try { $Mutex.Dispose() }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't close lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't close lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
     }
 }#endfunction
@@ -6813,7 +6834,7 @@ function Remove-AUShadowCopy
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't remove shadow copy $ShadowId`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't remove shadow copy $ShadowId`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -6913,7 +6934,7 @@ function Clear-AUStaleRuns
     {
         if (Test-AUReparsePoint -Path $Root)
         {
-            Write-CMTraceLog -Message "App Usage: $Root became a link, so no stale runs were checked." -Component 'AppUsage' -Type 3
+            Write-AULog "$Root became a link, so no stale runs were checked." -Type 3
             return
         }
         $Cutoff = [datetime]::UtcNow.AddHours(-$MaxAgeHours)
@@ -6924,7 +6945,7 @@ function Clear-AUStaleRuns
                 if ([string]::Equals($Folder.Name, $Except, [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not (Test-AUTrustedFolder -Path $Folder.FullName))
                 {
-                    Write-CMTraceLog -Message "App Usage: left $($Folder.FullName) alone, because it isn't a protected run folder." -Component 'AppUsage' -Type 2
+                    Write-AULog "left $($Folder.FullName) alone, because it isn't a protected run folder." -Type 2
                     continue
                 }
                 $CreatedUtc = $Folder.CreationTimeUtc
@@ -6935,26 +6956,26 @@ function Clear-AUStaleRuns
                     $Origin = Get-AUShadowOrigin -ShadowId $ShadowId -SinceUtc $CreatedUtc
                     if ($Origin -eq 'Unknown')
                     {
-                        Write-CMTraceLog -Message "App Usage: couldn't check shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Component 'AppUsage' -Type 2
+                        Write-AULog "couldn't check shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Type 2
                         continue
                     }
                     if ($Origin -eq 'Run')
                     {
                         if ((Remove-AUShadowCopy -ShadowId $ShadowId) -ne $true)
                         {
-                            Write-CMTraceLog -Message "App Usage: couldn't remove shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Component 'AppUsage' -Type 2
+                            Write-AULog "couldn't remove shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Type 2
                             continue
                         }
                     }
-                    else { Write-CMTraceLog -Message "App Usage: left shadow copy $ShadowId alone; it isn't one that $($Folder.FullName) made." -Component 'AppUsage' -Type 2 }
+                    else { Write-AULog "left shadow copy $ShadowId alone; it isn't one that $($Folder.FullName) made." -Type 2 }
                 }
                 Remove-AUFolderTree -Path $Folder.FullName
-                Write-CMTraceLog -Message "App Usage: removed the stale run folder $($Folder.FullName), created $($CreatedUtc.ToString('o'))." -Component 'AppUsage' -Type 2
+                Write-AULog "removed the stale run folder $($Folder.FullName), created $($CreatedUtc.ToString('o'))." -Type 2
             }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the stale run folder $($Folder.FullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't remove the stale run folder $($Folder.FullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't check $Root for stale run folders: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't check $Root for stale run folders: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
 }#endfunction
 
 function New-AUWorkDir
@@ -7075,9 +7096,9 @@ function Mount-AUShadow
     {
         $Result = Invoke-AUProcess -FilePath $script:AUCmdPath -Arguments "/d /c mklink /d `"$LinkPath`" `"$ShadowRoot\`"" -WorkingDirectory ([IO.Path]::GetDirectoryName($LinkPath)) -TimeoutSeconds $script:AUToolTimeoutSeconds
         if ($Result.ExitCode -eq 0 -and [IO.Directory]::Exists($LinkPath)) { return $true }
-        Write-CMTraceLog -Message "App Usage: couldn't link $LinkPath to the shadow copy (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(([string]$Result.Output).Trim())" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't link $LinkPath to the shadow copy (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(([string]$Result.Output).Trim())" -Type 3
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't link $LinkPath to the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't link $LinkPath to the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $false
 }#endfunction
 
@@ -7115,7 +7136,7 @@ function Copy-AUShadowFile
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list $(Get-AUSafeLogText $Source) in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't list $(Get-AUSafeLogText $Source) in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $false
     }
     $AllCopied = ($Pairs.Count -gt 0)
@@ -7125,7 +7146,7 @@ function Copy-AUShadowFile
         catch
         {
             $AllCopied = $false
-            Write-CMTraceLog -Message "App Usage: couldn't copy $(Get-AUSafeLogText $Pair[0]) from the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "couldn't copy $(Get-AUSafeLogText $Pair[0]) from the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         }
     }
     return $AllCopied
@@ -7167,9 +7188,9 @@ function Get-AUMachineDomainSid
             $Sid = [string]$Account.SID
             if ($Sid -match '^S-1-5-21-\d+-\d+-\d+-\d+$') { return (New-Object Security.Principal.SecurityIdentifier $Sid).AccountDomainSid.Value }
         }
-        Write-CMTraceLog -Message 'App Usage: no local account SID found, so the machine domain SID is blank.' -Component 'AppUsage' -Type 2
+        Write-AULog 'no local account SID found, so the machine domain SID is blank.' -Type 2
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the machine domain SID: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't read the machine domain SID: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     return ''
 }#endfunction
 
@@ -7198,7 +7219,7 @@ function Get-AUProfileList
             [pscustomobject]@{ Sid = $Sid; ProfilePath = [Environment]::ExpandEnvironmentVariables($ProfilePath) }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read ProfileList: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't read ProfileList: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     finally { if ($null -ne $Key) { $Key.Close() } }
 }#endfunction
 
@@ -7280,7 +7301,7 @@ function Get-AUCopyBytes
             foreach ($File in [IO.Directory]::GetFiles($SruFolder)) { $Total += (New-Object IO.FileInfo $File).Length }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't size the SRUM folder in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't size the SRUM folder in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     foreach ($Folder in @($HiveFolders))
     {
         if (-not $Folder) { continue }
@@ -7371,7 +7392,7 @@ function Remove-AUUnrecordedShadow
     try { $Now = @(Get-AUShadowList) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the shadow copies after the request failed, so one it may have made can't be found: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't list the shadow copies after the request failed, so one it may have made can't be found: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $null
     }
     $New = @($Now | Where-Object { $null -ne $_ -and $KnownIds -notcontains $_.ID -and $null -ne $_.InstallDateUtc -and $_.InstallDateUtc -ge $SinceUtc })
@@ -7382,7 +7403,7 @@ function Remove-AUUnrecordedShadow
     foreach ($Shadow in $New)
     {
         try { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Shadow.ID }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         if (Remove-AUShadowCopy -ShadowId $Shadow.ID) { $Removed++ }
         elseif ($null -eq $Kept) { $Kept = $Shadow.ID }
     }
@@ -7391,8 +7412,8 @@ function Remove-AUUnrecordedShadow
         if ($null -ne $Kept) { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Kept }
         elseif ([IO.File]::Exists($Marker)) { [IO.File]::Delete($Marker) }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't update the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
-    Write-CMTraceLog -Message "App Usage: the shadow copy request failed; removed $Removed of $($New.Count) new shadow copies it made." -Component 'AppUsage' -Type 2
+    catch { Write-AULog "couldn't update the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
+    Write-AULog "the shadow copy request failed; removed $Removed of $($New.Count) new shadow copies it made." -Type 2
     return $Kept
 }#endfunction
 
@@ -7469,7 +7490,7 @@ function New-AUSnapshot
             $Snapshot.ShadowId = [string]$Created.ShadowID
             # A run killed from here on leaves this marker, so a later run deletes the shadow copy.
             try { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Snapshot.ShadowId }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
             $Shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($Snapshot.ShadowId)'" -OperationTimeoutSec $script:AUCimTimeoutSeconds -ErrorAction Stop
             if (-not $Shadow -or -not $Shadow.DeviceObject) { throw "shadow copy $($Snapshot.ShadowId) has no device path." }
             $Snapshot.ShadowRoot = ([string]$Shadow.DeviceObject).TrimEnd('\')
@@ -7477,7 +7498,7 @@ function New-AUSnapshot
         catch
         {
             $Snapshot.Status = 'ShadowCopyFailed'
-            Write-CMTraceLog -Message "App Usage: couldn't take a shadow copy of $($env:SystemDrive): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't take a shadow copy of $($env:SystemDrive): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             return $Snapshot
         }
 
@@ -7509,7 +7530,7 @@ function New-AUSnapshot
                 $Snapshot.Status = 'LowDiskSpace'
                 $FreeText = 'an unknown amount of'
                 if ($null -ne $Free) { $FreeText = "$([Math]::Round([long]$Free / 1MB)) MB" }
-                Write-CMTraceLog -Message "App Usage: skipped this run, because the work folder's drive has $FreeText free space, and the copies ($([Math]::Round($Needed / 1MB)) MB) need $([Math]::Round($Floor / 1MB)) MB free." -Component 'AppUsage' -Type 3
+                Write-AULog "skipped this run, because the work folder's drive has $FreeText free space, and the copies ($([Math]::Round($Needed / 1MB)) MB) need $([Math]::Round($Floor / 1MB)) MB free." -Type 3
                 return $Snapshot
             }
 
@@ -7519,7 +7540,7 @@ function New-AUSnapshot
             else
             {
                 $Snapshot.Status = 'SrumReadFailed:CopyFailed'
-                Write-CMTraceLog -Message 'App Usage: SRUDB.dat did not copy from the shadow copy.' -Component 'AppUsage' -Type 3
+                Write-AULog 'SRUDB.dat did not copy from the shadow copy.' -Type 3
             }
 
             $OffDrive = 0
@@ -7543,22 +7564,22 @@ function New-AUSnapshot
                     $Snapshot.HiveCopies[$UserProfile.Sid] = $Hive
                 }
             }
-            if ($OffDrive -gt 0) { Write-CMTraceLog -Message "App Usage: $OffDrive signed-out profiles aren't on $($env:SystemDrive), so their hives can't be copied." -Component 'AppUsage' -Type 2 }
+            if ($OffDrive -gt 0) { Write-AULog "$OffDrive signed-out profiles aren't on $($env:SystemDrive), so their hives can't be copied." -Type 2 }
         }
         finally
         {
             # The link only, never its target. Remove-AUSnapshot removes it too if this fails.
             try { if ([IO.Directory]::Exists($Mount)) { [IO.Directory]::Delete($Mount) } }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the shadow link in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't remove the shadow link in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         $CopiedCount = @($Snapshot.HiveCopies.Values | Where-Object { $_ }).Count
-        Write-CMTraceLog -Message "App Usage: shadow copy $($Snapshot.ShadowId) taken; SRUM copy $($Snapshot.Status); $CopiedCount of $($SignedOut.Count) signed-out hives copied." -Component 'AppUsage'
+        Write-AULog "shadow copy $($Snapshot.ShadowId) taken; SRUM copy $($Snapshot.Status); $CopiedCount of $($SignedOut.Count) signed-out hives copied."
     }
     catch
     {
         if ($null -eq $Snapshot.ShadowRoot) { $Snapshot.Status = 'ShadowCopyFailed' }
         elseif ($null -eq $Snapshot.SrumDbPath) { $Snapshot.Status = 'SrumReadFailed:CopyFailed' }
-        Write-CMTraceLog -Message "App Usage: the snapshot failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the snapshot failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally
     {
@@ -7568,7 +7589,7 @@ function New-AUSnapshot
         {
             $Snapshot.ShadowId = $null
             try { [IO.File]::Delete([IO.Path]::Combine($WorkDir, $script:AUShadowMarker)) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't remove the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
     }
     return $Snapshot
@@ -7599,7 +7620,7 @@ function Remove-AUSnapshot
 
     if ($null -eq $Snapshot) { return }
     try { $ShadowId = [string]$Snapshot.ShadowId; $WorkDir = [string]$Snapshot.WorkDir }
-    catch { Write-CMTraceLog -Message "App Usage: the snapshot to remove isn't readable: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3; return }
+    catch { Write-AULog "the snapshot to remove isn't readable: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3; return }
     try
     {
         [GC]::Collect()
@@ -7626,10 +7647,10 @@ function Remove-AUSnapshot
         }
         if (-not $Inside -or $IsLink)
         {
-            Write-CMTraceLog -Message "App Usage: left $WorkDir alone, because it isn't a run folder directly inside $Root (or it's a link)." -Component 'AppUsage' -Type 3
+            Write-AULog "left $WorkDir alone, because it isn't a run folder directly inside $Root (or it's a link)." -Type 3
             return
         }
-        if (-not $Released) { Write-CMTraceLog -Message "App Usage: kept $WorkDir and its marker, so a later run removes shadow copy $ShadowId." -Component 'AppUsage' -Type 2 }
+        if (-not $Released) { Write-AULog "kept $WorkDir and its marker, so a later run removes shadow copy $ShadowId." -Type 2 }
         for ($Attempt = 1; $Attempt -le 3; $Attempt++)
         {
             try
@@ -7650,7 +7671,7 @@ function Remove-AUSnapshot
             }
             catch
             {
-                if ($Attempt -eq 3) { Write-CMTraceLog -Message "App Usage: couldn't remove the work folder $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+                if ($Attempt -eq 3) { Write-AULog "couldn't remove the work folder $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
                 else { Start-Sleep -Milliseconds 500 }
             }
         }
@@ -7673,7 +7694,7 @@ function Initialize-AUEsent
 
     if (-not [IO.File]::Exists($Path))
     {
-        Write-CMTraceLog -Message "App Usage: ManagedEsent isn't at $Path." -Component 'AppUsage' -Type 3
+        Write-AULog "ManagedEsent isn't at $Path." -Type 3
         return $false
     }
     try
@@ -7683,7 +7704,7 @@ function Initialize-AUEsent
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't load ManagedEsent from $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't load ManagedEsent from $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -7819,7 +7840,7 @@ function Read-AUSrumTables
             }
         }
         finally { $Table.Dispose() }
-        if ($BadSids -gt 0) { Write-CMTraceLog -Message "App Usage: $BadSids SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Component 'AppUsage' -Type 2 }
+        if ($BadSids -gt 0) { Write-AULog "$BadSids SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Type 2 }
 
         $Stage = 'NoTimeline'
         if ($Tables -notcontains $script:AUTimelineTable) { throw "table $($script:AUTimelineTable) isn't in the database." }
@@ -7884,7 +7905,7 @@ function Read-AUSrumTables
         finally { $Table.Dispose() }
         $Result.Timeline = $Timeline.ToArray()
         $Result.Complete = ($Unresolved -eq 0)
-        if ($Unresolved -gt 0) { Write-CMTraceLog -Message "App Usage: $Unresolved SRUM timeline rows have no AutoIncId, or an AppId or UserId that isn't resolved in the id map, so this read counts as incomplete." -Component 'AppUsage' -Type 2 }
+        if ($Unresolved -gt 0) { Write-AULog "$Unresolved SRUM timeline rows have no AutoIncId, or an AppId or UserId that isn't resolved in the id map, so this read counts as incomplete." -Type 2 }
 
         $Stage = $null
         try
@@ -7928,13 +7949,13 @@ function Read-AUSrumTables
             finally { $Table.Dispose() }
             $Result.Resource = @($Paths.Values)
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't read the SRUM resource table, so no run paths this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+        catch { Write-AULog "couldn't read the SRUM resource table, so no run paths this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     }
     catch
     {
         $Result.Failure = $Stage
         $Result.Complete = $false
-        Write-CMTraceLog -Message "App Usage: the SRUM read stopped ($Stage): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the SRUM read stopped ($Stage): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally
     {
@@ -7943,26 +7964,26 @@ function Read-AUSrumTables
         if ($Opened)
         {
             try { [void]$Api::JetCloseDatabase($Session, $DbId, [Microsoft.Isam.Esent.Interop.CloseDatabaseGrbit]::None) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't close the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't close the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Attached)
         {
             try { [void]$Api::JetDetachDatabase($Session, $DbPath) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't detach the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't detach the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($InSession)
         {
             try { [void]$Api::JetEndSession($Session, [Microsoft.Isam.Esent.Interop.EndSessionGrbit]::None) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't end the ESE session: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't end the ESE session: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Created)
         {
             try { [void]$Api::JetTerm($Instance) }
             catch
             {
-                Write-CMTraceLog -Message "App Usage: couldn't stop the ESE instance, so stopping it abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+                Write-AULog "couldn't stop the ESE instance, so stopping it abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
                 try { [void]$Api::JetTerm2($Instance, [Microsoft.Isam.Esent.Interop.TermGrbit]::Abrupt) }
-                catch { Write-CMTraceLog -Message "App Usage: couldn't stop the ESE instance abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+                catch { Write-AULog "couldn't stop the ESE instance abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
             }
         }
     }
@@ -8014,18 +8035,18 @@ function Read-AUSrum
         $Read.Epoch = $Header.Signature
         if ($Header.State -ne 'Clean Shutdown')
         {
-            Write-CMTraceLog -Message "App Usage: the SRUM copy is '$($Header.State)'; recovering it with its copied logs." -Component 'AppUsage'
+            Write-AULog "the SRUM copy is '$($Header.State)'; recovering it with its copied logs."
             $Recovery = Invoke-AUProcess -FilePath $script:AUEsentutlPath -Arguments "/r SRU /l `"$Folder`" /s `"$Folder`" /d `"$Folder`" /o" -WorkingDirectory $Folder -TimeoutSeconds $script:AURepairTimeoutSeconds
             $Header = Get-AUEseHeader -DbPath $DbPath
             if ($Header.State -ne 'Clean Shutdown')
             {
-                Write-CMTraceLog -Message "App Usage: recovery left the SRUM copy '$($Header.State)' (exit $($Recovery.ExitCode)); repairing the copy." -Component 'AppUsage' -Type 2
+                Write-AULog "recovery left the SRUM copy '$($Header.State)' (exit $($Recovery.ExitCode)); repairing the copy." -Type 2
                 $Read.Repaired = $true
                 $Repair = Invoke-AUProcess -FilePath $script:AUEsentutlPath -Arguments "/p `"$DbPath`" /o /t `"$Folder\repair.edb`"" -WorkingDirectory $Folder -TimeoutSeconds $script:AURepairTimeoutSeconds
                 $Header = Get-AUEseHeader -DbPath $DbPath
                 if ($Header.State -ne 'Clean Shutdown') { $Reason = 'RepairFailed'; throw "repair left the copy '$($Header.State)' (exit $($Repair.ExitCode), timed out $($Repair.TimedOut))." }
             }
-            if ($Header.Signature -and $Header.Signature -ne $Read.Epoch) { Write-CMTraceLog -Message "App Usage: the SRUM signature changed during recovery; keeping the original, $($Read.Epoch)." -Component 'AppUsage' -Type 2 }
+            if ($Header.Signature -and $Header.Signature -ne $Read.Epoch) { Write-AULog "the SRUM signature changed during recovery; keeping the original, $($Read.Epoch)." -Type 2 }
         }
 
         $Tables = Read-AUSrumTables -DbPath $DbPath
@@ -8033,7 +8054,7 @@ function Read-AUSrum
         $Read.Timeline = @($Tables.Timeline)
         $Read.Resource = @($Tables.Resource)
         $Read.Complete = [bool]$Tables.Complete
-        Write-CMTraceLog -Message "App Usage: read $($Read.Timeline.Count) SRUM timeline rows and $($Read.Resource.Count) run paths (epoch $($Read.Epoch); repaired $($Read.Repaired); complete $($Read.Complete))." -Component 'AppUsage'
+        Write-AULog "read $($Read.Timeline.Count) SRUM timeline rows and $($Read.Resource.Count) run paths (epoch $($Read.Epoch); repaired $($Read.Repaired); complete $($Read.Complete))."
     }
     catch
     {
@@ -8041,7 +8062,7 @@ function Read-AUSrum
         $Read.Timeline = @()
         $Read.Resource = @()
         $Read.Complete = $false
-        Write-CMTraceLog -Message "App Usage: SRUM read failed ($Reason): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "SRUM read failed ($Reason): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     return $Read
 }#endfunction
@@ -8079,7 +8100,7 @@ function Get-AUFixedDrives
             if ($Ready) { $Roots.Add($Drive.Name.Substring(0, 2).ToUpperInvariant()) }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the fixed drives: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't list the fixed drives: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     # Unrolled, so a pipeline gets one root at a time.
     return $Roots.ToArray()
 }#endfunction
@@ -8310,7 +8331,7 @@ function Get-AUProtectedRoots
             }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't find the system folders; every file gets the owner check: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't find the system folders; every file gets the owner check: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     return [pscustomobject]@{ Allowed = $Allowed.ToArray(); Excluded = $Excluded.ToArray() }
 }#endfunction
 
@@ -8534,7 +8555,7 @@ function Close-AUReadBudget
     if ($null -eq $ReadBudget -or $null -eq $ReadBudget.Runspace) { return }
     $Runspace = $ReadBudget.Runspace
     $ReadBudget.Runspace = $null
-    try { $Runspace.Dispose() } catch { Write-CMTraceLog -Message "App Usage: couldn't close the file-read runspace: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    try { $Runspace.Dispose() } catch { Write-AULog "couldn't close the file-read runspace: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
 }#endfunction
 
 function Read-AUFile
@@ -8587,7 +8608,7 @@ function Read-AUFile
     {
         if ($ReadBudget.RemainingMs -le 0)
         {
-            if ($ReadBudget.Skipped -eq 0) { Write-CMTraceLog -Message 'App Usage: the file-read time budget is spent; the remaining files are now treated as unverified.' -Component 'AppUsage' -Type 2 }
+            if ($ReadBudget.Skipped -eq 0) { Write-AULog 'the file-read time budget is spent; the remaining files are now treated as unverified.' -Type 2 }
             $ReadBudget.Skipped++
             $Result.Status = 'Skipped'
             return $Result
@@ -8625,7 +8646,7 @@ function Read-AUFile
         # released or the process exits. Each timeout costs the budget at least min(5 s, what's left),
         # so a run abandons at most about 24 runspaces (120 s / 5 s), plus one for a last short wait.
         $ReadBudget.TimedOut++
-        Write-CMTraceLog -Message "App Usage: reading $(Get-AUFileLeaf $Path) took longer than $Wait ms; it's treated as unverified." -Component 'AppUsage' -Type 2
+        Write-AULog "reading $(Get-AUFileLeaf $Path) took longer than $Wait ms; it's treated as unverified." -Type 2
         try { [void]$Shell.BeginStop($null, $null) } catch { }
         $Abandoned = $ReadBudget.Runspace
         $ReadBudget.Runspace = $null
@@ -8635,7 +8656,7 @@ function Read-AUFile
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read $(Get-AUFileLeaf $Path): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't read $(Get-AUFileLeaf $Path): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         # A runspace that failed isn't used again; the next read gets a new one. CloseAsync doesn't wait.
         $Broken = $ReadBudget.Runspace
         $ReadBudget.Runspace = $null
@@ -8754,7 +8775,7 @@ function Select-AUVerifiedPath
     if ($Verified.Count -eq 0) { return $null }
     if ($Verified.Count -gt 1)
     {
-        Write-CMTraceLog -Message "App Usage: $(Get-AUFileLeaf $KernelPath) verifies under $($Verified.Count) drives; the path stays untranslated." -Component 'AppUsage'
+        Write-AULog "$(Get-AUFileLeaf $KernelPath) verifies under $($Verified.Count) drives; the path stays untranslated."
         return $null
     }
     if ($null -ne $VolumeCache -and -not [string]::Equals([string]$Probe.CachedRoot, $Verified[0].Root, [StringComparison]::OrdinalIgnoreCase)) { $VolumeCache[$Probe.Volume] = $Verified[0].Root }
@@ -8816,16 +8837,16 @@ function Find-AUExePath
                 }
                 [void](Select-AUVerifiedPath $Probe $Kernel $VolumeCache)
             }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't translate the path of $(Get-AUFileLeaf $Kernel): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't translate the path of $(Get-AUFileLeaf $Kernel): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Verified.Count -eq 1) { return [pscustomobject]@{ Path = @($Verified)[0]; Verified = $true } }
         if ($Verified.Count -gt 1)
         {
-            Write-CMTraceLog -Message "App Usage: $($Verified.Count) paths verify for $($ExeInfo.ExeName); its path stays unknown (D24)." -Component 'AppUsage'
+            Write-AULog "$($Verified.Count) paths verify for $($ExeInfo.ExeName); its path stays unknown (D24)."
             return $null
         }
         if ($Existing.Count -eq 1) { return [pscustomobject]@{ Path = @($Existing)[0]; Verified = $false } }
-        if ($Existing.Count -gt 1) { Write-CMTraceLog -Message "App Usage: $($Existing.Count) paths exist for $($ExeInfo.ExeName) and none is this build; its path stays unknown." -Component 'AppUsage' }
+        if ($Existing.Count -gt 1) { Write-AULog "$($Existing.Count) paths exist for $($ExeInfo.ExeName) and none is this build; its path stays unknown." }
         return $null
     }
     finally { if ($null -ne $Own) { Close-AUReadBudget $Own } }
@@ -8951,10 +8972,10 @@ function Get-AUExeFacts
     {
         # Another user could have planted it: no facts and no evidence (I2).
         if ($null -ne $ReadBudget) { $ReadBudget.UntrustedOwner++ }
-        else { Write-CMTraceLog -Message "App Usage: an executable file outside the protected folders has an owner that isn't trusted for its entry, so it's treated as unverified." -Component 'AppUsage' -Type 2 }
+        else { Write-AULog "an executable file outside the protected folders has an owner that isn't trusted for its entry, so it's treated as unverified." -Type 2 }
         return $Facts
     }
-    if ($Read.Error) { Write-CMTraceLog -Message "App Usage: couldn't read the version info of $(Get-AUFileLeaf $RunPath): $(Get-AUSafeLogText $Read.Error)" -Component 'AppUsage' -Type 2 }
+    if ($Read.Error) { Write-AULog "couldn't read the version info of $(Get-AUFileLeaf $RunPath): $(Get-AUSafeLogText $Read.Error)" -Type 2 }
     $Info = $Read.Info
     if ($null -eq $Info) { return $Facts }
 
@@ -9061,7 +9082,7 @@ function Get-AUServiceBinaries
     try { $Services = @(Get-AUServiceRecords) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the services; no executable counts as a service binary: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't list the services; no executable counts as a service binary: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $Map
     }
 
@@ -9086,7 +9107,7 @@ function Get-AUServiceBinaries
         $Key = $File.ToLowerInvariant()
         if (-not $Map.ContainsKey($Key)) { $Map[$Key] = $Name }
     }
-    Write-CMTraceLog -Message "App Usage: $($Map.Count) service binaries from $($Order.Count) services ($Hosted hosted by svchost.exe)." -Component 'AppUsage'
+    Write-AULog "$($Map.Count) service binaries from $($Order.Count) services ($Hosted hosted by svchost.exe)."
     return $Map
 }#endfunction
 
@@ -9163,10 +9184,10 @@ function Get-AUUsers
                 })
         }
         $Counts = @($Users | Group-Object ProfileState | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
-        Write-CMTraceLog -Message "App Usage: $($Users.Count) profiles in ProfileList ($Counts)." -Component 'AppUsage'
+        Write-AULog "$($Users.Count) profiles in ProfileList ($Counts)."
         return $Users.ToArray()
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the users: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't list the users: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
 }#endfunction
 
 function Expand-AUEnvironmentText
@@ -9332,7 +9353,7 @@ function Dismount-AUHive
         catch { $Detail = $_.Exception.Message }
         if ($Attempt -lt 3) { Start-Sleep -Milliseconds 500 }
     }
-    Write-CMTraceLog -Message "App Usage: couldn't unload $(Get-AUSafeLogText "HKU\$MountName ($Detail)")." -Component 'AppUsage' -Type 3
+    Write-AULog "couldn't unload $(Get-AUSafeLogText "HKU\$MountName ($Detail)")." -Type 3
     return $false
 }#endfunction
 
@@ -9358,21 +9379,21 @@ function Mount-AUHive
     {
         if (-not $Path -or -not [IO.File]::Exists($Path))
         {
-            Write-CMTraceLog -Message "App Usage: the hive copy '$(Get-AUSafeLogText $Path)' isn't there, so $(Get-AUSafeLogText "HKU\$MountName") wasn't loaded." -Component 'AppUsage' -Type 2
+            Write-AULog "the hive copy '$(Get-AUSafeLogText $Path)' isn't there, so $(Get-AUSafeLogText "HKU\$MountName") wasn't loaded." -Type 2
             return $false
         }
         if (Test-AUHiveLoaded -Sid $MountName)
         {
-            Write-CMTraceLog -Message "App Usage: $(Get-AUSafeLogText "HKU\$MountName") was still loaded (an earlier run stopped), so it's unloaded first." -Component 'AppUsage' -Type 2
+            Write-AULog "$(Get-AUSafeLogText "HKU\$MountName") was still loaded (an earlier run stopped), so it's unloaded first." -Type 2
             [void](Dismount-AUHive -MountName $MountName)
         }
         $Result = Invoke-AUProcess -FilePath $script:AURegPath -Arguments "load `"HKU\$MountName`" `"$Path`"" -WorkingDirectory ([IO.Path]::GetDirectoryName($Path)) -TimeoutSeconds $script:AUToolTimeoutSeconds
         if ($Result.ExitCode -eq 0) { return $true }
-        Write-CMTraceLog -Message "App Usage: couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName") (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(Get-AUSafeLogText ([string]$Result.Output).Trim())" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName") (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(Get-AUSafeLogText ([string]$Result.Output).Trim())" -Type 3
         # A load that timed out may still finish.
         if ($Result.TimedOut) { [void](Dismount-AUHive -MountName $MountName) }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $false
 }#endfunction
 
@@ -9456,7 +9477,7 @@ function Read-AUArpEntries
             catch
             {
                 $Complete = $false
-                Write-CMTraceLog -Message "App Usage: couldn't read an uninstall entry under $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+                Write-AULog "couldn't read an uninstall entry under $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
             }
             finally { if ($null -ne $Sub) { $Sub.Close() } }
         }
@@ -9464,7 +9485,7 @@ function Read-AUArpEntries
     catch
     {
         $Complete = $false
-        Write-CMTraceLog -Message "App Usage: couldn't read $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally { if ($null -ne $Key) { $Key.Close() } }
     return $Complete
@@ -9586,12 +9607,12 @@ function Read-AUMsiFileMap
             }
             finally { $Components.Close() }
         }
-        Write-CMTraceLog -Message "App Usage: Windows Installer records $($Into.Count) executables; $($Shared.Count) shared by two products were left out, and $Ignored per-user records outside their own profile folder were ignored." -Component 'AppUsage'
+        Write-AULog "Windows Installer records $($Into.Count) executables; $($Shared.Count) shared by two products were left out, and $Ignored per-user records outside their own profile folder were ignored."
         return $true
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read Windows Installer UserData: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't read Windows Installer UserData: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $false
     }
     finally { if ($null -ne $UserData) { $UserData.Close() } }
@@ -9652,7 +9673,7 @@ function Read-AUUserApps
                 $Base = Open-AURegistryBase -Hive Users -Name $Sid
                 if ($null -eq $Base)
                 {
-                    Write-CMTraceLog -Message "App Usage: a signed-in user's hive is no longer loaded, so that user's apps weren't read." -Component 'AppUsage' -Type 2
+                    Write-AULog "a signed-in user's hive is no longer loaded, so that user's apps weren't read." -Type 2
                     return $false
                 }
                 try { return [bool](& $ReadHive $Base) }
@@ -9675,7 +9696,7 @@ function Read-AUUserApps
                     if ($null -eq $Base)
                     {
                         $User.ProfileState = 'CopyFailed'
-                        Write-CMTraceLog -Message "App Usage: a hive copy isn't at its mount after loading it, so that user's apps weren't read." -Component 'AppUsage' -Type 3
+                        Write-AULog "a hive copy isn't at its mount after loading it, so that user's apps weren't read." -Type 3
                         return $false
                     }
                     return [bool](& $ReadHive $Base)
@@ -9692,7 +9713,7 @@ function Read-AUUserApps
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read a user's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read a user's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -9725,7 +9746,7 @@ function Initialize-AUAppxSupport
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't load System.EnterpriseServices for the 24H2 Get-AppxPackage fix: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't load System.EnterpriseServices for the 24H2 Get-AppxPackage fix: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return
     }
     $Cache = [IO.Path]::Combine($env:SystemRoot, 'Microsoft.NET\assembly')
@@ -9738,9 +9759,9 @@ function Initialize-AUAppxSupport
             foreach ($Folder in @('GAC_MSIL', 'GAC_64', 'GAC_32')) { if ([IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::Combine($Cache, $Folder), $Name))) { $Present = $true } }
             if ($Present) { continue }
             $Publish.GacInstall([IO.Path]::Combine($env:SystemRoot, "System32\WindowsPowerShell\v1.0\$Dll"))
-            Write-CMTraceLog -Message "App Usage: installed $Dll in the global assembly cache (24H2 Get-AppxPackage fix)." -Component 'AppUsage'
+            Write-AULog "installed $Dll in the global assembly cache (24H2 Get-AppxPackage fix)."
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't install $Dll in the global assembly cache: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+        catch { Write-AULog "couldn't install $Dll in the global assembly cache: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     }
 }#endfunction
 
@@ -9795,7 +9816,7 @@ function Read-AUStoreApps
     try { $Packages = @(Get-AUAppxPackages) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read the Store and MSIX packages: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read the Store and MSIX packages: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
     $Profiles = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
@@ -9819,7 +9840,7 @@ function Read-AUStoreApps
             if (-not $AnyInstalled) { continue }
             $Publisher = $null
             try { $Publisher = Get-AUAppxPublisher -PackageFullName ([string]$Package.PackageFullName) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't read the manifest of $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't read the manifest of $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
             # Installed with no user SID shown: a blank Scope, which counts as present in every scope.
             if ($Sids.Count -eq 0) { $Sids.Add('') }
             foreach ($Sid in $Sids)
@@ -9850,7 +9871,7 @@ function Read-AUStoreApps
         catch
         {
             $Complete = $false
-            Write-CMTraceLog -Message "App Usage: couldn't read the package $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "couldn't read the package $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         }
     }
     return $Complete
@@ -9921,7 +9942,7 @@ function Get-AUInstalledApps
             foreach ($User in $UserList) { $ProfilePaths[[string]$User.Sid] = [string]$User.ProfilePath }
             $MsiRead = [bool](Read-AUMsiFileMap -Base $Machine -Into $MsiFileMap -ProfilePaths $ProfilePaths)
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't read the machine's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't read the machine's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         finally { if ($null -ne $Machine) { $Machine.Close() } }
 
         # Only an actual read of SYSTEM's hive counts (ruling 4).
@@ -9942,7 +9963,7 @@ function Get-AUInstalledApps
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: app discovery failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "app discovery failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         foreach ($Name in @($ScopeRead.Keys)) { $ScopeRead[$Name] = 'Unread' }
     }
 
@@ -9952,7 +9973,7 @@ function Get-AUInstalledApps
     $Apps.AddRange($Store)
     $Read = @($UserList | Where-Object { $ScopeRead[[string]$_.Sid] -eq 'Read' }).Count
     $Unloaded = @($UserList | Where-Object { $null -ne $_.PSObject.Properties['HiveUnloadFailed'] -and $_.HiveUnloadFailed -eq $true }).Count
-    Write-CMTraceLog -Message "App Usage: found $($Apps.Count) installed apps ($($Store.Count) Store); machine $($ScopeRead['Machine']); $Read of $($UserList.Count) profiles read." -Component 'AppUsage'
+    Write-AULog "found $($Apps.Count) installed apps ($($Store.Count) Store); machine $($ScopeRead['Machine']); $Read of $($UserList.Count) profiles read."
     return [pscustomobject]@{
         Apps               = $Apps.ToArray()
         ScopeRead          = $ScopeRead
@@ -10385,7 +10406,7 @@ function New-AURunRows
         $Rows[$i][$CountColumn] = $Rows.Count
         $Result[$i] = [pscustomobject]$Rows[$i]
     }
-    if ($Rows.Count -gt 1) { Write-CMTraceLog -Message "App Usage: the run's App Inventory data is split into $($Rows.Count) rows (RunId $RunIdText)." -Component 'AppUsage' }
+    if ($Rows.Count -gt 1) { Write-AULog "the run's App Inventory data is split into $($Rows.Count) rows (RunId $RunIdText)." }
     return , $Result
 }#endfunction
 
@@ -10437,13 +10458,13 @@ function Get-AUOutboxFiles
         if ($Item.Name.EndsWith('.tmp', [StringComparison]::OrdinalIgnoreCase) -or $Item.Name.EndsWith('.sent', [StringComparison]::OrdinalIgnoreCase)) { continue }
         if (($Item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't a regular file, so it's left alone." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't a regular file, so it's left alone." -Type 2
             continue
         }
         $Match = [regex]::Match($Item.Name, $script:AUOutboxFilePattern)
         if (-not $Match.Success)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't a saved row, so it's left alone." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't a saved row, so it's left alone." -Type 2
             continue
         }
         $Trusted = $false
@@ -10451,7 +10472,7 @@ function Get-AUOutboxFiles
         catch { $Trusted = $false }
         if (-not $Trusted)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't owned by SYSTEM or Administrators, so it's never sent." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't owned by SYSTEM or Administrators, so it's never sent." -Type 2
             continue
         }
         $Files.Add([pscustomobject]@{
@@ -10512,7 +10533,7 @@ function Remove-AUOutboxFile
     catch { $Message = $_.Exception.Message }
     if (-not $Sent)
     {
-        Write-CMTraceLog -Message "App Usage: couldn't delete $Path from the outbox: $Message" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't delete $Path from the outbox: $Message" -Type 3
         return $false
     }
     try
@@ -10520,12 +10541,12 @@ function Remove-AUOutboxFile
         $Target = "$Path.sent"
         if (Test-AUItemPresent -Path $Target) { $Target = "$Path.$([guid]::NewGuid().ToString('N')).sent" }
         [IO.File]::Move($Path, $Target)
-        Write-CMTraceLog -Message "App Usage: couldn't delete the sent row $Path from the outbox ($Message), so it's renamed to $Target and never sent again." -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't delete the sent row $Path from the outbox ($Message), so it's renamed to $Target and never sent again." -Type 2
         return $true
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't delete or rename the sent row $Path in the outbox, so the next run sends it again: $Message; $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't delete or rename the sent row $Path in the outbox, so the next run sends it again: $Message; $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -10574,7 +10595,7 @@ function Limit-AUOutboxRuns
         if ($Dropped.Contains($File.RunId)) { [void](Remove-AUOutboxFile -Path $File.Path) }
         else { $Kept.Add($File) }
     }
-    Write-CMTraceLog -Message "App Usage: the outbox keeps the rows of the $MaxRuns most recent runs; deleted the rows of $($Dropped.Count) older run(s): $($Dropped -join ', ')." -Component 'AppUsage' -Type 2
+    Write-AULog "the outbox keeps the rows of the $MaxRuns most recent runs; deleted the rows of $($Dropped.Count) older run(s): $($Dropped -join ', ')." -Type 2
     return , $Kept.ToArray()
 }#endfunction
 
@@ -10681,7 +10702,7 @@ function Save-AUOutboxRow
     {
         $Message = $_.Exception.Message
         try { if ([IO.File]::Exists($Temp)) { [IO.File]::Delete($Temp) } } catch { }
-        Write-CMTraceLog -Message "App Usage: couldn't save row $RowIndex of run $RunId to the outbox, so it's lost: $Message" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't save row $RowIndex of run $RunId to the outbox, so it's lost: $Message" -Type 3
         return $false
     }
 }#endfunction
@@ -10732,7 +10753,7 @@ function Invoke-AUSend
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: the App Inventory row upload failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the App Inventory row upload failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     return $Outcome
 }#endfunction
@@ -10796,8 +10817,8 @@ function Remove-AUStaleOutboxTemp
             if (Remove-AUOutboxFile -Path $Item.FullName) { $Deleted++ }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir for leftover temp files: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
-    if ($Deleted -gt 0) { Write-CMTraceLog -Message "App Usage: deleted $Deleted leftover file(s) (temp files older than $MaxAgeHours hours, and sent rows) from the outbox $OutboxDir." -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't list the outbox $OutboxDir for leftover temp files: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
+    if ($Deleted -gt 0) { Write-AULog "deleted $Deleted leftover file(s) (temp files older than $MaxAgeHours hours, and sent rows) from the outbox $OutboxDir." -Type 2 }
     return $Deleted
 }#endfunction
 
@@ -10862,7 +10883,7 @@ function Send-AUOutbox
     if ($State -eq 'Absent') { return $Result }
     if ($State -eq 'Untrusted')
     {
-        Write-CMTraceLog -Message "App Usage: the outbox $OutboxDir isn't the protected folder the script creates, so it isn't read, sent, or changed this run." -Component 'AppUsage' -Type 3
+        Write-AULog "the outbox $OutboxDir isn't the protected folder the script creates, so it isn't read, sent, or changed this run." -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -10871,7 +10892,7 @@ function Send-AUOutbox
     try { $Files = Get-AUOutboxFiles -OutboxDir $OutboxDir }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir, so it isn't sent this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't list the outbox $OutboxDir, so it isn't sent this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -10884,12 +10905,12 @@ function Send-AUOutbox
         catch
         {
             # Run order: the rows after it wait too.
-            Write-CMTraceLog -Message "App Usage: couldn't read $($File.Path) from the outbox, so it and the rows after it wait: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't read $($File.Path) from the outbox, so it and the rows after it wait: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             break
         }
         if ($null -eq $Body)
         {
-            Write-CMTraceLog -Message "App Usage: $($File.Path) in the outbox isn't a valid saved row, so it's deleted unsent, and the rows after it wait for the next run." -Component 'AppUsage' -Type 3
+            Write-AULog "$($File.Path) in the outbox isn't a valid saved row, so it's deleted unsent, and the rows after it wait for the next run." -Type 3
             if (Remove-AUOutboxFile -Path $File.Path) { $Remaining-- }
             break
         }
@@ -10903,19 +10924,19 @@ function Send-AUOutbox
         {
             # The service rejected the row itself, so resending can't fix it.
             $Result.Discarded++
-            Write-CMTraceLog -Message "App Usage: row $($File.RowIndex) of run $($File.RunId) from the outbox was rejected permanently, so it's deleted unsent." -Component 'AppUsage' -Type 3
+            Write-AULog "row $($File.RowIndex) of run $($File.RunId) from the outbox was rejected permanently, so it's deleted unsent." -Type 3
             if (Remove-AUOutboxFile -Path $File.Path) { $Remaining-- }
         }
         else
         {
             # One attempt only: the rest wait too, and this run's own rows keep the retry budget.
-            Write-CMTraceLog -Message "App Usage: row $($File.RowIndex) of run $($File.RunId) from the outbox wasn't sent, so it and the rows after it wait for the next run." -Component 'AppUsage' -Type 2
+            Write-AULog "row $($File.RowIndex) of run $($File.RunId) from the outbox wasn't sent, so it and the rows after it wait for the next run." -Type 2
             break
         }
     }
     $Result.Remaining = $Remaining
     $Result.PendingRows = ($Remaining -gt 0)
-    if ($Result.Sent -gt 0 -or $Remaining -gt 0) { Write-CMTraceLog -Message "App Usage: sent $($Result.Sent) row(s) from the outbox; $Remaining still wait." -Component 'AppUsage' }
+    if ($Result.Sent -gt 0 -or $Remaining -gt 0) { Write-AULog "sent $($Result.Sent) row(s) from the outbox; $Remaining still wait." }
     return $Result
 }#endfunction
 
@@ -10994,7 +11015,7 @@ function Send-AURunRows
         $Body = ConvertTo-AURowBody -Row $Row -LogAPIMode $LogAPIMode
         if ($Body.Length -gt $MaxRowBytes)
         {
-            Write-CMTraceLog -Message "App Usage: row $Index of run $RunId is $($Body.Length) bytes, over the $MaxRowBytes-byte limit, so it's never sent." -Component 'AppUsage' -Type 3
+            Write-AULog "row $Index of run $RunId is $($Body.Length) bytes, over the $MaxRowBytes-byte limit, so it's never sent." -Type 3
             $Result.Pending++
             continue
         }
@@ -11007,7 +11028,7 @@ function Send-AURunRows
                 continue
             }
             $RetryBudget.Value--
-            Write-CMTraceLog -Message "App Usage: row $Index of run $RunId wasn't sent, so it goes to the outbox." -Component 'AppUsage' -Type 2
+            Write-AULog "row $Index of run $RunId wasn't sent, so it goes to the outbox." -Type 2
         }
         $Unsent.Add([pscustomobject]@{ Index = $Index; Body = $Body })
         $Result.Pending++
@@ -11018,7 +11039,7 @@ function Send-AURunRows
         if ($Result.Pending -gt 0)
         {
             $Result.OutboxSkipped = $true
-            Write-CMTraceLog -Message "App Usage: there's no outbox this run, so $($Result.Pending) unsent row(s) of run $RunId aren't saved." -Component 'AppUsage' -Type 3
+            Write-AULog "there's no outbox this run, so $($Result.Pending) unsent row(s) of run $RunId aren't saved." -Type 3
         }
         return $Result
     }
@@ -11034,9 +11055,9 @@ function Send-AURunRows
             {
                 if ($File.RunId -ne $RunId -and (Remove-AUOutboxFile -Path $File.Path)) { $Superseded++ }
             }
-            if ($Superseded -gt 0) { Write-CMTraceLog -Message "App Usage: every row of run $RunId was sent, so $Superseded outbox row(s) of older runs were deleted." -Component 'AppUsage' }
+            if ($Superseded -gt 0) { Write-AULog "every row of run $RunId was sent, so $Superseded outbox row(s) of older runs were deleted." }
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir to delete older runs: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't list the outbox $OutboxDir to delete older runs: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         return $Result
     }
     if ($Unsent.Count -eq 0) { return $Result }
@@ -11050,14 +11071,14 @@ function Send-AURunRows
         }
         catch
         {
-            Write-CMTraceLog -Message "App Usage: couldn't create the outbox $OutboxDir, so $($Unsent.Count) unsent row(s) are lost: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't create the outbox $OutboxDir, so $($Unsent.Count) unsent row(s) are lost: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             $Result.OutboxSkipped = $true
             return $Result
         }
     }
     if ($State -ne 'Trusted')
     {
-        Write-CMTraceLog -Message "App Usage: the outbox $OutboxDir isn't the protected folder the script creates, so $($Unsent.Count) unsent row(s) aren't saved." -Component 'AppUsage' -Type 3
+        Write-AULog "the outbox $OutboxDir isn't the protected folder the script creates, so $($Unsent.Count) unsent row(s) aren't saved." -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -11065,9 +11086,9 @@ function Send-AURunRows
     {
         if (Save-AUOutboxRow -OutboxDir $OutboxDir -RunId $RunId -RowIndex $Item.Index -Body $Item.Body) { $Result.Saved++ }
     }
-    Write-CMTraceLog -Message "App Usage: saved $($Result.Saved) of $($Unsent.Count) unsent row(s) of run $RunId to the outbox." -Component 'AppUsage' -Type 2
+    Write-AULog "saved $($Result.Saved) of $($Unsent.Count) unsent row(s) of run $RunId to the outbox." -Type 2
     try { [void](Limit-AUOutboxRuns -Files (Get-AUOutboxFiles -OutboxDir $OutboxDir) -MaxRuns $MaxRuns) }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir to keep it to $MaxRuns runs: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't list the outbox $OutboxDir to keep it to $MaxRuns runs: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $Result
 }#endfunction
 
@@ -11195,7 +11216,7 @@ function Add-AUStatusToken
     $Text = $Token.Trim()
     if (-not (Test-AUStatusToken $Text))
     {
-        Write-CMTraceLog -Message "App Usage: '$Text' isn't a status token, so AppUsageFailed is reported instead." -Component 'AppUsage' -Type 3
+        Write-AULog "'$Text' isn't a status token, so AppUsageFailed is reported instead." -Type 3
         $Text = 'AppUsageFailed'
     }
     if (-not $Tokens.Contains($Text)) { $Tokens.Add($Text) }
@@ -11215,7 +11236,7 @@ function Get-AUOsBuild
         $Build = 0
         if ([int]::TryParse([string]$Key.GetValue('CurrentBuildNumber'), [ref]$Build)) { return $Build }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the Windows build number: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't read the Windows build number: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     finally { if ($null -ne $Key) { $Key.Close() } }
     return 0
 }#endfunction
@@ -11241,9 +11262,9 @@ function Get-AUSerial
     {
         $Bios = @(Get-CimInstance -ClassName Win32_BIOS -OperationTimeoutSec $script:AUCimTimeoutSeconds -ErrorAction Stop)
         if ($Bios.Count -gt 0) { return ([string]$Bios[0].SerialNumber).Trim() }
-        Write-CMTraceLog -Message 'App Usage: Win32_BIOS returned nothing, so the serial number is unknown.' -Component 'AppUsage' -Type 3
+        Write-AULog 'Win32_BIOS returned nothing, so the serial number is unknown.' -Type 3
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the serial number: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't read the serial number: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $null
 }#endfunction
 
@@ -11418,7 +11439,7 @@ function Set-AUEntryResult
     if ($null -ne $Stored) { $Entry.StoredTarget = $Stored }
     elseif ($null -ne $Entry.StoredTarget -and $null -eq (Get-AUStoredTargetSection $Entry.StoredTarget $Mappings $Unavailable))
     {
-        Write-CMTraceLog -Message "App Usage: cleared the stored target $($Entry.StoredTarget.MatchRuleId) of $($Entry.ExeName): its rule no longer exists." -Component 'AppUsage'
+        Write-AULog "cleared the stored target $($Entry.StoredTarget.MatchRuleId) of $($Entry.ExeName): its rule no longer exists."
         $Entry.StoredTarget = $null
     }
 
@@ -11495,7 +11516,7 @@ function Invoke-AUCollection
     $EndStage = {
         param ([string]$Name)
         $Run.Timings[$Name] = [long]$Clock.ElapsedMilliseconds
-        Write-CMTraceLog -Message "App Usage: stage $Name took $($Clock.ElapsedMilliseconds) ms." -Component 'AppUsage'
+        Write-AULog "stage $Name took $($Clock.ElapsedMilliseconds) ms."
         $Clock.Reset()
         $Clock.Start()
     }
@@ -11509,7 +11530,7 @@ function Invoke-AUCollection
             $Message = [string]$_.Exception.Message
             if (-not $Message.StartsWith($script:AUWorkDirUntrustedStatus, [StringComparison]::Ordinal)) { throw }
             Add-AUStatusToken $Tokens $script:AUWorkDirUntrustedStatus
-            Write-CMTraceLog -Message "App Usage: skipped this run. $Message An administrator must delete $($script:AUWorkRoot) so the next run can recreate it." -Component 'AppUsage' -Type 3
+            Write-AULog "skipped this run. $Message An administrator must delete $($script:AUWorkRoot) so the next run can recreate it." -Type 3
             return
         }
         $Snapshot = New-AUSnapshot -WorkDir $WorkDir
@@ -11517,7 +11538,7 @@ function Invoke-AUCollection
         if ([string]$Snapshot.Status -eq 'ShadowCopyFailed')
         {
             Add-AUStatusToken $Tokens 'ShadowCopyFailed'
-            Write-CMTraceLog -Message 'App Usage: skipped this run, because no shadow copy could be taken.' -Component 'AppUsage' -Type 3
+            Write-AULog 'skipped this run, because no shadow copy could be taken.' -Type 3
             return
         }
         if ([string]$Snapshot.Status -eq 'LowDiskSpace')
@@ -11540,7 +11561,7 @@ function Invoke-AUCollection
         if (-not $DiscoveryOk)
         {
             Add-AUStatusToken $Tokens 'DiscoveryFailed'
-            Write-CMTraceLog -Message 'App Usage: the all-profile app read is incomplete, so the inventory uses its own read this run (D36).' -Component 'AppUsage' -Type 2
+            Write-AULog 'the all-profile app read is incomplete, so the inventory uses its own read this run (D36).' -Type 2
         }
         $Unread = [int]$Discovery.ProfilesFound - [int]$Discovery.ProfilesRead
         if ($Unread -gt 0) { Add-AUStatusToken $Tokens "ProfileUnread:$Unread" }
@@ -11566,7 +11587,7 @@ function Invoke-AUCollection
             elseif (@($Srum.Timeline).Count -eq 0)
             {
                 Add-AUStatusToken $Tokens 'SrumReadFailed:NoRows'
-                Write-CMTraceLog -Message 'App Usage: the SRUM read gave no usage rows, so the ledger is not merged this run.' -Component 'AppUsage' -Type 2
+                Write-AULog 'the SRUM read gave no usage rows, so the ledger is not merged this run.' -Type 2
             }
             else { $SrumOk = $true }
         }
@@ -11598,9 +11619,9 @@ function Invoke-AUCollection
                 $Sid = ([string]$Row.UserSid).Trim()
                 if (-not $UserTypes.ContainsKey($Sid)) { $UserTypes[$Sid] = Get-AUUserType -Sid $Sid -MachineDomainSid $Snapshot.MachineDomainSid }
             }
-            if ($Dropped -gt 0) { Write-CMTraceLog -Message "App Usage: left out $Dropped Store and MSIX usage rows, because Store inventory is off (D46)." -Component 'AppUsage' }
+            if ($Dropped -gt 0) { Write-AULog "left out $Dropped Store and MSIX usage rows, because Store inventory is off (D46)." }
             $NoArchive = ($Srum.Repaired -eq $true -or $Srum.Complete -ne $true)
-            if ($NoArchive) { Write-CMTraceLog -Message "App Usage: nothing is archived this run (repaired $($Srum.Repaired), complete $($Srum.Complete))." -Component 'AppUsage' }
+            if ($NoArchive) { Write-AULog "nothing is archived this run (repaired $($Srum.Repaired), complete $($Srum.Complete))." }
             Merge-AUSrumRecords -Ledger $Ledger -Rows $Rows.ToArray() -Epoch ([string]$Srum.Epoch) -UserTypes $UserTypes -MinFocusSeconds $Run.MinFocusSeconds -NoArchive:$NoArchive -LowestAutoIncId $Lowest
         }
         & $EndStage 'Merge'
@@ -11609,7 +11630,7 @@ function Invoke-AUCollection
         $Sids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($Entry in $Ledger.Entries.Values) { if ($Entry.UserSid) { [void]$Sids.Add([string]$Entry.UserSid) } }
         $Deleted = Add-AUDeletedScopes -ScopeRead $ScopeRead -Users $Users -Sids ([string[]]@($Sids))
-        if ($Deleted -gt 0) { Write-CMTraceLog -Message "App Usage: $Deleted ledger users are no longer in ProfileList (Deleted)." -Component 'AppUsage' }
+        if ($Deleted -gt 0) { Write-AULog "$Deleted ledger users are no longer in ProfileList (Deleted)." }
 
         # 6. Every entry, recalculated (D13).
         $ResourcePaths = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
@@ -11626,7 +11647,7 @@ function Invoke-AUCollection
         $ReadBudget = New-AUReadBudget
         # Components (D53 e): never folder candidates, and Component rather than NotUsed (Ruling 16).
         $ComponentApps = Get-AUComponentApps -Apps $Apps -Mappings $Run.Mappings
-        Write-CMTraceLog -Message "App Usage: $($ComponentApps.Count) installed apps are components." -Component 'AppUsage'
+        Write-AULog "$($ComponentApps.Count) installed apps are components."
         $Context = [pscustomobject]@{
             Mappings                 = $Run.Mappings
             CustomerRulesUnavailable = [bool]$Run.CustomerRulesUnavailable
@@ -11651,7 +11672,7 @@ function Invoke-AUCollection
             Set-AUEntryResult -Entry $Entry -Context $Context
             $Entries.Add($Entry)
         }
-        Write-CMTraceLog -Message "App Usage: recalculated $($Entries.Count) of $($Keys.Count) ledger entries; $($ReadBudget.Reads) timed file reads, $($ReadBudget.TimedOut) timed out, $($ReadBudget.Skipped) skipped, $($ReadBudget.UntrustedOwner) with an untrusted owner." -Component 'AppUsage'
+        Write-AULog "recalculated $($Entries.Count) of $($Keys.Count) ledger entries; $($ReadBudget.Reads) timed file reads, $($ReadBudget.TimedOut) timed out, $($ReadBudget.Skipped) skipped, $($ReadBudget.UntrustedOwner) with an untrusted owner."
         & $EndStage 'Facts'
 
         # 7. Fold aged-out builds, then the output, from the folded ledger.
@@ -11686,7 +11707,7 @@ function Invoke-AUCollection
         catch
         {
             Add-AUStatusToken $Tokens 'LedgerWriteFailed'
-            Write-CMTraceLog -Message "App Usage: the ledger wasn't written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the ledger wasn't written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
         & $EndStage 'LedgerWrite'
     }
@@ -11725,13 +11746,13 @@ function Invoke-AURun
     if ($Build -le 0)
     {
         Add-AUStatusToken $Tokens 'AppUsageFailed:OsBuild'
-        Write-CMTraceLog -Message "App Usage: skipped, because the Windows build number couldn't be read." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because the Windows build number couldn't be read." -Type 3
         return
     }
     if ($Build -lt $script:AUMinOsBuild)
     {
         Add-AUStatusToken $Tokens 'UnsupportedOS'
-        Write-CMTraceLog -Message "App Usage: skipped, because Windows build $Build is below $($script:AUMinOsBuild) (Windows 11 25H2, D42)." -Component 'AppUsage' -Type 2
+        Write-AULog "skipped, because Windows build $Build is below $($script:AUMinOsBuild) (Windows 11 25H2, D42)." -Type 2
         return
     }
 
@@ -11742,7 +11763,7 @@ function Invoke-AURun
         # A blank serial falls back to the computer name (F44); an unread one could name a second
         # ledger for the same device, so the run stops.
         Add-AUStatusToken $Tokens 'AppUsageFailed:Serial'
-        Write-CMTraceLog -Message "App Usage: skipped, because the serial number couldn't be read, so the ledger can't be named." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because the serial number couldn't be read, so the ledger can't be named." -Type 3
         return
     }
     $Serial = [string]$Serial
@@ -11755,7 +11776,7 @@ function Invoke-AURun
     $Run.Result.CustomerMappingsHash = [string]$Mappings.CustomerHash
     switch ([string]$Mappings.CustomerSource)
     {
-        'Absent' { Write-CMTraceLog -Message 'App Usage: no customer mapping file, so only our rules apply.' -Component 'AppUsage' }
+        'Absent' { Write-AULog 'no customer mapping file, so only our rules apply.' }
         'TooLarge' { Add-AUStatusToken $Tokens 'InvalidCustomerMappings:TooLarge' }
         'Invalid'
         {
@@ -11767,13 +11788,13 @@ function Invoke-AURun
     if ([string]$Mappings.Source -eq 'None')
     {
         Add-AUStatusToken $Tokens 'MappingsUnavailable:Missing'
-        Write-CMTraceLog -Message 'App Usage: skipped, because our mapping rules are missing from the script.' -Component 'AppUsage' -Type 3
+        Write-AULog 'skipped, because our mapping rules are missing from the script.' -Type 3
         return
     }
     if ([string]::IsNullOrWhiteSpace([string]$Mappings.PowerStacksVersion))
     {
         Add-AUStatusToken $Tokens 'MappingsUnavailable:Invalid'
-        Write-CMTraceLog -Message "App Usage: skipped, because our mapping rules ($($Mappings.Source)) didn't load." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because our mapping rules ($($Mappings.Source)) didn't load." -Type 3
         return
     }
     $Run.Mappings = $Mappings
@@ -11785,12 +11806,12 @@ function Invoke-AURun
         Add-AUStatusToken $Tokens 'AppUsageBusy'
         return
     }
-    if ($null -ne $Lock.Result) { Write-CMTraceLog -Message "App Usage: the work under the lock wrote unexpected output: $(Get-AUSafeLogText (@($Lock.Result) -join ' | '))" -Component 'AppUsage' -Type 2 }
+    if ($null -ne $Lock.Result) { Write-AULog "the work under the lock wrote unexpected output: $(Get-AUSafeLogText (@($Lock.Result) -join ' | '))" -Type 2 }
     if ($null -ne $Lock.Error)
     {
         Add-AUStatusToken $Tokens 'AppUsageFailed'
         Clear-AUResultData $Run.Result
-        Write-CMTraceLog -Message "App Usage: the run failed, so its usage results are blank: $(Get-AUSafeLogText $Lock.Error)" -Component 'AppUsage' -Type 3
+        Write-AULog "the run failed, so its usage results are blank: $(Get-AUSafeLogText $Lock.Error)" -Type 3
     }
 }#endfunction
 
@@ -11963,7 +11984,7 @@ function Invoke-AppUsage
             $Result.StatusTokens = @("LanguageMode:$Mode", 'skipped')
             $Result.Status = "LanguageMode:$Mode; skipped"
             $Result.DeviceColumns = New-AUDeviceColumns -Result $Result -LogAPIMode $ApiMode -ScriptVersion $Version
-            Write-CMTraceLog -Message "App Usage: skipped, because the language mode is $Mode, not FullLanguage (D37)." -Component 'AppUsage' -Type 2
+            Write-AULog "skipped, because the language mode is $Mode, not FullLanguage (D37)." -Type 2
             return $Result
         }
 
@@ -11971,7 +11992,7 @@ function Invoke-AppUsage
         $Guid = [guid]::Empty
         if (-not [guid]::TryParse([string]$RunId, [ref]$Guid))
         {
-            if ($RunId) { Write-CMTraceLog -Message "App Usage: RunId '$RunId' isn't a GUID, so this run gets a new one." -Component 'AppUsage' -Type 2 }
+            if ($RunId) { Write-AULog "RunId '$RunId' isn't a GUID, so this run gets a new one." -Type 2 }
             $Guid = [guid]::NewGuid()
         }
         $Result = New-AUResult -RunId $Guid.ToString()
@@ -11994,7 +12015,7 @@ function Invoke-AppUsage
             Timings                  = $Result.Timings
             Result                   = $Result
         }
-        Write-CMTraceLog -Message "App Usage: starting run $($Run.RunId) (Store apps $($Run.IncludeStore), focus floor $MinFocus s)." -Component 'AppUsage'
+        Write-AULog "starting run $($Run.RunId) (Store apps $($Run.IncludeStore), focus floor $MinFocus s)."
 
         try
         {
@@ -12002,14 +12023,14 @@ function Invoke-AppUsage
             $Stray = Invoke-AURun -Run $Run *>&1
             foreach ($Item in @($Stray))
             {
-                if ($null -ne $Item) { Write-CMTraceLog -Message "App Usage: unexpected output: $(Get-AUSafeLogText ([string]$Item))" -Component 'AppUsage' -Type 2 }
+                if ($null -ne $Item) { Write-AULog "unexpected output: $(Get-AUSafeLogText ([string]$Item))" -Type 2 }
             }
         }
         catch
         {
             Add-AUStatusToken $Run.Tokens 'AppUsageFailed'
             Clear-AUResultData $Result
-            Write-CMTraceLog -Message "App Usage: the run failed, so its usage results are blank: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the run failed, so its usage results are blank: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
 
         $Result.StatusTokens = $Run.Tokens.ToArray()
@@ -12025,13 +12046,13 @@ function Invoke-AppUsage
         if ($null -ne $Result.ExeEntries) { $Exes = @($Result.ExeEntries).Count }
         $AppCount = 'none'
         if ($null -ne $Result.InventoryApps) { $AppCount = @($Result.InventoryApps).Count }
-        Write-CMTraceLog -Message "App Usage: run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmapped." -Component 'AppUsage'
+        Write-AULog "run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmapped."
         return $Result
     }
     catch
     {
         # Last resort: even the result couldn't be built normally. Plain types only, as in New-AUResult.
-        try { Write-CMTraceLog -Message "App Usage: failed before a result was built: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 } catch { }
+        try { Write-AULog "failed before a result was built: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
         $Fallback = New-Object PSObject -Property ([ordered]@{
                 RunId = $RunId; Status = 'AppUsageFailed'; StatusTokens = @('AppUsageFailed'); InventoryApps = $null; AppFields = $null; ExeEntries = $null
                 UnmatchedExeCount = $null; WatchingSince = $null; ProfilesFound = $null; ProfilesRead = $null; MappingsVersion = ''; CustomerMappingsHash = ''
@@ -12213,7 +12234,7 @@ function Send-AUInventoryRun
     $Lock = Invoke-AUWithLock -Name $script:AUOutboxLockName -TimeoutSeconds $LockTimeoutSeconds -Body $Work
     if ($Lock.Acquired -ne $true)
     {
-        Write-CMTraceLog -Message 'App Usage: the outbox lock is held by another run, so this run sends its rows without the outbox.' -Component 'AppUsage' -Type 2
+        Write-AULog 'the outbox lock is held by another run, so this run sends its rows without the outbox.' -Type 2
         Add-AUStatusToken $State.Tokens 'OutboxSkipped'
         $State.OutboxDir = ''
         & $Work
@@ -12235,7 +12256,7 @@ function Send-AUInventoryRun
         Status     = $State.Status
         OutboxSent = $OutboxSent
     }
-    Write-CMTraceLog -Message "App Usage: run $RunId sent $($Outcome.Sent) of $RowCount App Inventory row(s), $($Outcome.SentBytes) bytes; $($Outcome.Saved) saved to the outbox; $OutboxSent outbox row(s) sent first. Status: $($Outcome.Status)" -Component 'AppUsage'
+    Write-AULog "run $RunId sent $($Outcome.Sent) of $RowCount App Inventory row(s), $($Outcome.SentBytes) bytes; $($Outcome.Saved) saved to the outbox; $OutboxSent outbox row(s) sent first. Status: $($Outcome.Status)"
     return $Outcome
 }#endfunction
 
