@@ -122,7 +122,6 @@ BeforeAll {
             FirstSeen              = $script:Watching
             Counted                = @{}
             ArchivedFocus          = [double]0
-            ArchivedInput          = [double]0
             LastFocusOrInputTime   = $null
             LastInteractiveRunTime = $null
             LastRanTime            = $null

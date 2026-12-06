@@ -167,7 +167,7 @@ Describe 'Plug-ins beside their main app (Task 7 fix round 1)' {
             $Exe = [string]$Facts.ExeName
             return [pscustomobject][ordered]@{
                 UserSid = [string]$Facts.UserSid; ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; FirstSeen = $script:Watching
-                Counted = @{}; ArchivedFocus = [double]0; ArchivedInput = [double]0
+                Counted = @{}; ArchivedFocus = [double]0
                 LastFocusOrInputTime = $script:Today; LastInteractiveRunTime = $script:Today; LastRanTime = $script:Today
                 Facts = $Facts; FactsVerified = $true; StoredTarget = $null; FocusTotal = [double]120
                 Target = $Target; Classification = $Classification; Role = $Role; UserType = 'Local'; InstallStatus = 'Installed'
@@ -217,7 +217,7 @@ Describe 'Shipped rules on the final review''s layouts (D53 clarified)' {
                     $Exe = [string]$Facts.ExeName
                     [pscustomobject][ordered]@{
                         UserSid = [string]$Facts.UserSid; ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; FirstSeen = $script:Watching
-                        Counted = @{}; ArchivedFocus = [double]0; ArchivedInput = [double]0
+                        Counted = @{}; ArchivedFocus = [double]0
                         LastFocusOrInputTime = $script:Today; LastInteractiveRunTime = $script:Today; LastRanTime = $script:Today
                         Facts = $Facts; FactsVerified = $true; StoredTarget = $null; FocusTotal = [double]120
                         Target = $Target; Classification = $Classification; Role = $Role; UserType = 'Local'; InstallStatus = 'Installed'

@@ -65,7 +65,7 @@ BeforeAll {
         return [pscustomobject]$Facts
     }
 
-    # A ledger entry (Task 9 shape). Counted is keyed <epoch>|<AutoIncId>.
+    # A ledger entry (Task 9 shape). Counted holds, for each epoch, the focus seconds counted for each AutoIncId.
     function New-TestEntry([string]$Sid, [string]$ExeName, [hashtable]$Values = @{})
     {
         $Entry = New-AULedgerEntry $Sid (New-TestExeInfo $ExeName)
@@ -787,7 +787,7 @@ Describe 'Invoke-AppUsage results' {
         Save-TestLedger @((New-TestEntry $script:UserA 'alpha.exe' @{ Facts = $Facts }))
         $null = Invoke-AppUsage -RunId $script:Run
         $Entry = Get-TestLedgerEntry $script:UserA 'alpha.exe'
-        @($Entry.Counted.Keys) | Should -Be @('E1|100')
+        Get-TestCounted $Entry | Should -Be 'E1|100=30'
         $Entry.StoredTarget.MatchRuleId | Should -BeExactly 'ps-alpha'
         $Entry.StoredTarget.ResolvedAppName | Should -BeExactly 'Contoso Alpha'
         $Entry.FactsVerified | Should -BeTrue
@@ -882,7 +882,7 @@ Describe 'Invoke-AppUsage results' {
 Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
     BeforeEach {
         Use-TestDevice
-        $Counted = @{ 'E1|90' = @{ F = [double]40; I = [double]0; T = $script:Earlier }; 'E1|95' = @{ F = [double]5; I = [double]0; T = $script:Earlier } }
+        $Counted = New-TestCounted @{ E1 = @{ 90 = 40; 95 = 5 } }
         Save-TestLedger @((New-TestEntry $script:UserA 'alpha.exe' @{ Facts = (New-TestFacts 'alpha.exe'); Counted = $Counted; LastFocusOrInputTime = $script:Earlier; LastRanTime = $script:Earlier }))
     }
 
@@ -902,7 +902,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @() @{ Status = 'SrumReadFailed:EsentMissing'; Epoch = $null }
         $null = Invoke-AppUsage -RunId $script:Run
         $Entry = Get-TestLedgerEntry $script:UserA 'alpha.exe'
-        @($Entry.Counted.Keys | Sort-Object) | Should -Be @('E1|90', 'E1|95')
+        Get-TestCounted $Entry | Should -Be 'E1|90=40 E1|95=5'
         $Entry.ArchivedFocus | Should -Be 0
     }
 
@@ -933,7 +933,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
     It 'archives nothing of a repaired read, end to end' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100)) @{ Epoch = 'E2'; Repaired = $true }
         $null = Invoke-AppUsage -RunId $script:Run
-        @((Get-TestLedgerEntry $script:UserA 'alpha.exe').Counted.Keys | Sort-Object) | Should -Be @('E1|90', 'E1|95', 'E2|100')
+        Get-TestCounted (Get-TestLedgerEntry $script:UserA 'alpha.exe') | Should -Be 'E1|90=40 E1|95=5 E2|100=30'
     }
 
     It 'builds UserTypes from the SRUM rows'' SIDs, case-insensitively, not from ProfileList' {
@@ -1235,7 +1235,7 @@ Describe 'Merge-AUSrumRecords with a filtered read' {
         $Make = {
             $Ledger = New-AULedger
             $Entry = New-AULedgerEntry 'S-1-12-1-1-2-3-4' '!!alpha.exe!2026/01/01:00:00:00!1a2b!'
-            $Entry.Counted['E1|5'] = @{ F = [double]10; I = [double]0; T = $script:Earlier }
+            $Entry.Counted = New-TestCounted @{ E1 = @{ 5 = 10 } }
             $Ledger.Entries["$($Entry.UserSid)|$($Entry.ExeInfo)"] = $Entry
             $Ledger
         }
@@ -1243,11 +1243,11 @@ Describe 'Merge-AUSrumRecords with a filtered read' {
 
         $Kept = & $Make
         Merge-AUSrumRecords -Ledger $Kept -Rows $Rows -Epoch 'E1' -UserTypes @{} -MinFocusSeconds 1 -LowestAutoIncId 3
-        @($Kept.Entries.Values | ForEach-Object { $_.Counted.Keys }) | Should -Contain 'E1|5'
+        @($Kept.Entries.Values | ForEach-Object { Get-TestCounted $_ }) | Should -Contain 'E1|5=10'
 
         $Aged = & $Make
         Merge-AUSrumRecords -Ledger $Aged -Rows $Rows -Epoch 'E1' -UserTypes @{} -MinFocusSeconds 1
-        @($Aged.Entries.Values | ForEach-Object { $_.Counted.Keys }) | Should -Not -Contain 'E1|5'
+        @($Aged.Entries.Values | ForEach-Object { Get-TestCounted $_ }) | Should -Not -Contain 'E1|5=10'
     }
 }
 
