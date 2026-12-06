@@ -8447,10 +8447,13 @@ function Get-AUFileReadScript
 {
     <#
 .SYNOPSIS
-    Returns the script Read-AUFile runs in its runspace: the file-read functions and constants, then Read-AUFileFacts on $args.
+    Returns the script that defines the file-read functions and constants in Read-AUFile's runspace.
 .DESCRIPTION
     Built from this region's own function definitions, so the runspace runs the same code the tests
-    call directly. A separate function so tests can substitute a slow read.
+    call directly. Read-AUFile runs it once in each runspace, ahead of that runspace's first read,
+    and calls Read-AUFileFacts there for every read: parsing and defining the functions again for
+    every file cost many times what the read itself does. A separate function so tests can
+    substitute a slow read.
 #>
     $Builder = New-Object Text.StringBuilder
     [void]$Builder.AppendLine("`$script:AUFileShare = [IO.FileShare]$([int]$script:AUFileShare)")
@@ -8461,7 +8464,6 @@ function Get-AUFileReadScript
         $Body = (Get-Command -Name $Name -CommandType Function).ScriptBlock.ToString()
         [void]$Builder.AppendLine("function $Name {").AppendLine($Body).AppendLine('}')
     }
-    [void]$Builder.AppendLine('Read-AUFileFacts -Path $args[0] -WithVersion:$args[1] -WithOwner:$args[2]')
     return $Builder.ToString()
 }#endfunction
 
@@ -8476,7 +8478,8 @@ function New-AUReadBudget
     takes; once it's spent, the remaining files are skipped (unverified, no facts). Reads,
     TimedOut, and Skipped count what happened, and UntrustedOwner the files outside the protected
     roots that gave no facts because of their owner (Get-AUExeFacts). ProtectedRoots is read once
-    (Get-AUProtectedRoots). The runspace is created on the first read.
+    (Get-AUProtectedRoots). The runspace is created on the first read. Cache holds every successful
+    read by path and options (Read-AUFile), so a file that several entries name is read once a run.
 .PARAMETER TotalSeconds
     The run's total for timed reads.
 .PARAMETER FileTimeoutSeconds
@@ -8497,6 +8500,7 @@ function New-AUReadBudget
         Skipped        = 0
         UntrustedOwner = 0
         ProtectedRoots = (Get-AUProtectedRoots)
+        Cache          = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
     }
 }#endfunction
 
@@ -8531,6 +8535,11 @@ function Read-AUFile
     the runspace to close, neither waited on, and the next read gets a new runspace. A timed-out
     read gives Status TimedOut, and a spent budget Status Skipped without reading. Either way the
     caller treats the file as unverified with no facts. Status Failed when the runspace fails.
+    A successful read is kept in the budget's Cache by path and options and returned for the rest
+    of the run without reading the file again: many entries name the same file (every earlier
+    build of an updated app, and every user of a shared one). A read that timed out, failed, or
+    was skipped isn't kept, so the next entry tries the file again. A new runspace's first read
+    also runs Get-AUFileReadScript there, inside the same timed wait.
     Never throws.
 .PARAMETER Path
     The drive-letter path.
@@ -8551,6 +8560,9 @@ function Read-AUFile
 
     $Own = $null
     if ($null -eq $ReadBudget) { $Own = New-AUReadBudget; $ReadBudget = $Own }
+    $CacheKey = "$Path|$([bool]$WithVersion)|$([bool]$WithOwner)"
+    $Result = $ReadBudget.Cache[$CacheKey]
+    if ($null -ne $Result) { return $Result }
     $Result = [pscustomobject]@{ Status = 'Failed'; Before = $null; Info = $null; After = $null; Error = $null; Owner = $null }
     $Shell = $null
     $Started = $false
@@ -8568,22 +8580,29 @@ function Read-AUFile
         $Wait = [int][Math]::Max(1, [Math]::Min([double]$ReadBudget.TimeoutMs, $ReadBudget.RemainingMs))
         $ReadBudget.Reads++
         if ($null -eq $ReadBudget.ScriptText) { $ReadBudget.ScriptText = Get-AUFileReadScript }
+        $Script = 'Read-AUFileFacts -Path $args[0] -WithVersion:$args[1] -WithOwner:$args[2]'
         if ($null -eq $ReadBudget.Runspace)
         {
             $Runspace = [runspacefactory]::CreateRunspace()
             $Runspace.Open()
             $ReadBudget.Runspace = $Runspace
+            # The functions are defined once in each runspace, ahead of its first read.
+            $Script = $ReadBudget.ScriptText + "`n" + $Script
         }
         $Shell = [PowerShell]::Create()
         $Shell.Runspace = $ReadBudget.Runspace
-        [void]$Shell.AddScript($ReadBudget.ScriptText).AddArgument($Path).AddArgument([bool]$WithVersion).AddArgument([bool]$WithOwner)
+        [void]$Shell.AddScript($Script).AddArgument($Path).AddArgument([bool]$WithVersion).AddArgument([bool]$WithOwner)
         $Async = $Shell.BeginInvoke()
         $Started = $true
         if ($Async.AsyncWaitHandle.WaitOne($Wait))
         {
             $Finished = $true
             $Output = @($Shell.EndInvoke($Async))
-            if ($Output.Count -gt 0 -and $null -ne $Output[-1] -and $Output[-1].Status -eq 'OK') { $Result = $Output[-1] }
+            if ($Output.Count -gt 0 -and $null -ne $Output[-1] -and $Output[-1].Status -eq 'OK')
+            {
+                $Result = $Output[-1]
+                $ReadBudget.Cache[$CacheKey] = $Result
+            }
             return $Result
         }
 

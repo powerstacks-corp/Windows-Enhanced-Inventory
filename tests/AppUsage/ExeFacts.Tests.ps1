@@ -493,7 +493,9 @@ Describe 'Timed reads' {
         $budget.RemainingMs | Should -Be 120000
     }
 
-    It 'reads a user-writable file in a runspace, reuses the runspace, and verifies the build' {
+    It 'reads a user-writable file in a runspace, reuses the runspace for the next file, and verifies the build' {
+        $second = Join-Path (Split-Path $script:Path) 'second.exe'
+        New-TestPe $second $script:OldBuild 0x10
         $budget = New-AUReadBudget
         try
         {
@@ -502,13 +504,86 @@ Describe 'Timed reads' {
             $facts.Subsystem | Should -BeExactly 'GUI'
             $runspace = $budget.Runspace
             $runspace | Should -Not -BeNullOrEmpty
-            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            (Get-AUExeFacts $second (New-TestExeInfo 'second.exe' $script:OldBuild 0x10) @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
             [object]::ReferenceEquals($budget.Runspace, $runspace) | Should -BeTrue
             $budget.Reads | Should -Be 2
             $budget.RemainingMs | Should -BeLessThan 120000
         }
         finally { Close-AUReadBudget $budget }
         $budget.Runspace | Should -BeNullOrEmpty
+    }
+
+    It 'runs the read script once in a runspace, however many files are read there' {
+        # The real script, plus a count of how often the runspace ran it.
+        $counting = (Get-AUFileReadScript) + "`n" + '$global:AUTestScriptRuns = [int]$global:AUTestScriptRuns + 1'
+        Mock Get-AUFileReadScript { $counting }
+        $budget = New-AUReadBudget
+        try
+        {
+            foreach ($path in @($script:Path, $script:Notepad, $script:Where))
+            {
+                (Read-AUFile $path -WithVersion -ReadBudget $budget).Status | Should -BeExactly 'OK' -Because $path
+            }
+            $budget.Reads | Should -Be 3
+            $budget.Runspace.SessionStateProxy.GetVariable('AUTestScriptRuns') | Should -Be 1
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'reads a file once in a run, however many entries name it, and gives each the same result' {
+        $budget = New-AUReadBudget
+        try
+        {
+            $first = Read-AUFile $script:Path -ReadBudget $budget
+            $first.Status | Should -BeExactly 'OK'
+            $left = $budget.RemainingMs
+            # The same file, named in another casing by another entry.
+            $again = Read-AUFile $script:Path.ToUpperInvariant() -ReadBudget $budget
+            [object]::ReferenceEquals($again, $first) | Should -BeTrue
+            $budget.Reads | Should -Be 1
+            $budget.RemainingMs | Should -Be $left
+            # Both entries get the facts.
+            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            $budget.Reads | Should -Be 2
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'reads the file again when a read asks for more: the version info or the owner' {
+        $budget = New-AUReadBudget
+        try
+        {
+            (Read-AUFile $script:Notepad -ReadBudget $budget).Info | Should -BeNullOrEmpty
+            (Read-AUFile $script:Notepad -WithVersion -ReadBudget $budget).Info | Should -Not -BeNullOrEmpty
+            (Read-AUFile $script:Notepad -WithVersion -WithOwner -ReadBudget $budget).Owner | Should -Not -BeNullOrEmpty
+            $budget.Reads | Should -Be 3
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'still gives a kept read after the budget is spent, without reading' {
+        $budget = New-AUReadBudget
+        try
+        {
+            (Read-AUFile $script:Path -ReadBudget $budget).Status | Should -BeExactly 'OK'
+            $budget.RemainingMs = 0
+            (Read-AUFile $script:Path -ReadBudget $budget).Status | Should -BeExactly 'OK'
+            (Read-AUFile $script:Notepad -ReadBudget $budget).Status | Should -BeExactly 'Skipped'
+            $budget.Reads | Should -Be 1
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'does not keep a read of a file that is not there, or is not a PE image, any differently: Status OK, no fingerprint' {
+        $budget = New-AUReadBudget
+        try
+        {
+            $missing = Read-AUFile (Join-Path $TestDrive 'nothing\here.exe') -ReadBudget $budget
+            $missing.Status | Should -BeExactly 'OK'
+            $missing.Before | Should -BeNullOrEmpty
+        }
+        finally { Close-AUReadBudget $budget }
     }
 
     It 'gives up on a slow read after the per-file timeout: unverified, no evidence, logged, runspace let go' {
