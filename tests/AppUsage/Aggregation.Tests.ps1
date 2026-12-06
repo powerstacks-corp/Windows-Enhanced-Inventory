@@ -1025,6 +1025,20 @@ Describe 'Get-AUKnownExes (F23)' {
         @($script:KnownResult['contoso gamma']) | Should -Be @('gamma.exe')
     }
 
+    It 'gives the same results with the run''s app index, and builds none of its own' {
+        # The index Invoke-AUCollection builds once per run, with the component apps.
+        $index = New-AUAppIndex $script:KnownApps -ComponentApps @{}
+        Mock New-AUAppIndex { throw 'must not be called' }
+        $known = Get-AUKnownExes $script:KnownApps $script:MsiMap $script:KnownMappings @($script:GammaEntry) -AppIndex $index
+        @($known.Keys | Sort-Object) | Should -Be @($script:KnownResult.Keys | Sort-Object)
+        foreach ($name in @($known.Keys)) { @($known[$name] | Sort-Object) | Should -Be @($script:KnownResult[$name] | Sort-Object) }
+        $usage = Get-AUAppUsage -Entries @($script:GammaEntry) -InventoryApps @(ConvertTo-TestInventory $script:KnownApps) -KnownExesByApp $known -WatchingSince $script:Watching -ScopeRead (New-TestScopeRead) -Apps $script:KnownApps -CollectionOk $true -AppIndex $index
+        $usage['Contoso Delta'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        $usage['Contoso Gamma'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        Should -Invoke New-AUAppIndex -Times 0
+    }
+
     It 'leaves out an app with none of the three, so it is NoExeMapped' {
         $script:KnownResult.ContainsKey('Contoso Delta') | Should -BeFalse
         $result = Get-AUAppUsage -Entries @($script:GammaEntry) -InventoryApps @(ConvertTo-TestInventory $script:KnownApps) -KnownExesByApp $script:KnownResult -WatchingSince $script:Watching -ScopeRead (New-TestScopeRead) -Apps $script:KnownApps -CollectionOk $true

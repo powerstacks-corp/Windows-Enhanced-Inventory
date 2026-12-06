@@ -323,6 +323,21 @@ Describe 'Find-AUExePath' {
         (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:NewBuild 0x64) @{}).Path | Should -BeExactly $script:Sys32
     }
 
+    It 'lists the fixed drives once for a run, however many kernel paths and entries are probed' {
+        New-TestPe $script:Sys32 $script:NewBuild 0x64
+        New-TestPe $script:Wow64 $script:OldBuild 0x32
+        $budget = New-AUReadBudget
+        try
+        {
+            (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:OldBuild 0x32) @{} $budget).Path | Should -BeExactly $script:Wow64
+            (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:NewBuild 0x64) @{} $budget).Path | Should -BeExactly $script:Sys32
+            Should -Invoke Get-AUFixedDrives -Times 1 -Exactly
+            # Both entries name the same two files: each was read once.
+            $budget.Reads | Should -Be 2
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
     It 'returns $null when one kernel path verifies on two drives and another verifies once (D24)' {
         Mock Write-CMTraceLog { }
         $rootB = Join-Path (Get-AULongPath $TestDrive) 'VolB'
