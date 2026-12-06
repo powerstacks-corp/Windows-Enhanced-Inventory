@@ -5082,7 +5082,6 @@ function Merge-AUSrumRecords
     }
 
     $Entries = $Ledger.Entries
-    $Present = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $OpenFirstSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $Interactive = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $Earliest = $null
@@ -5120,14 +5119,8 @@ function Merge-AUSrumRecords
             $Entry = New-AULedgerEntry $UserSid $ExeInfo
             $Entries[$Key] = $Entry
         }
-        $Seen = $Present[$Key]
-        if ($null -eq $Seen)
-        {
-            $Seen = [Collections.Generic.HashSet[long]]::new()
-            $Present[$Key] = $Seen
-            if ($null -eq $Entry.FirstSeen) { [void]$OpenFirstSeen.Add($Key) }
-        }
-        [void]$Seen.Add($Number)
+        # An entry with no FirstSeen yet takes it from this merge's rows, the earliest of them.
+        if ($null -eq $Entry.FirstSeen) { [void]$OpenFirstSeen.Add($Key) }
         $Table = $Entry.Counted[$Epoch]
         if ($null -eq $Table)
         {
@@ -5179,23 +5172,25 @@ function Merge-AUSrumRecords
         return
     }
 
-    if ($null -ne $LowestAutoIncId -and ($null -eq $LowestId -or $LowestAutoIncId -lt $LowestId)) { $LowestId = [long]$LowestAutoIncId }
+    # $LowestId is the lowest ID SRUM still holds: every merged row has an ID, and the caller's
+    # value can only lower it. So no record merged above is below it, and the test below archives
+    # only records this read no longer has.
+    if ($null -ne $LowestAutoIncId -and $LowestAutoIncId -lt $LowestId) { $LowestId = [long]$LowestAutoIncId }
     $Archived = 0
     foreach ($Key in @($Entries.Keys))
     {
         $Entry = $Entries[$Key]
         if (-not $NoArchive)
         {
-            $Seen = $Present[$Key]
             foreach ($CountedEpoch in @($Entry.Counted.Keys))
             {
                 $Table = $Entry.Counted[$CountedEpoch]
                 $ThisEpoch = [string]::Equals($CountedEpoch, $Epoch, [StringComparison]::OrdinalIgnoreCase)
                 foreach ($Id in @($Table.Keys))
                 {
-                    if ($null -ne $Seen -and $ThisEpoch -and $Seen.Contains($Id)) { continue }
-                    # This epoch: only a key below the lowest ID SRUM still holds has aged out.
-                    if ($ThisEpoch -and ($null -eq $LowestId -or $Id -ge $LowestId)) { continue }
+                    # An earlier epoch's records are gone from SRUM. Of this epoch's, only a record
+                    # below the lowest ID SRUM still holds has aged out.
+                    if ($ThisEpoch -and $Id -ge $LowestId) { continue }
                     $Entry.ArchivedFocus = [double]$Entry.ArchivedFocus + $Table[$Id]
                     [void]$Table.Remove($Id)
                     $Archived++
