@@ -549,19 +549,125 @@ Describe 'Write-AULedger and Read-AULedger' {
         $E.ArchivedInput | Should -Be 6
     }
 
-    It 'moves a ledger of the earlier schema (version 1) aside, bytes intact, and starts over with LedgerReset' {
-        $Old = '{"SchemaVersion":1,"WatchingSince":"2026-11-01T00:00:00.0000000Z","Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"!!acrord32.exe!2025/01/01:10:00:00!1a2b!","ExeName":"acrord32.exe","FirstSeen":"2026-11-10T09:00:00.0000000Z","Counted":[{"K":"E1|1","F":10.0,"I":0.0,"T":"2026-11-10T09:00:00.0000000Z"}],"ArchivedFocus":0.0,"ArchivedInput":0.0,"LastFocusOrInputTime":null,"LastInteractiveRunTime":null,"LastRanTime":"2026-11-10T09:00:00.0000000Z","Facts":null,"FactsVerified":false,"StoredTarget":null}]}'
-        [IO.File]::WriteAllText($script:Path, $Old)
-        $L = Read-AULedger -Path $script:Path
-        @($L.Status) | Should -Contain 'LedgerReset'
-        $L.Entries.Count | Should -Be 0
-        $L.WatchingSince | Should -BeNullOrEmpty
-        $L.Writable | Should -BeTrue
-        Test-Path $script:Path | Should -BeFalse
-        $Base = [IO.Path]::GetFileNameWithoutExtension($script:Path)
-        $Aside = @(Get-ChildItem -Path $TestDrive -Filter "$Base.corrupt-*.json")
-        $Aside.Count | Should -Be 1
-        [IO.File]::ReadAllText($Aside[0].FullName) | Should -Be $Old
+    Context 'A ledger of schema version 1 is carried over' {
+        BeforeAll {
+            # What a version 1 build wrote: Counted as { K, F, I, T }, K being <epoch>|<AutoIncId>.
+            function New-TestV1Ledger([string]$Counted, [string]$Archived = '"ArchivedFocus":7.0,"ArchivedInput":2.0')
+            {
+                return '{"SchemaVersion":1,"WatchingSince":"2026-11-01T00:00:00.0000000Z","Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"!!acrord32.exe!2025/01/01:10:00:00!1a2b!","ExeName":"acrord32.exe","FirstSeen":"2026-11-10T09:00:00.0000000Z","Counted":[' + $Counted + '],' + $Archived + ',"LastFocusOrInputTime":"2026-11-10T11:00:00.0000000Z","LastInteractiveRunTime":"2026-11-10T12:00:00.0000000Z","LastRanTime":"2026-11-10T13:00:00.0000000Z","Facts":null,"FactsVerified":false,"StoredTarget":null}]}'
+            }
+            $script:V1Counted = '{"K":"E1|5","F":4.0,"I":0.0,"T":"2026-11-10T10:00:00.0000000Z"},{"K":"E1|1","F":10.0,"I":6.0,"T":"2026-11-10T09:00:00.0000000Z"},{"K":"E0|9","F":3.0,"I":1.0,"T":"2026-11-09T09:00:00.0000000Z"}'
+        }
+
+        It 'reads its counted records, with their input seconds, and its archived totals, with no LedgerReset' {
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger $script:V1Counted))
+            $L = Read-AULedger -Path $script:Path
+            @($L.Status).Count | Should -Be 0
+            $L.Writable | Should -BeTrue
+            $L.WatchingSince | Should -Be ([DateTime]::SpecifyKind([DateTime]'2026-11-01T00:00:00', [DateTimeKind]::Utc))
+            $L.Entries.Count | Should -Be 1
+            $E = Get-TestEntry $L $script:Local $script:Acro1
+            Get-TestCounted $E | Should -Be 'E0|9=3 E1|1=10 E1|5=4'
+            Get-TestCountedInput $E | Should -Be 'E0|9=1 E1|1=6 E1|5=0'
+            $E.ArchivedFocus | Should -Be 7
+            $E.ArchivedInput | Should -Be 2
+            $E.FocusTotal | Should -Be 24
+            $E.FirstSeen | Should -Be $script:T0
+            $E.LastFocusOrInputTime | Should -Be $script:T0.AddHours(2)
+            $E.LastInteractiveRunTime | Should -Be $script:T0.AddHours(3)
+            $E.LastRanTime | Should -Be $script:T0.AddHours(4)
+        }
+
+        It 'leaves the version 1 file in place until the ledger is written, and moves nothing aside' {
+            $Old = New-TestV1Ledger $script:V1Counted
+            [IO.File]::WriteAllText($script:Path, $Old)
+            $null = Read-AULedger -Path $script:Path
+            [IO.File]::ReadAllText($script:Path) | Should -Be $Old
+            $Base = [IO.Path]::GetFileNameWithoutExtension($script:Path)
+            @(Get-ChildItem -Path $TestDrive -Filter "$Base.corrupt-*.json").Count | Should -Be 0
+        }
+
+        It 'is written back in this schema, the same file a build of this schema writes for the same history' {
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger $script:V1Counted))
+            $L = Read-AULedger -Path $script:Path
+            Write-AULedger -Ledger $L -Path $script:Path
+            $Text = [IO.File]::ReadAllText($script:Path)
+            $Text | Should -Match '^\{"SchemaVersion":3,'
+            $Text | Should -Match ([regex]::Escape('"Counted":[{"Epoch":"E0","Ids":[9],"Focus":[3],"Input":[1]},{"Epoch":"E1","Ids":[1,5],"Focus":[10,4],"Input":[6,0]}],"ArchivedFocus":7,"ArchivedInput":2,'))
+            $R = Read-AULedger -Path $script:Path
+            @($R.Status).Count | Should -Be 0
+            $E = Get-TestEntry $R $script:Local $script:Acro1
+            Get-TestCounted $E | Should -Be 'E0|9=3 E1|1=10 E1|5=4'
+            Get-TestCountedInput $E | Should -Be 'E0|9=1 E1|1=6 E1|5=0'
+        }
+
+        It 'counts a carried record once when SRUM returns it again, and archives it when it ages out' {
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger $script:V1Counted))
+            $L = Read-AULedger -Path $script:Path
+            # Record 5 is read again with new values; record 1 is below the lowest ID, and epoch E0 is earlier.
+            Invoke-Merge $L @((New-Row $script:Local $script:Acro1 5 1 4 3), (New-Row $script:Local $script:Acro1 6 2 8 5))
+            $E = Get-TestEntry $L $script:Local $script:Acro1
+            Get-TestCounted $E | Should -Be 'E1|5=4 E1|6=8'
+            Get-TestCountedInput $E | Should -Be 'E1|5=3 E1|6=5'
+            $E.ArchivedFocus | Should -Be 20
+            $E.ArchivedInput | Should -Be 9
+            $E.FocusTotal | Should -Be 32
+            $L.WatchingSince | Should -Be ([DateTime]::SpecifyKind([DateTime]'2026-11-01T00:00:00', [DateTimeKind]::Utc))
+            $E.FirstSeen | Should -Be $script:T0
+        }
+
+        It 'keeps the focus and input of a record whose ID is not a whole number in the archived totals' {
+            # Version 1 took any ID text. This schema tracks whole numbers only, and skips such a SRUM row.
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger '{"K":"E1|1","F":10.0,"I":6.0,"T":null},{"K":"E1|x7","F":5.0,"I":4.0,"T":null},{"K":"lone","F":2.0,"I":1.0,"T":null}'))
+            $L = Read-AULedger -Path $script:Path
+            @($L.Status).Count | Should -Be 0
+            $E = Get-TestEntry $L $script:Local $script:Acro1
+            Get-TestCounted $E | Should -Be 'E1|1=10'
+            Get-TestCountedInput $E | Should -Be 'E1|1=6'
+            $E.ArchivedFocus | Should -Be 14
+            $E.ArchivedInput | Should -Be 7
+            $E.FocusTotal | Should -Be 24
+        }
+
+        It 'reads an entry with nothing counted' {
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger ''))
+            $L = Read-AULedger -Path $script:Path
+            @($L.Status).Count | Should -Be 0
+            $E = Get-TestEntry $L $script:Local $script:Acro1
+            $E.Counted.Count | Should -Be 0
+            $E.CountedInput.Count | Should -Be 0
+            $E.FocusTotal | Should -Be 7
+        }
+
+        It 'logs that the history was carried over, once, without the file''s text' {
+            [IO.File]::WriteAllText($script:Path, (New-TestV1Ledger $script:V1Counted))
+            $script:Lines = [Collections.Generic.List[string]]::new()
+            function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) }
+            Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+            $null = Read-AULedger -Path $script:Path
+            $Hits = @($script:Lines | Where-Object { $_ -match 'schema version 1' })
+            $Hits.Count | Should -Be 1
+            $Hits[0] | Should -Match 'carried'
+            $Hits[0] | Should -Not -Match 'acrord32'
+        }
+
+        It 'treats a version 1 ledger that is not well formed as unreadable, and moves it aside intact: <Case>' -ForEach @(
+            @{ Case = 'a counted record with no key'; Counted = '{"K":" ","F":1.0,"I":0.0,"T":null}' }
+            @{ Case = 'the same record twice'; Counted = '{"K":"E1|1","F":1.0,"I":0.0,"T":null},{"K":"e1|1","F":1.0,"I":0.0,"T":null}' }
+            @{ Case = 'focus that is not a number'; Counted = '{"K":"E1|1","F":"x","I":0.0,"T":null}' }
+            @{ Case = 'input that is not a number'; Counted = '{"K":"E1|1","F":1.0,"I":"x","T":null}' }
+        ) {
+            $Old = New-TestV1Ledger $Counted
+            [IO.File]::WriteAllText($script:Path, $Old)
+            $L = Read-AULedger -Path $script:Path
+            @($L.Status) | Should -Contain 'LedgerReset'
+            $L.Entries.Count | Should -Be 0
+            Test-Path $script:Path | Should -BeFalse
+            $Base = [IO.Path]::GetFileNameWithoutExtension($script:Path)
+            $Aside = @(Get-ChildItem -Path $TestDrive -Filter "$Base.corrupt-*.json")
+            $Aside.Count | Should -Be 1
+            [IO.File]::ReadAllText($Aside[0].FullName) | Should -Be $Old
+        }
     }
 
     It 'moves a ledger of schema version 2, which kept no input seconds, aside and starts over with LedgerReset' {

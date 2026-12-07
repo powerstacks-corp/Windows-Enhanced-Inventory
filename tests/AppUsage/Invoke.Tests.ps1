@@ -850,6 +850,20 @@ Describe 'Invoke-AppUsage results' {
         Get-TestTokens $Result | Should -Contain 'LedgerReset'
     }
 
+    It 'carries a schema version 1 ledger over: no LedgerReset, the same WatchingSince, and the file rewritten in this schema' {
+        [IO.File]::WriteAllText($script:LedgerPath, '{"SchemaVersion":1,"WatchingSince":"2026-10-01T00:00:00.0000000Z","Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"!!oldtool.exe!2025/01/01:10:00:00!1a2b!","ExeName":"oldtool.exe","FirstSeen":"2026-10-02T09:00:00.0000000Z","Counted":[{"K":"OLDEPOCH|1","F":10.0,"I":6.0,"T":"2026-10-02T09:00:00.0000000Z"}],"ArchivedFocus":7.0,"ArchivedInput":2.0,"LastFocusOrInputTime":null,"LastInteractiveRunTime":null,"LastRanTime":"2026-10-02T09:00:00.0000000Z","Facts":null,"FactsVerified":false,"StoredTarget":null}]}')
+        # Files other tests' unreadable ledgers left in the folder don't count.
+        $AsideBefore = @(Get-ChildItem -Path (Split-Path -Parent $script:LedgerPath) -Filter '*.corrupt-*.json').Count
+        $Result = Invoke-AppUsage -RunId $script:Run
+        Get-TestTokens $Result | Should -Not -Contain 'LedgerReset'
+        $Result.DeviceColumns['WatchingSince_t'] | Should -BeExactly '2026-10-01T00:00:00.0000000Z'
+        $Text = [IO.File]::ReadAllText($script:LedgerPath)
+        $Text | Should -Match '^\{"SchemaVersion":3,'
+        # The old record's epoch is gone from SRUM, so it's archived: 7 + 10 focus seconds and 2 + 6 input seconds.
+        $Text | Should -Match ([regex]::Escape('"ExeName":"oldtool.exe","FirstSeen":"2026-10-02T09:00:00.0000000Z","Counted":[],"ArchivedFocus":17,"ArchivedInput":8,'))
+        @(Get-ChildItem -Path (Split-Path -Parent $script:LedgerPath) -Filter '*.corrupt-*.json').Count | Should -Be $AsideBefore
+    }
+
     It 'folds the ledger before writing it, and reports LedgerWriteFailed without losing the results' {
         $script:Order = New-Object 'System.Collections.Generic.List[string]'
         Mock Invoke-AULedgerFold { $script:Order.Add('Fold') }

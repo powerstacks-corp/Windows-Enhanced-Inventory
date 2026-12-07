@@ -4743,6 +4743,68 @@ function ConvertFrom-AULedgerRecord
     return $Entry
 }#endfunction
 
+function ConvertFrom-AULedgerRecordV1
+{
+    <#
+.SYNOPSIS
+    Returns a schema version 1 ledger record in this schema's shape, so its history is carried over.
+.DESCRIPTION
+    Version 1 kept Counted as an array of { K, F, I, T }, where K is <epoch>|<AutoIncId>. Each
+    record goes into its epoch's group with its focus and input seconds; its end time (T) isn't
+    kept in this schema. Version 1 took any ID text, and this schema tracks whole numbers only (a
+    SRUM row with any other ID is skipped), so a record whose key isn't <epoch>|<whole number> can
+    never be read again: its focus and input go into the archived totals, and the entry's total is
+    unchanged. Every other field is passed on as it is, for ConvertFrom-AULedgerRecord to check.
+    Throws when a counted record has no key, or its focus or input isn't a number; a record that
+    appears twice is caught by ConvertFrom-AULedgerRecord.
+.PARAMETER Record
+    One element of a version 1 file's Entries array.
+#>
+    param (
+        [object]$Record
+    )
+
+    if ($null -eq $Record -or $Record -isnot [pscustomobject]) { throw 'A ledger entry is not an object.' }
+    $Invariant = [Globalization.CultureInfo]::InvariantCulture
+    $Groups = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ArchivedFocus = [double]$Record.ArchivedFocus
+    $ArchivedInput = [double]$Record.ArchivedInput
+    foreach ($Item in @($Record.Counted))
+    {
+        if ($null -eq $Item) { continue }
+        $Key = ([string]$Item.K).Trim()
+        if (-not $Key) { throw 'A counted record has no key.' }
+        $Focus = [double]$Item.F
+        $InputSeconds = [double]$Item.I
+        $Cut = $Key.LastIndexOf('|')
+        $Epoch = ''
+        if ($Cut -gt 0) { $Epoch = $Key.Substring(0, $Cut).Trim() }
+        $Id = [long]0
+        if (-not $Epoch -or -not [long]::TryParse($Key.Substring($Cut + 1), [Globalization.NumberStyles]::Integer, $Invariant, [ref]$Id))
+        {
+            $ArchivedFocus += $Focus
+            $ArchivedInput += $InputSeconds
+            continue
+        }
+        $Group = $null
+        if (-not $Groups.TryGetValue($Epoch, [ref]$Group))
+        {
+            $Group = @{ Epoch = $Epoch; Ids = [Collections.Generic.List[object]]::new(); Focus = [Collections.Generic.List[object]]::new(); Input = [Collections.Generic.List[object]]::new() }
+            $Groups[$Epoch] = $Group
+        }
+        $Group.Ids.Add($Id)
+        $Group.Focus.Add($Focus)
+        $Group.Input.Add($InputSeconds)
+    }
+
+    $Result = [ordered]@{}
+    foreach ($Property in $Record.PSObject.Properties) { $Result[$Property.Name] = $Property.Value }
+    $Result['Counted'] = @(foreach ($Group in $Groups.Values) { [pscustomobject]@{ Epoch = $Group.Epoch; Ids = $Group.Ids.ToArray(); Focus = $Group.Focus.ToArray(); Input = $Group.Input.ToArray() } })
+    $Result['ArchivedFocus'] = $ArchivedFocus
+    $Result['ArchivedInput'] = $ArchivedInput
+    return [pscustomobject]$Result
+}#endfunction
+
 function ConvertTo-AULedgerRecord
 {
     <#
@@ -4909,8 +4971,11 @@ function Read-AULedger
 .SYNOPSIS
     Reads the ledger file into Entries (keyed UserSid|ExeInfo, ignoring case), WatchingSince, and Status.
 .DESCRIPTION
-    A missing file gives an empty ledger. A file that can't be read or parsed, or isn't a ledger of
-    this schema, is moved aside (Move-AUUnreadableLedger) and never overwritten; the ledger starts
+    A missing file gives an empty ledger. A ledger of schema version 1 is read too
+    (ConvertFrom-AULedgerRecordV1): its history is carried over with no status token, and the file
+    stays as it is until Write-AULedger replaces it at the end of the run. A file that can't be read
+    or parsed, or isn't a ledger of this schema or of version 1, is moved aside
+    (Move-AUUnreadableLedger) and never overwritten; the ledger starts
     empty, so it's rebuilt from SRUM, and Status holds LedgerReset. If the file can't be moved aside,
     Writable is false and Write-AULedger leaves it alone. The log line names only the reason, the
     exception type, and counts, never the file's text (D18). Dates come back as Utc dates. Never throws.
@@ -4939,7 +5004,11 @@ function Read-AULedger
         $Reason = "it isn't a ledger"
         if ($null -eq $Data -or $Data -isnot [pscustomobject] -or $null -eq $Data.PSObject.Properties['Entries']) { throw 'The file is not a ledger.' }
         $Reason = "its schema version isn't $($script:AULedgerSchemaVersion)"
-        if ($Data.SchemaVersion -ne $script:AULedgerSchemaVersion) { throw 'The ledger schema version is different.' }
+        # Version 1 is the one earlier schema that devices in use have. Version 2 kept no input
+        # seconds and ran on one test device only, so it isn't read.
+        $Version = $Data.SchemaVersion
+        $FromVersion1 = (($Version -is [int] -or $Version -is [long]) -and $Version -eq 1)
+        if (-not $FromVersion1 -and $Version -ne $script:AULedgerSchemaVersion) { throw 'The ledger schema version is different.' }
         $Reason = "its WatchingSince date isn't valid"
         $Ledger.WatchingSince = ConvertFrom-AULedgerDate $Data.WatchingSince
         $Records = @($Data.Entries)
@@ -4949,12 +5018,14 @@ function Read-AULedger
             $Number++
             if ($null -eq $Record) { continue }
             $Reason = "entry $Number of $Total isn't valid"
+            if ($FromVersion1) { $Record = ConvertFrom-AULedgerRecordV1 $Record }
             $Entry = ConvertFrom-AULedgerRecord $Record
             $Key = "$($Entry.UserSid)|$($Entry.ExeInfo)"
             $Reason = "entry $Number of $Total repeats an earlier one"
             if ($Ledger.Entries.ContainsKey($Key)) { throw 'A ledger entry appears twice.' }
             $Ledger.Entries[$Key] = $Entry
         }
+        if ($FromVersion1) { Write-AULog "the ledger $Path is schema version 1; the history of its $($Ledger.Entries.Count) entries is carried into schema version $($script:AULedgerSchemaVersion), which replaces the file when the ledger is written." }
         return $Ledger
     }
     catch
