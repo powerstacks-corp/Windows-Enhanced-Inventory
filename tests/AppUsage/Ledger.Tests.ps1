@@ -100,13 +100,67 @@ Describe 'Merge-AUSrumRecords' {
         $E.Counted['E1'][7] | Should -Be 10
     }
 
-    It 'keeps no input seconds, for a record or for an entry' {
+    It 'starts an entry with no counted input seconds and no archived input' {
+        $E = New-AULedgerEntry $script:Local $script:Acro1
+        $E.CountedInput.Count | Should -Be 0
+        $E.ArchivedInput | Should -BeOfType [double]
+        $E.ArchivedInput | Should -Be 0
+    }
+
+    It 'keeps each counted record''s input seconds beside its focus seconds, in a table for the same epoch' {
         $L = New-EmptyLedger
         Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10 3), (New-Row $script:Local $script:Acro1 2 1 20 4))
-        Invoke-Merge $L @(New-Row $script:Local $script:Acro1 2 1 20 4)
         $E = Get-TestEntry $L $script:Local $script:Acro1
-        $E.ArchivedFocus | Should -Be 10
-        $E.PSObject.Properties['ArchivedInput'] | Should -BeNullOrEmpty
+        @($E.CountedInput.Keys) | Should -Be @('E1')
+        $E.CountedInput['E1'][1] | Should -BeOfType [double]
+        Get-TestCountedInput $E | Should -Be 'E1|1=3 E1|2=4'
+        Get-TestCounted $E | Should -Be 'E1|1=10 E1|2=20'
+        $E.ArchivedInput | Should -Be 0
+    }
+
+    It 'replaces a record''s input seconds when the record is read again, and counts it once' {
+        $L = New-EmptyLedger
+        Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 0 10 3)
+        Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 0 10 7)
+        $E = Get-TestEntry $L $script:Local $script:Acro1
+        Get-TestCountedInput $E | Should -Be 'E1|1=7'
+        $E.ArchivedInput | Should -Be 0
+    }
+
+    It 'keeps 0 input seconds for a record whose input is negative, missing, or not a number' {
+        $L = New-EmptyLedger
+        $Rows = @((New-Row $script:Local $script:Acro1 1 0 10 -5), (New-Row $script:Local $script:Acro1 2 1 10 0), (New-Row $script:Local $script:Acro1 3 2 10 0))
+        $Rows[1].InputSeconds = $null
+        $Rows[2].InputSeconds = 'x'
+        Invoke-Merge $L $Rows
+        Get-TestCountedInput (Get-TestEntry $L $script:Local $script:Acro1) | Should -Be 'E1|1=0 E1|2=0 E1|3=0'
+    }
+
+    It 'moves the input seconds of an aged-out record into ArchivedInput, and drops the epoch''s table with its last record' {
+        $L = New-EmptyLedger
+        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10 3), (New-Row $script:Local $script:Acro1 2 1 20 4), (New-Row $script:Local $script:Keeper 3 0 1 9))
+        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 2 1 20 4), (New-Row $script:Local $script:Keeper 3 0 1 9))
+        $E = Get-TestEntry $L $script:Local $script:Acro1
+        $E.ArchivedInput | Should -Be 3
+        Get-TestCountedInput $E | Should -Be 'E1|2=4'
+        Invoke-AgeOut $L
+        $E.ArchivedInput | Should -Be 7
+        $E.CountedInput.Count | Should -Be 0
+        $E.Counted.Count | Should -Be 0
+        (Get-TestEntry $L $script:Local $script:Keeper).ArchivedInput | Should -Be 9
+    }
+
+    It 'moves an earlier epoch''s input seconds into ArchivedInput, and keeps them with -NoArchive' {
+        $L = New-EmptyLedger
+        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10 3), (New-Row $script:Local $script:Acro1 2 1 20 4)) -Epoch 'E1'
+        Merge-AUSrumRecords -Ledger $L -Rows @(New-Row $script:Local $script:Acro1 1 30 4 6) -Epoch 'E2' -UserTypes $script:UserTypes -MinFocusSeconds 1 -NoArchive
+        $E = Get-TestEntry $L $script:Local $script:Acro1
+        Get-TestCountedInput $E | Should -Be 'E1|1=3 E1|2=4 E2|1=6'
+        $E.ArchivedInput | Should -Be 0
+        Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 30 4 6) -Epoch 'E2'
+        Get-TestCountedInput $E | Should -Be 'E2|1=6'
+        $E.ArchivedInput | Should -Be 7
+        $E.ArchivedFocus | Should -Be 30
     }
 
     It 'credits a record that has input seconds and no focus (D32)' {
@@ -177,7 +231,9 @@ Describe 'Merge-AUSrumRecords' {
         Invoke-Merge $L @(New-Row $script:Local $script:Acro1 2 1 20 4)
         $E = Get-TestEntry $L $script:Local $script:Acro1
         $E.ArchivedFocus | Should -Be 10
+        $E.ArchivedInput | Should -Be 3
         Get-TestCounted $E | Should -Be 'E1|2=20'
+        Get-TestCountedInput $E | Should -Be 'E1|2=4'
         $E.FocusTotal | Should -Be 30
     }
 
@@ -363,6 +419,7 @@ Describe 'Write-AULedger and Read-AULedger' {
 
         Get-TestCounted $A | Should -Be 'E1|11=12.5 E1|12=7'
         $A.ArchivedFocus | Should -Be 40
+        $A.ArchivedInput | Should -Be 5
         $A.LastFocusOrInputTime | Should -Not -BeNullOrEmpty
         $A.LastInteractiveRunTime | Should -Not -BeNullOrEmpty
 
@@ -377,7 +434,7 @@ Describe 'Write-AULedger and Read-AULedger' {
         {
             $Copy = Get-TestEntry $R $Original.UserSid $Original.ExeInfo
             $Copy | Should -Not -BeNullOrEmpty
-            foreach ($Name in @('UserSid', 'ExeInfo', 'ExeName', 'ArchivedFocus', 'FactsVerified', 'FocusTotal'))
+            foreach ($Name in @('UserSid', 'ExeInfo', 'ExeName', 'ArchivedFocus', 'ArchivedInput', 'FactsVerified', 'FocusTotal'))
             {
                 $Copy.$Name | Should -Be $Original.$Name -Because $Name
             }
@@ -390,6 +447,7 @@ Describe 'Write-AULedger and Read-AULedger' {
             }
             Get-TestCounted $Copy | Should -Not -BeNullOrEmpty
             Get-TestCounted $Copy | Should -Be (Get-TestCounted $Original)
+            Get-TestCountedInput $Copy | Should -Be (Get-TestCountedInput $Original)
         }
 
         $CopyA = Get-TestEntry $R $script:Local $script:Acro1
@@ -430,7 +488,7 @@ Describe 'Write-AULedger and Read-AULedger' {
         (Get-TestEntry $R $script:Local $script:Acro1).ExeName | Should -BeExactly 'stored-name.exe'
     }
 
-    It 'writes UTF-8 JSON without a BOM: schema version 2, Entries as an array, one Counted group for the epoch, and absent dates as null' {
+    It 'writes UTF-8 JSON without a BOM: schema version 3, Entries as an array, one Counted group for the epoch, and absent dates as null' {
         $L = New-EmptyLedger
         Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 0 10)
         (Get-TestEntry $L $script:Local $script:Acro1).LastFocusOrInputTime | Should -Not -BeNullOrEmpty
@@ -439,16 +497,16 @@ Describe 'Write-AULedger and Read-AULedger' {
         $Bytes = [IO.File]::ReadAllBytes($script:Path)
         $Bytes[0] | Should -Be ([byte][char]'{')
         $Text = [IO.File]::ReadAllText($script:Path)
-        $Text | Should -Match '^\{"SchemaVersion":2,'
+        $Text | Should -Match '^\{"SchemaVersion":3,'
         $Text | Should -Match '"Entries":\['
-        # The epoch once, then its AutoIncIds and their focus seconds as two arrays, each an array even
-        # with one record. The second merge's lowest ID is 2, so record 1 is archived by now.
-        $Text | Should -Match ([regex]::Escape('"Counted":[{"Epoch":"E1","Ids":[2],"Focus":[0]}]'))
-        $Text | Should -Match ([regex]::Escape('"Counted":[],"ArchivedFocus":10,'))
+        # The epoch once, then its AutoIncIds, their focus seconds, and their input seconds as three
+        # arrays, each an array even with one record. The second merge's lowest ID is 2, so record 1 is
+        # archived by now.
+        $Text | Should -Match ([regex]::Escape('"Counted":[{"Epoch":"E1","Ids":[2],"Focus":[0],"Input":[0]}]'))
+        $Text | Should -Match ([regex]::Escape('"Counted":[],"ArchivedFocus":10,"ArchivedInput":0,'))
         $Text | Should -Match '"LastFocusOrInputTime":null'
         $Text | Should -Not -Match '"LastFocusOrInputTime":""'
         $Text | Should -Match ([regex]::Escape('"FirstSeen":"2026-11-10T09:00:00.0000000Z"'))
-        $Text | Should -Not -Match '"ArchivedInput"'
         Test-Path "$($script:Path).tmp" | Should -BeFalse
     }
 
@@ -463,28 +521,32 @@ Describe 'Write-AULedger and Read-AULedger' {
 
     It 'writes one Counted group per epoch, in epoch order and ID order, and reads them back' {
         $L = New-EmptyLedger
-        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 20 0 10), (New-Row $script:Local $script:Acro1 3 1 0)) -Epoch 'E2'
-        Merge-AUSrumRecords -Ledger $L -Rows @(New-Row $script:Local $script:Acro1 7 2 4.5) -Epoch 'E1' -UserTypes $script:UserTypes -MinFocusSeconds 1 -NoArchive
+        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 20 0 10 2), (New-Row $script:Local $script:Acro1 3 1 0 9)) -Epoch 'E2'
+        Merge-AUSrumRecords -Ledger $L -Rows @(New-Row $script:Local $script:Acro1 7 2 4.5 1.5) -Epoch 'E1' -UserTypes $script:UserTypes -MinFocusSeconds 1 -NoArchive
         Write-AULedger -Ledger $L -Path $script:Path
-        [IO.File]::ReadAllText($script:Path) | Should -Match ([regex]::Escape('"Counted":[{"Epoch":"E1","Ids":[7],"Focus":[4.5]},{"Epoch":"E2","Ids":[3,20],"Focus":[0,10]}]'))
+        # ID 20 was merged before ID 3: each input value stays with its ID when the IDs are put in order.
+        [IO.File]::ReadAllText($script:Path) | Should -Match ([regex]::Escape('"Counted":[{"Epoch":"E1","Ids":[7],"Focus":[4.5],"Input":[1.5]},{"Epoch":"E2","Ids":[3,20],"Focus":[0,10],"Input":[9,2]}]'))
         $R = Read-AULedger -Path $script:Path
         @($R.Status).Count | Should -Be 0
         $E = Get-TestEntry $R $script:Local $script:Acro1
         Get-TestCounted $E | Should -Be 'E1|7=4.5 E2|3=0 E2|20=10'
+        Get-TestCountedInput $E | Should -Be 'E1|7=1.5 E2|3=9 E2|20=2'
         $E.FocusTotal | Should -Be 14.5
     }
 
     It 'writes an entry with nothing counted as an empty Counted array, and reads it back with its archived focus' {
         $L = New-EmptyLedger
-        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10), (New-Row $script:Local $script:Keeper 2 0 1))
+        Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10 6), (New-Row $script:Local $script:Keeper 2 0 1))
         Invoke-AgeOut $L
         Write-AULedger -Ledger $L -Path $script:Path
-        [IO.File]::ReadAllText($script:Path) | Should -Match ([regex]::Escape('"ExeName":"acrord32.exe","FirstSeen":"2026-11-10T09:00:00.0000000Z","Counted":[],"ArchivedFocus":10'))
+        [IO.File]::ReadAllText($script:Path) | Should -Match ([regex]::Escape('"ExeName":"acrord32.exe","FirstSeen":"2026-11-10T09:00:00.0000000Z","Counted":[],"ArchivedFocus":10,"ArchivedInput":6,'))
         $R = Read-AULedger -Path $script:Path
         @($R.Status).Count | Should -Be 0
         $E = Get-TestEntry $R $script:Local $script:Acro1
         $E.Counted.Count | Should -Be 0
+        $E.CountedInput.Count | Should -Be 0
         $E.FocusTotal | Should -Be 10
+        $E.ArchivedInput | Should -Be 6
     }
 
     It 'moves a ledger of the earlier schema (version 1) aside, bytes intact, and starts over with LedgerReset' {
@@ -502,13 +564,30 @@ Describe 'Write-AULedger and Read-AULedger' {
         [IO.File]::ReadAllText($Aside[0].FullName) | Should -Be $Old
     }
 
+    It 'moves a ledger of schema version 2, which kept no input seconds, aside and starts over with LedgerReset' {
+        $Old = '{"SchemaVersion":2,"WatchingSince":"2026-11-01T00:00:00.0000000Z","Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"!!acrord32.exe!2025/01/01:10:00:00!1a2b!","ExeName":"acrord32.exe","FirstSeen":"2026-11-10T09:00:00.0000000Z","Counted":[{"Epoch":"E1","Ids":[1],"Focus":[10]}],"ArchivedFocus":0,"LastFocusOrInputTime":null,"LastInteractiveRunTime":null,"LastRanTime":"2026-11-10T09:00:00.0000000Z","Facts":null,"FactsVerified":false,"StoredTarget":null}]}'
+        [IO.File]::WriteAllText($script:Path, $Old)
+        $L = Read-AULedger -Path $script:Path
+        @($L.Status) | Should -Contain 'LedgerReset'
+        $L.Entries.Count | Should -Be 0
+        $L.Writable | Should -BeTrue
+        Test-Path $script:Path | Should -BeFalse
+        $Base = [IO.Path]::GetFileNameWithoutExtension($script:Path)
+        $Aside = @(Get-ChildItem -Path $TestDrive -Filter "$Base.corrupt-*.json")
+        $Aside.Count | Should -Be 1
+        [IO.File]::ReadAllText($Aside[0].FullName) | Should -Be $Old
+    }
+
     It 'treats a Counted group that is not well formed as unreadable: <Case>' -ForEach @(
         @{ Case = 'more IDs than focus values'; From = '"Ids":[1,2],"Focus":[10,20]'; To = '"Ids":[1,2],"Focus":[10]' }
         @{ Case = 'an ID that appears twice'; From = '"Ids":[1,2]'; To = '"Ids":[1,1]' }
         @{ Case = 'an ID that is not a whole number'; From = '"Ids":[1,2]'; To = '"Ids":[1,2.5]' }
         @{ Case = 'an ID that is text'; From = '"Ids":[1,2]'; To = '"Ids":[1,"2"]' }
         @{ Case = 'no epoch'; From = '"Epoch":"E1"'; To = '"Epoch":" "' }
-        @{ Case = 'the same epoch twice'; From = '{"Epoch":"E1","Ids":[1,2],"Focus":[10,20]}'; To = '{"Epoch":"E1","Ids":[1],"Focus":[10]},{"Epoch":"e1","Ids":[2],"Focus":[20]}' }
+        @{ Case = 'the same epoch twice'; From = '{"Epoch":"E1","Ids":[1,2],"Focus":[10,20],"Input":[0,0]}'; To = '{"Epoch":"E1","Ids":[1],"Focus":[10],"Input":[0]},{"Epoch":"e1","Ids":[2],"Focus":[20],"Input":[0]}' }
+        @{ Case = 'more IDs than input values'; From = '"Input":[0,0]'; To = '"Input":[0]' }
+        @{ Case = 'no input values'; From = ',"Input":[0,0]'; To = '' }
+        @{ Case = 'an input value that is not a number'; From = '"Input":[0,0]'; To = '"Input":[0,"x"]' }
     ) {
         $L = New-EmptyLedger
         Invoke-Merge $L @((New-Row $script:Local $script:Acro1 1 0 10), (New-Row $script:Local $script:Acro1 2 1 20))
@@ -532,7 +611,7 @@ Describe 'Write-AULedger and Read-AULedger' {
     }
 
     It 'moves a corrupt file aside with its bytes intact and reports LedgerReset' {
-        $Bytes = [Text.Encoding]::UTF8.GetBytes('{"SchemaVersion":2,"Entries":[{"UserSid":')
+        $Bytes = [Text.Encoding]::UTF8.GetBytes('{"SchemaVersion":3,"Entries":[{"UserSid":')
         [IO.File]::WriteAllBytes($script:Path, $Bytes)
         $L = Read-AULedger -Path $script:Path
         $L.Entries.Count | Should -Be 0
@@ -577,7 +656,7 @@ Describe 'Write-AULedger and Read-AULedger' {
     }
 
     It 'never overwrites an unreadable file it could not move aside' {
-        [IO.File]::WriteAllText($script:Path, '{"SchemaVersion":2,"Entries":[]}')
+        [IO.File]::WriteAllText($script:Path, '{"SchemaVersion":3,"Entries":[]}')
         $Before = [IO.File]::ReadAllBytes($script:Path)
         $Stream = [IO.File]::Open($script:Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
         try
@@ -678,6 +757,7 @@ Describe 'Invoke-AULedgerFold' {
         $Kept[0].LastInteractiveRunTime | Should -Be $script:T0.AddDays(-1)
         $Kept[0].LastRanTime | Should -Be $script:T0.AddDays(1)
         $Kept[0].ArchivedFocus | Should -Be 30
+        $Kept[0].ArchivedInput | Should -Be 3
         $Kept[0].FocusTotal | Should -Be 30
     }
 
@@ -844,7 +924,7 @@ Describe 'Ledger file access (D18)' {
     }
 
     It 'protects an existing ledger that had an inherited DACL when it replaces it' {
-        [IO.File]::WriteAllText($script:Path, '{"SchemaVersion":2,"WatchingSince":null,"Entries":[]}')
+        [IO.File]::WriteAllText($script:Path, '{"SchemaVersion":3,"WatchingSince":null,"Entries":[]}')
         (Get-Acl -LiteralPath $script:Path).AreAccessRulesProtected | Should -BeFalse
         $L = New-EmptyLedger
         Invoke-Merge $L @(New-Row $script:Local $script:Acro1 1 0 10)
@@ -854,7 +934,7 @@ Describe 'Ledger file access (D18)' {
     }
 
     It 'logs only the reason and counts for an unreadable ledger, never its text: <Case>' -ForEach @(
-        @{ Case = 'invalid JSON'; Reason = "it isn't valid JSON"; Text = '{"SchemaVersion":2,"WatchingSince":null,"Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"\Device\HarddiskVolume3\Users\alice\AppData\Local\Secret\secret.exe","Counted":' }
+        @{ Case = 'invalid JSON'; Reason = "it isn't valid JSON"; Text = '{"SchemaVersion":3,"WatchingSince":null,"Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"\Device\HarddiskVolume3\Users\alice\AppData\Local\Secret\secret.exe","Counted":' }
         @{ Case = 'a repeated entry'; Reason = 'entry 2 of 2 repeats an earlier one'; Text = 'DUPLICATE' }
         @{ Case = 'a malformed entry'; Reason = "entry 1 of 1 isn't valid"; Text = 'BADDATE' }
     ) {

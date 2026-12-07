@@ -25,6 +25,29 @@ function Get-TestCounted([pscustomobject]$Entry)
     return (@($Parts) -join ' ')
 }
 
+# The same for the input seconds (CountedInput).
+function Get-TestCountedInput([pscustomobject]$Entry)
+{
+    $Parts = foreach ($Epoch in @($Entry.CountedInput.Keys | Sort-Object))
+    {
+        foreach ($Id in @($Entry.CountedInput[$Epoch].Keys | Sort-Object)) { "$Epoch|$Id=$($Entry.CountedInput[$Epoch][$Id])" }
+    }
+    return (@($Parts) -join ' ')
+}
+
+# A CountedInput value for a Counted value: the same epochs and AutoIncIds, with 0 input seconds each.
+function New-TestCountedInput([Collections.IDictionary]$Counted)
+{
+    $CountedInput = @{}
+    foreach ($Epoch in $Counted.Keys)
+    {
+        $Table = [Collections.Generic.Dictionary[long, double]]::new()
+        foreach ($Id in $Counted[$Epoch].Keys) { $Table[[long]$Id] = [double]0 }
+        $CountedInput[$Epoch] = $Table
+    }
+    return $CountedInput
+}
+
 # A Counted value from @{ <epoch> = @{ <AutoIncId> = <focus seconds> } }.
 function New-TestCounted([hashtable]$Epochs)
 {

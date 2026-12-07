@@ -4489,10 +4489,11 @@ function Get-AUDerivedUse
 # Ledger (D13, D23, F6 to F10). C:\Windows\AppUsage_<Serial>.json keeps each user's usage of each exe
 # build across runs, keyed UserSid|ExeInfo, because SRUM keeps only about 30 to 60 days. In memory,
 # every date is a Utc DateTime or $null. The caller holds the run lock around read, merge, and write.
-# Schema version 2 names a SRUM epoch once in each entry and keeps focus seconds only. Version 1
-# repeated the epoch in every counted record, with input seconds and an end time nothing read. A file
-# of any other version is moved aside like an unreadable one, and the ledger is rebuilt from SRUM.
-$script:AULedgerSchemaVersion = 2
+# Schema version 3 names a SRUM epoch once in each entry, with the focus seconds and the input seconds
+# of its counted records. Version 1 repeated the epoch in every counted record, with an end time
+# nothing read; version 2 kept no input seconds. A file of any other version is moved aside like an
+# unreadable one, and the ledger is rebuilt from SRUM.
+$script:AULedgerSchemaVersion = 3
 $script:AULedgerDateFormat = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK"
 $script:AULedgerLastTimeFields = @('LastFocusOrInputTime', 'LastInteractiveRunTime', 'LastRanTime')
 # The ledger holds every user's activity, so only SYSTEM and Administrators may open it (D18).
@@ -4528,6 +4529,9 @@ function New-AULedgerEntry
     Counted holds one table for each SRUM epoch that has counted records: AutoIncId to the focus
     seconds counted for that record (a Dictionary[long,double]). An epoch's table is removed with its
     last record, so Counted.Count is 0 exactly when nothing is counted.
+    CountedInput holds the same records' input seconds, in tables of the same shape: the two always
+    have the same epochs and the same AutoIncIds. Nothing in the run reads the input seconds yet; they
+    are kept because the archived total can't be rebuilt once SRUM has dropped the records.
     FocusTotal is recalculated (Update-AULedgerEntryTotal); it isn't stored in the file.
 .PARAMETER UserSid
     The user SID.
@@ -4549,7 +4553,9 @@ function New-AULedgerEntry
         ExeName                = $ExeName
         FirstSeen              = $null
         Counted                = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        CountedInput           = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         ArchivedFocus          = [double]0
+        ArchivedInput          = [double]0
         LastFocusOrInputTime   = $null
         LastInteractiveRunTime = $null
         LastRanTime            = $null
@@ -4664,9 +4670,10 @@ function ConvertFrom-AULedgerRecord
 .SYNOPSIS
     Rebuilds a ledger entry from its JSON record. Throws when the record is malformed.
 .DESCRIPTION
-    Counted is rebuilt from its groups into one table for each epoch, and every date into a Utc date.
-    A group is malformed when it has no epoch, repeats an epoch or an ID, has an ID that isn't a whole
-    number, or doesn't have one focus value for each ID. The stored target keeps Task 7's shape
+    Counted and CountedInput are rebuilt from the groups into one table each for each epoch, and
+    every date into a Utc date. A group is malformed when it has no epoch, repeats an epoch or an ID,
+    has an ID that isn't a whole number, or doesn't have one focus value and one input value for each
+    ID. The stored target keeps Task 7's shape
     (ConvertTo-AUStoredTarget). FocusTotal is recalculated. A Win32 record (ExeInfo starting !!)
     keeps its stored ExeName; any other record's ExeName is parsed from its ExeInfo again, so a fix
     to that parsing reaches entries already in the ledger (D13, D53).
@@ -4696,6 +4703,7 @@ function ConvertFrom-AULedgerRecord
         else { $Entry.$Name = ConvertFrom-AULedgerDate $Value }
     }
     $Entry.ArchivedFocus = [double]$Record.ArchivedFocus
+    $Entry.ArchivedInput = [double]$Record.ArchivedInput
     foreach ($Group in @($Record.Counted))
     {
         if ($null -eq $Group) { continue }
@@ -4704,17 +4712,22 @@ function ConvertFrom-AULedgerRecord
         if ($Entry.Counted.ContainsKey($Epoch)) { throw "Epoch $Epoch of $ExeInfo appears twice." }
         $Ids = @($Group.Ids)
         $Focus = @($Group.Focus)
+        $InputSeconds = @($Group.Input)
         if ($Ids.Count -ne $Focus.Count) { throw "Epoch $Epoch of $ExeInfo has $($Ids.Count) IDs and $($Focus.Count) focus values." }
+        if ($Ids.Count -ne $InputSeconds.Count) { throw "Epoch $Epoch of $ExeInfo has $($Ids.Count) IDs and $($InputSeconds.Count) input values." }
         if ($Ids.Count -eq 0) { continue }
         $Table = [Collections.Generic.Dictionary[long,double]]::new($Ids.Count)
+        $InputTable = [Collections.Generic.Dictionary[long,double]]::new($Ids.Count)
         for ($Index = 0; $Index -lt $Ids.Count; $Index++)
         {
             $Id = $Ids[$Index]
             if ($Id -isnot [int] -and $Id -isnot [long]) { throw "A counted ID of $ExeInfo isn't a whole number." }
             # Add throws when the ID is already in the table.
             $Table.Add($Id, [double]$Focus[$Index])
+            $InputTable.Add($Id, [double]$InputSeconds[$Index])
         }
         $Entry.Counted[$Epoch] = $Table
+        $Entry.CountedInput[$Epoch] = $InputTable
     }
     $Entry.Facts = $Record.Facts
     $Entry.FactsVerified = ($Record.FactsVerified -eq $true)
@@ -4736,10 +4749,10 @@ function ConvertTo-AULedgerRecord
 .SYNOPSIS
     Returns the JSON record for a ledger entry: its stored fields only, dates as Format-AUDate text.
 .DESCRIPTION
-    Counted becomes an array with one group for each epoch, in epoch order: { Epoch, Ids, Focus },
-    where Ids are the AutoIncIds in order and Focus their focus seconds, as two arrays of the same
-    length. Fields recalculated each run (FocusTotal and the run's target, role, and status) aren't
-    written (D13).
+    Counted becomes an array with one group for each epoch, in epoch order: { Epoch, Ids, Focus,
+    Input }, where Ids are the AutoIncIds in order, Focus their focus seconds, and Input their input
+    seconds, as three arrays of the same length. Fields recalculated each run (FocusTotal and the
+    run's target, role, and status) aren't written (D13).
 .PARAMETER Entry
     The ledger entry.
 #>
@@ -4761,7 +4774,14 @@ function ConvertTo-AULedgerRecord
         $Table.Keys.CopyTo($Ids, 0)
         $Table.Values.CopyTo($Focus, 0)
         [Array]::Sort($Ids, $Focus)
-        $Counted.Add([ordered]@{ Epoch = $Epoch; Ids = $Ids; Focus = $Focus })
+        # The input table has the same IDs, so its values sorted by its own IDs line up with $Ids.
+        $InputTable = $Entry.CountedInput[$Epoch]
+        $InputIds = [long[]]::new($InputTable.Count)
+        $InputSeconds = [double[]]::new($InputTable.Count)
+        $InputTable.Keys.CopyTo($InputIds, 0)
+        $InputTable.Values.CopyTo($InputSeconds, 0)
+        [Array]::Sort($InputIds, $InputSeconds)
+        $Counted.Add([ordered]@{ Epoch = $Epoch; Ids = $Ids; Focus = $Focus; Input = $InputSeconds })
     }
     # Format-AULedgerDate runs for every date: a Utc date is formatted here directly (Format-AUDate's
     # format), and anything else goes to the function, which decides it (Task 21).
@@ -4780,6 +4800,7 @@ function ConvertTo-AULedgerRecord
         FirstSeen     = (Format-AULedgerDate $Entry.FirstSeen)
         Counted       = $Counted.ToArray()
         ArchivedFocus = [double]$Entry.ArchivedFocus
+        ArchivedInput = [double]$Entry.ArchivedInput
     }
     foreach ($Name in $script:AULedgerLastTimeFields)
     {
@@ -5027,16 +5048,15 @@ function Merge-AUSrumRecords
     Folds one run's SRUM AppTimelineProvider rows into the ledger, by record key, not by time (D23).
 .DESCRIPTION
     A row's record key is the epoch and its AutoIncId, inside its entry (UserSid|ExeInfo). A key seen
-    again replaces its counted focus, so a duplicate adds nothing and an update adds only the
-    difference. A new key counts, however old its end time. A counted key missing from this run's rows
-    has aged out only when SRUM can no longer hold it: a key from an earlier epoch, or a key of this
-    epoch whose AutoIncId is below the lowest AutoIncId in this run's rows (SRUM ages rows out from
-    the low end, and new IDs only grow). Its focus moves into ArchivedFocus, and it leaves Counted. A
-    missing key of this epoch at or above that lowest ID stays counted, untouched, because a lossy
-    repair or a cut-short read can drop rows that a later clean read brings back, and an archived key
-    would then count twice. FocusTotal (ArchivedFocus plus the counted focus) is unchanged by
-    archiving. Input seconds decide credited use here and aren't kept, because nothing reads them
-    afterward.
+    again replaces its counted focus and input, so a duplicate adds nothing and an update adds only
+    the difference. A new key counts, however old its end time. A counted key missing from this run's
+    rows has aged out only when SRUM can no longer hold it: a key from an earlier epoch, or a key of
+    this epoch whose AutoIncId is below the lowest AutoIncId in this run's rows (SRUM ages rows out
+    from the low end, and new IDs only grow). Its focus moves into ArchivedFocus and its input into
+    ArchivedInput, and it leaves Counted and CountedInput. A missing key of this epoch at or above
+    that lowest ID stays counted, untouched, because a lossy repair or a cut-short read can drop rows
+    that a later clean read brings back, and an archived key would then count twice. FocusTotal
+    (ArchivedFocus plus the counted focus) is unchanged by archiving.
     The last-time fields only move forward: LastRanTime for any user, LastInteractiveRunTime when
     Test-AUInteractiveUserType passes, and LastFocusOrInputTime when Test-AUFocusRecord does (F5, F6).
     FirstSeen is set once, to the earliest end time of the merge that first saw the entry, and
@@ -5126,8 +5146,10 @@ function Merge-AUSrumRecords
         {
             $Table = [Collections.Generic.Dictionary[long,double]]::new()
             $Entry.Counted[$Epoch] = $Table
+            $Entry.CountedInput[$Epoch] = [Collections.Generic.Dictionary[long,double]]::new()
         }
         $Table[$Number] = $Focus
+        $Entry.CountedInput[$Epoch][$Number] = $InputSeconds
         $Merged++
 
         if ($null -eq $Time) { continue }
@@ -5185,6 +5207,7 @@ function Merge-AUSrumRecords
             foreach ($CountedEpoch in @($Entry.Counted.Keys))
             {
                 $Table = $Entry.Counted[$CountedEpoch]
+                $InputTable = $Entry.CountedInput[$CountedEpoch]
                 $ThisEpoch = [string]::Equals($CountedEpoch, $Epoch, [StringComparison]::OrdinalIgnoreCase)
                 foreach ($Id in @($Table.Keys))
                 {
@@ -5192,10 +5215,16 @@ function Merge-AUSrumRecords
                     # below the lowest ID SRUM still holds has aged out.
                     if ($ThisEpoch -and $Id -ge $LowestId) { continue }
                     $Entry.ArchivedFocus = [double]$Entry.ArchivedFocus + $Table[$Id]
+                    $Entry.ArchivedInput = [double]$Entry.ArchivedInput + $InputTable[$Id]
                     [void]$Table.Remove($Id)
+                    [void]$InputTable.Remove($Id)
                     $Archived++
                 }
-                if ($Table.Count -eq 0) { $Entry.Counted.Remove($CountedEpoch) }
+                if ($Table.Count -eq 0)
+                {
+                    $Entry.Counted.Remove($CountedEpoch)
+                    $Entry.CountedInput.Remove($CountedEpoch)
+                }
             }
         }
         Update-AULedgerEntryTotal $Entry
@@ -5248,7 +5277,7 @@ function Invoke-AULedgerFold
     name (a bare package name) never folds. Only a build whose SRUM rows have all aged out (an empty
     Counted) is folded away (F9). It folds into the group's survivor: a build that still has counted rows if there
     is one, then the one that ran last. The survivor keeps the earliest FirstSeen, the latest of each
-    last-time field, and the summed archived focus.
+    last-time field, and the summed archived focus and input.
 .PARAMETER Ledger
     The ledger.
 #>
@@ -5297,6 +5326,7 @@ function Invoke-AULedgerFold
             $Kept.FirstSeen = Get-AUEarlierDate $Kept.FirstSeen $Source.FirstSeen
             foreach ($Name in $script:AULedgerLastTimeFields) { $Kept.$Name = Get-AULaterDate $Kept.$Name $Source.$Name }
             $Kept.ArchivedFocus = [double]$Kept.ArchivedFocus + [double]$Source.ArchivedFocus
+            $Kept.ArchivedInput = [double]$Kept.ArchivedInput + [double]$Source.ArchivedInput
             $Entries.Remove($Key)
             $Folded++
         }

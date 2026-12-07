@@ -70,6 +70,8 @@ BeforeAll {
     {
         $Entry = New-AULedgerEntry $Sid (New-TestExeInfo $ExeName)
         foreach ($Key in $Values.Keys) { $Entry.$Key = $Values[$Key] }
+        # Every counted record has input seconds too: 0 unless the test gives them.
+        if ($Values.ContainsKey('Counted') -and -not $Values.ContainsKey('CountedInput')) { $Entry.CountedInput = New-TestCountedInput $Entry.Counted }
         if ($null -ne $Entry.Facts) { $Entry.FactsVerified = ($Entry.Facts.FactsVerified -eq $true) }
         Update-AULedgerEntryTotal $Entry
         return $Entry
@@ -1236,6 +1238,7 @@ Describe 'Merge-AUSrumRecords with a filtered read' {
             $Ledger = New-AULedger
             $Entry = New-AULedgerEntry 'S-1-12-1-1-2-3-4' '!!alpha.exe!2026/01/01:00:00:00!1a2b!'
             $Entry.Counted = New-TestCounted @{ E1 = @{ 5 = 10 } }
+            $Entry.CountedInput = New-TestCountedInput $Entry.Counted
             $Ledger.Entries["$($Entry.UserSid)|$($Entry.ExeInfo)"] = $Entry
             $Ledger
         }
