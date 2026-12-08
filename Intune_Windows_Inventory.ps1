@@ -1936,6 +1936,7 @@ function Start-PowerShellSysNative
 # App Usage (software metering). Function definitions and $script: constants only, so tests can load
 # this region without running the inventory. Keep this region ASCII.
 
+# BEGIN APPUSAGE CORE
 function Write-AULog
 {
     <#
@@ -1956,6 +1957,7 @@ function Write-AULog
 
     Write-CMTraceLog -Message "App Usage: $Message" -Component 'AppUsage' -Type $Type
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUUserType
 {
@@ -2118,6 +2120,7 @@ function ConvertFrom-AUOleDate
 }#endfunction
 
 # The one UTC date format (AppLastUsedDate and every other App Usage date).
+# BEGIN APPUSAGE CORE
 $script:AUUtcDateFormat = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff'Z'"
 
 function Format-AUDate
@@ -2137,6 +2140,7 @@ function Format-AUDate
     if ($Utc.Kind -ne [DateTimeKind]::Utc) { throw "Format-AUDate needs a Utc date; got Kind $($Utc.Kind)." }
     return $Utc.ToString($script:AUUtcDateFormat, [Globalization.CultureInfo]::InvariantCulture)
 }#endfunction
+# END APPUSAGE CORE
 
 # Mapping rules (D3, D38, D41, D45). The rule IDs a D47 candidate step records; no file may define them.
 $script:AUReservedRuleIds = @('ps-resolve-path', 'ps-resolve-msi', 'ps-resolve-publisher', 'ps-resolve-product', 'ps-resolve-version', 'ps-resolve-arch', 'ps-resolve-scope')
@@ -5418,6 +5422,7 @@ $script:AUExeFactFields = @('RunPath', 'LocationClass', 'FileDescription', 'File
 $script:AUPathFactFields = @('RunPath', 'LocationClass', 'Subsystem')
 $script:AUWildcardChars = [char[]]@('*', '?', '[', ']', '`')
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUOutputDate
 {
     <#
@@ -5444,6 +5449,7 @@ function ConvertTo-AUOutputDate
         return $null
     }
 }#endfunction
+# END APPUSAGE CORE
 
 function Test-AUEntryMatched
 {
@@ -6479,6 +6485,7 @@ function Get-AUUnmatchedExeCount
     return $Count
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUChunks
 {
     <#
@@ -6527,6 +6534,7 @@ function ConvertTo-AUChunks
     }
     return , $Pieces.ToArray()
 }#endfunction
+# END APPUSAGE CORE
 
 $script:AULockName = 'Global\PowerStacksAppUsage'
 # The outbox lock: the App Inventory sends with metering on hold it, not the run lock, so a send that
@@ -6539,6 +6547,7 @@ $script:AULockAclSids = @('S-1-5-18', 'S-1-5-32-544')
 # Usage log lines name no other user (D18): no SIDs, no profile paths, and no paths under a profile.
 # They log counts and exe names; text that could hold a user's path or SID, such as an exception
 # message, goes through Get-AUSafeLogText.
+# BEGIN APPUSAGE CORE
 $script:AUSidPattern = 'S-1-\d+(-\d+){3,}'
 $script:AUProfileFolderPattern = '(?i)\\Users\\[^\\''"]+?(?=\\|''|"|:\s|$)'
 
@@ -6567,6 +6576,7 @@ function Get-AUSafeLogText
     }
     catch { return '<text withheld>' }
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUFileLeaf
 {
@@ -10167,6 +10177,7 @@ function ConvertTo-AUInventoryApps
     return ConvertTo-AUAppArray -Apps $Inventory
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUAppArray
 {
     <#
@@ -10277,6 +10288,7 @@ function ConvertTo-AUAppArray
 # The one row-size limit (F48): Send-LogIngestionAPI's guard (0.9 * 1024 * 1024, rounded down) uses
 # this constant, so a row New-AURunRows builds never fails the guard.
 $script:AUMaxRowBytes = 943718
+# END APPUSAGE CORE
 # The table has 10 columns per blob, so a piece 11 would be dropped silently (F49).
 $script:AUMaxPiecesPerBlob = 10
 # The outbox keeps the rows of this many runs, the most recent ones (D44).
@@ -10299,6 +10311,7 @@ $script:AUOutboxTempMaxAgeHours = 24
 # SingleAttempt (the outbox drain) it makes one attempt with no backoff. Ok is whether the response
 # is the success status the summary line checks (204, or 200 for the classic API). Tests pass a mock.
 
+# BEGIN APPUSAGE CORE
 function Get-AUColumnName
 {
     <#
@@ -10320,6 +10333,7 @@ function Get-AUColumnName
     if ($LogAPIMode -eq 'LogIngestionAPI') { return "$($Name)_$Type" }
     return $Name
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUFileNameSerial
 {
@@ -11229,8 +11243,10 @@ $script:AppUsageMappingsEmbedded = ''
 # END APPUSAGE MAPPINGS
 
 # The status tokens (F42). AppUsageCollectionStatus_s is OK, or these tokens joined by '; '. In a
-# token, <count> is a whole number from 1 and <mode> a PowerShell language mode name. Every status App
+# token, <count> is a whole number from 1, <mode> a PowerShell language mode name, and <setting> the
+# name of a script setting without its $. Every status App
 # Usage reports is on this list, and Format-AUStatus refuses anything else. John sends it to Julien.
+# BEGIN APPUSAGE CORE
 $script:AUStatusTokens = @(
     'OK'                                # Nothing to report.
     'UnsupportedOS'                     # Below Windows 11 25H2 (build 26200): App Usage skipped (D42).
@@ -11269,13 +11285,20 @@ $script:AUStatusTokens = @(
     'InvalidCustomerMappings:ReparsePoint'  # The customer file is a link: ignored this run.
     'PendingRows'                       # Rows from an earlier run still wait in the outbox (D44).
     'OutboxSkipped'                     # The outbox couldn't be used this run: rows that weren't sent may be lost.
+    'ModuleUnavailable:NotInstalled'    # Modular script: no App Usage module is on the device (D56).
+    'ModuleUnavailable:SignatureInvalid'    # Modular script: no module version there passes the signature check.
+    'ModuleUnavailable:VersionUnsupported'  # Modular script: only module versions outside the accepted range are there.
+    'ModuleUnavailable:LoadFailed'      # Modular script: the module passed the checks and didn't load.
+    'ConfigInvalid:<setting>'           # That setting is wrongly configured: the script used its default (D56).
 )
+# END APPUSAGE CORE
 # No customer file isn't a problem, so it has no token: CustomerMappingsHash_s is blank then.
 # Below this build App Usage doesn't run (D42).
 $script:AUMinOsBuild = 26200
 # How long Invoke-AppUsage waits for the run lock.
 $script:AULockTimeoutSeconds = 60
 
+# BEGIN APPUSAGE CORE
 function Test-AUStatusToken
 {
     <#
@@ -11290,7 +11313,7 @@ function Test-AUStatusToken
 
     foreach ($Entry in $script:AUStatusTokens)
     {
-        $Pattern = '^' + [regex]::Escape($Entry).Replace('<count>', '[1-9][0-9]{0,8}').Replace('<mode>', '[A-Za-z]+') + '$'
+        $Pattern = '^' + [regex]::Escape($Entry).Replace('<count>', '[1-9][0-9]{0,8}').Replace('<mode>', '[A-Za-z]+').Replace('<setting>', '[A-Za-z][A-Za-z0-9]{0,63}') + '$'
         if ($Token -cmatch $Pattern) { return $true }
     }
     return $false
@@ -11348,6 +11371,7 @@ function Add-AUStatusToken
     }
     if (-not $Tokens.Contains($Text)) { $Tokens.Add($Text) }
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUOsBuild
 {
@@ -11942,6 +11966,7 @@ function Invoke-AURun
     }
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function New-AUResult
 {
     <#
@@ -11974,6 +11999,7 @@ function New-AUResult
         Timings              = [ordered]@{}
     })
 }#endfunction
+# END APPUSAGE CORE
 
 function Clear-AUResultData
 {
@@ -11993,6 +12019,7 @@ function Clear-AUResultData
 # The version of this App Usage code, and the number of its interface with the inventory script
 # (D56). The module's manifest carries the same version; the interface number changes only when
 # the functions the script calls change.
+# BEGIN APPUSAGE CORE
 $script:AUVersion = '20.1.0'
 $script:AUInterface = 20
 
@@ -12035,6 +12062,7 @@ function New-AUDeviceColumns
     $Columns[(Get-AUColumnName 'AppUsageCollectionStatus' 's' $LogAPIMode)] = [string]$Result.Status
     return $Columns
 }#endfunction
+# END APPUSAGE CORE
 
 function Invoke-AppUsage
 {
@@ -12218,32 +12246,49 @@ function Invoke-AppUsage
 # The usage fields on each installed-app entry, in the spec's order (Get-AUAppUsage).
 $script:AUAppFieldNames = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMappedExeCount', 'AppRunsAsService')
 
+# BEGIN APPUSAGE CORE
 function New-AUFailedResult
 {
     <#
 .SYNOPSIS
-    Returns an Invoke-AppUsage result for a run where Invoke-AppUsage itself failed: AppUsageFailed, no usage data, and the device columns.
+    Returns an Invoke-AppUsage result for a run where Invoke-AppUsage itself failed or couldn't be run: the status tokens given (AppUsageFailed by default), no usage data, and the device columns.
 .PARAMETER RunId
     The run's GUID.
 .PARAMETER LogAPIMode
     The inventory's $LogAPIMode.
 .PARAMETER ScriptVersion
     The inventory's $ScriptVersion.
+.PARAMETER StatusTokens
+    The status tokens to report, AppUsageFailed when not given. The modular script passes
+    ModuleUnavailable:<reason> when it has no module to run (D56). Tokens that aren't on
+    $script:AUStatusTokens give AppUsageFailed.
 #>
     param (
         [string]$RunId,
         [string]$LogAPIMode,
-        [string]$ScriptVersion
+        [string]$ScriptVersion,
+        [string[]]$StatusTokens = @('AppUsageFailed')
     )
 
     $Guid = [guid]::Empty
     if (-not [guid]::TryParse($RunId, [ref]$Guid)) { $Guid = [guid]::NewGuid() }
     $Result = New-AUResult -RunId $Guid.ToString()
-    $Result.Status = 'AppUsageFailed'
-    $Result.StatusTokens = @('AppUsageFailed')
+    $Tokens = @($StatusTokens | Where-Object { $_ })
+    if ($Tokens.Count -eq 0) { $Tokens = @('AppUsageFailed') }
+    try
+    {
+        $Result.Status = Format-AUStatus $Tokens
+        $Result.StatusTokens = $Tokens
+    }
+    catch
+    {
+        $Result.Status = 'AppUsageFailed'
+        $Result.StatusTokens = @('AppUsageFailed')
+    }
     $Result.DeviceColumns = New-AUDeviceColumns -Result $Result -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
     return $Result
 }#endfunction
+# END APPUSAGE CORE
 
 function Add-AUAppFields
 {

@@ -83,6 +83,8 @@ Describe 'Build-InventoryRelease.ps1' {
             {
                 Copy-Item -LiteralPath (Join-Path $RepoRoot $File) -Destination (Join-Path $Dir $File)
             }
+            # The module-only files the build reads from AppUsage next to the source script (D56).
+            Copy-Item -LiteralPath (Join-Path $RepoRoot 'AppUsage') -Destination (Join-Path $Dir 'AppUsage') -Recurse
             $Marker = "#region APPUSAGE`r`n"
             $Text = $Source.Insert($Source.IndexOf($Marker) + $Marker.Length, $Head)
             if ($Tail) { $Text = $Text.Insert($Text.IndexOf('#endregion APPUSAGE'), $Tail) }
@@ -195,7 +197,7 @@ Describe 'Build-InventoryRelease.ps1' {
     }
 
     It 'produces exactly the release artifact set, with no customer-mappings.json in it or in git (F57)' {
-        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'Test-AppUsageMappings.ps1')
+        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'PowerStacks.Intune.AppUsage', 'Test-AppUsageMappings.ps1')
         $Tracked = @(& git -C $RepoRoot ls-files)
         $LASTEXITCODE | Should -Be 0
         $Tracked | Should -Contain 'customer-mappings.example.json'
@@ -222,6 +224,53 @@ Describe 'Build-InventoryRelease.ps1' {
         $r = Invoke-TestScript (Join-Path $OutDir 'Test-AppUsageMappings.ps1') @('-Path', $Customer)
         $r.ExitCode | Should -Be 0 -Because $r.Output
         $r.Output | Should -Match 'is valid'
+    }
+
+    It 'stops, naming the command, when the App Usage code calls a command that doesn''t exist (D56)' {
+        $Path = New-TestSource 'bad-command' "function Test-AUBadCommand { Invoke-AUNoSuchCommandXyz -Name 1 }`r`n"
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'Invoke-AUNoSuchCommandXyz'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when a core block calls a function that isn''t in core (D56)' {
+        $Path = New-TestSource 'bad-core' '' "# BEGIN APPUSAGE CORE`r`nfunction Test-AUBadCore { Get-AUMappings -Embedded '' -BesideDir '' -CustomerPath '' }`r`n# END APPUSAGE CORE`r`n"
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'core'
+        $r.Output | Should -Match 'Get-AUMappings'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when the manifest version isn''t $script:AUVersion (D56)' {
+        $Path = New-TestSource 'bad-version'
+        $ManifestCopy = Join-Path (Split-Path $Path) 'AppUsage\PowerStacks.Intune.AppUsage.psd1'
+        [IO.File]::WriteAllText($ManifestCopy, [IO.File]::ReadAllText($ManifestCopy).Replace("ModuleVersion     = '20.1.0'", "ModuleVersion     = '20.9.9'"))
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match '20\.9\.9'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when the module-only files aren''t next to the source script (D56)' {
+        $Path = New-TestSource 'no-module-files'
+        Remove-Item -LiteralPath (Join-Path (Split-Path $Path) 'AppUsage') -Recurse -Force
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'AppUsage'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'the built-in script holds no core marker, and the source has them in pairs (D56)' {
+        $Built | Should -Not -Match 'APPUSAGE CORE'
+        $Begins = ([regex]::Matches($Source, '(?m)^# BEGIN APPUSAGE CORE\r?$')).Count
+        $Begins | Should -BeGreaterThan 5
+        ([regex]::Matches($Source, '(?m)^# END APPUSAGE CORE\r?$')).Count | Should -Be $Begins
     }
 
     It 'an invalid rule stops the build, naming its ID, and nothing is written' {

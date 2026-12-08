@@ -71,21 +71,35 @@ $StripRegions = @('functions', 'APPUSAGE')
 $BeginMarker = '# BEGIN APPUSAGE MAPPINGS'
 $EndMarker = '# END APPUSAGE MAPPINGS'
 $EmptyAssignment = "`$script:AppUsageMappingsEmbedded = ''"
+# The module (D56). Core blocks are the parts of the App Usage code the inventory needs when no
+# module is loaded; the markers stay through the comment stripping and are then taken out.
+$CoreBegin = '# BEGIN APPUSAGE CORE'
+$CoreEnd = '# END APPUSAGE CORE'
+$ModuleName = 'PowerStacks.Intune.AppUsage'
+$ModuleCodeFile = 'AppUsage.Module.ps1'
 $Companions = @('Test-AppUsageMappings.ps1', 'customer-mappings.example.json')
 $StrictUtf8 = New-Object Text.UTF8Encoding($false, $true)
 $RegionPattern = '(?ms)^#region APPUSAGE\r?\n(.*?)^#endregion APPUSAGE'
 $script:TempFile = $null
+$script:TempDir = $null
 # The output folders this build created, deepest first, and the release files it wrote.
 $script:CreatedDirs = New-Object 'System.Collections.Generic.List[string]'
 $script:WrittenFiles = New-Object 'System.Collections.Generic.List[string]'
+# Folders this build wrote whole (the module's version folder); a failed build removes them with their content.
+$script:WrittenDirs = New-Object 'System.Collections.Generic.List[string]'
 
 # Ends the build. A failed build removes its temporary file, the release files it wrote (the script
 # and any companion, even a partial copy), and the output folders it made once they're empty, so
 # nothing that looks like a release is left.
 function Stop-Build([int]$Code, [string]$Message)
 {
+    try { if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) { [IO.Directory]::Delete($script:TempDir, $true) } } catch { Write-Output "Couldn't remove $($script:TempDir): $($_.Exception.Message)" }
     if ($Code -ne 0)
     {
+        foreach ($Dir in $script:WrittenDirs)
+        {
+            try { if (Test-Path -LiteralPath $Dir) { [IO.Directory]::Delete($Dir, $true) } } catch { Write-Output "Couldn't remove ${Dir}: $($_.Exception.Message)" }
+        }
         foreach ($File in @($script:TempFile) + @($script:WrittenFiles))
         {
             try { if ($File -and (Test-Path -LiteralPath $File)) { [IO.File]::Delete($File) } } catch { Write-Output "Couldn't remove ${File}: $($_.Exception.Message)" }
@@ -132,6 +146,33 @@ function Compare-BuildTokens([string]$Before, [string]$After)
     return $null
 }
 
+# The commands a script text calls that it doesn't define and Windows PowerShell doesn't have, checked
+# in a fresh runspace so nothing this build loaded counts. Provided: names the text may rely on its
+# host for. Returns the names, or 'parse error: ...' in a one-item list.
+function Get-BuildUnknownCommands([string]$Text, [string[]]$Provided = @())
+{
+    $Errors = $null
+    $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$Errors)
+    if ($Errors.Count -gt 0) { return @("parse error: $($Errors[0].Message) (line $($Errors[0].Extent.StartLineNumber))") }
+    $Known = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Name in $Provided) { [void]$Known.Add($Name) }
+    foreach ($Function in $Ast.FindAll({ param ($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { [void]$Known.Add($Function.Name) }
+    $Asked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Command in $Ast.FindAll({ param ($Node) $Node -is [System.Management.Automation.Language.CommandAst] }, $true))
+    {
+        $Name = $Command.GetCommandName()
+        if ($Name -and -not $Known.Contains($Name)) { [void]$Asked.Add($Name) }
+    }
+    if ($Asked.Count -eq 0) { return @() }
+    $Shell = [powershell]::Create()
+    try
+    {
+        [void]$Shell.AddScript('param ([string[]]$Names) foreach ($Name in $Names) { if (-not (Get-Command -Name $Name -ErrorAction SilentlyContinue)) { $Name } }').AddArgument([string[]]@($Asked))
+        return @($Shell.Invoke() | ForEach-Object { [string]$_ } | Sort-Object)
+    }
+    finally { $Shell.Dispose() }
+}
+
 # Inputs, relative to the current PowerShell location.
 $Resolve = { param ([string]$Path) $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
 try
@@ -152,6 +193,13 @@ $OutPath = [IO.Path]::GetFullPath($OutPath)
 if ([string]::Equals($OutPath, $SourcePath, [StringComparison]::OrdinalIgnoreCase)) { Stop-Build 2 "The output can't be the source script: $OutPath" }
 $SourceDir = Split-Path -Parent $SourcePath
 $OutDir = Split-Path -Parent $OutPath
+$ModuleSourceDir = Join-Path $SourceDir 'AppUsage'
+$ModuleCodePath = Join-Path $ModuleSourceDir $ModuleCodeFile
+$ManifestPath = Join-Path $ModuleSourceDir "$ModuleName.psd1"
+foreach ($File in @($ModuleCodePath, $ManifestPath))
+{
+    if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { Stop-Build 2 "The module file wasn't found: $File. The AppUsage folder must be next to the source script." }
+}
 
 try
 {
@@ -217,7 +265,7 @@ foreach ($Token in $Tokens)
     foreach ($Span in $Spans) { if ($Start -ge $Span[0] -and $Token.Extent.EndOffset -le $Span[1]) { $InSpan = $true } }
     if (-not $InSpan) { continue }
     $Text = $Token.Text
-    if ($Text -match '^#(end)?region\b' -or $Text -ceq $BeginMarker -or $Text -ceq $EndMarker) { continue }
+    if ($Text -match '^#(end)?region\b' -or $Text -ceq $BeginMarker -or $Text -ceq $EndMarker -or $Text -ceq $CoreBegin -or $Text -ceq $CoreEnd) { continue }
     $Removals.Add($Token.Extent)
 }
 
@@ -313,6 +361,51 @@ if (((& $RegionLines $Source) -join "`n") -cne ((& $RegionLines $Output) -join "
 $Head = $Source.Substring(0, $Spans[0][0])
 if (-not $Output.StartsWith($Head, [StringComparison]::Ordinal)) { Stop-Build 2 'The built script changed text before #region functions.' }
 
+# 4b. The module and the core blocks (D56). The App Usage region, as built, is the module's code;
+# the module-only file is appended to it. Then the core markers come out of both.
+$MarkedRegion = [regex]::Match($Output, $RegionPattern).Groups[1].Value
+$CoreBlocks = [regex]::Matches($MarkedRegion, "(?ms)^$([regex]::Escape($CoreBegin))\r?\n(.*?)^$([regex]::Escape($CoreEnd))\r?$")
+$BeginCount = [regex]::Matches($Output, "(?m)^$([regex]::Escape($CoreBegin))\r?$").Count
+$EndCount = [regex]::Matches($Output, "(?m)^$([regex]::Escape($CoreEnd))\r?$").Count
+if ($CoreBlocks.Count -eq 0 -or $BeginCount -ne $CoreBlocks.Count -or $EndCount -ne $CoreBlocks.Count)
+{
+    Stop-Build 2 "$SourcePath needs its core blocks inside #region APPUSAGE, each a $CoreBegin line followed by a $CoreEnd line ($BeginCount begin, $EndCount end, $($CoreBlocks.Count) pairs)."
+}
+$CoreText = (@($CoreBlocks | ForEach-Object { $_.Groups[1].Value }) -join '')
+$MarkerLines = "(?m)^(?:$([regex]::Escape($CoreBegin))|$([regex]::Escape($CoreEnd)))\r?\n"
+$Output = [regex]::Replace($Output, $MarkerLines, '')
+$EngineText = [regex]::Replace($MarkedRegion, $MarkerLines, '')
+try
+{
+    $ModuleCode = [IO.File]::ReadAllText($ModuleCodePath, $StrictUtf8)
+    $ManifestBytes = [IO.File]::ReadAllBytes($ManifestPath)
+    $ManifestData = Import-PowerShellDataFile -LiteralPath $ManifestPath -ErrorAction Stop
+}
+catch { Stop-Build 2 "A module file couldn't be read: $($_.Exception.Message)" }
+if (-not $EngineText.EndsWith("`n")) { $EngineText += "`r`n" }
+$ModuleText = $EngineText + "`r`n" + $ModuleCode
+
+$CodeVersion = [regex]::Match($EngineText, "(?m)^\`$script:AUVersion = '([^']+)'\r?`$")
+if (-not $CodeVersion.Success) { Stop-Build 2 "The App Usage code has no `$script:AUVersion line." }
+$ModuleVersion = $CodeVersion.Groups[1].Value
+$ParsedVersion = $null
+if (-not [version]::TryParse($ModuleVersion, [ref]$ParsedVersion) -or $ModuleVersion -notmatch '^\d+\.\d+\.\d+$') { Stop-Build 2 "`$script:AUVersion must be three numbers, such as 20.1.0: $ModuleVersion" }
+if ([string]$ManifestData.ModuleVersion -cne $ModuleVersion) { Stop-Build 2 "The manifest's ModuleVersion, $($ManifestData.ModuleVersion), isn't `$script:AUVersion, $ModuleVersion." }
+if ([string]$ManifestData.RootModule -cne "$ModuleName.psm1") { Stop-Build 2 "The manifest's RootModule must be $ModuleName.psm1." }
+foreach ($Key in @('ScriptsToProcess', 'NestedModules', 'RequiredAssemblies', 'RequiredModules', 'TypesToProcess', 'FormatsToProcess'))
+{
+    if ($ManifestData.ContainsKey($Key)) { Stop-Build 2 "The manifest can't have ${Key}: the module loads only its own .psm1." }
+}
+
+$Unknown = @(Get-BuildUnknownCommands $ModuleText)
+if ($Unknown.Count -gt 0) { Stop-Build 2 "The App Usage code calls a command that it doesn't define and Windows PowerShell doesn't have, so nothing was built: $($Unknown -join ', ')" }
+$Unknown = @(Get-BuildUnknownCommands $CoreText @('Write-CMTraceLog'))
+if ($Unknown.Count -gt 0) { Stop-Build 2 "A core block calls a command that isn't in core, so nothing was built: $($Unknown -join ', ')" }
+if (@([Text.Encoding]::UTF8.GetBytes($ModuleText) | Where-Object { $_ -gt 127 }).Count -gt 0) { Stop-Build 2 'The module code must be ASCII.' }
+$OutErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($Output, [ref]$null, [ref]$OutErrors)
+if ($OutErrors.Count -gt 0) { Stop-Build 2 "The built script doesn't parse without its core markers: $($OutErrors[0].Message) (line $($OutErrors[0].Extent.StartLineNumber))" }
+
 foreach ($Name in $Companions)
 {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $Name) -PathType Leaf)) { Stop-Build 2 "The release artifact $Name wasn't found next to the source script." }
@@ -359,6 +452,30 @@ if ($null -eq $Check -or $Check.Source -ne 'Embedded' -or @($Check.Errors).Count
     Stop-Build 2 "The built script's Get-AUMappings didn't read the embedded rules: $(@($Check.Errors) -join ' | ')"
 }
 
+# The module, written to a temporary folder under its real names, then imported in a fresh
+# runspace: it must load, export exactly what the manifest lists, and answer with its version.
+$script:TempDir = Join-Path $OutDir ('.build-' + [guid]::NewGuid().ToString('N'))
+$TempModuleDir = Join-Path (Join-Path $script:TempDir $ModuleName) $ModuleVersion
+try
+{
+    [void](New-Item -ItemType Directory -Path $TempModuleDir -Force)
+    [IO.File]::WriteAllBytes((Join-Path $TempModuleDir "$ModuleName.psm1"), [Text.Encoding]::ASCII.GetBytes($ModuleText))
+    [IO.File]::WriteAllBytes((Join-Path $TempModuleDir "$ModuleName.psd1"), $ManifestBytes)
+}
+catch { Stop-Build 2 "The module couldn't be written, so nothing was left: $($_.Exception.Message)" }
+$Shell = [powershell]::Create()
+try
+{
+    [void]$Shell.AddScript('param ([string]$Manifest, [string]$Name) Import-Module $Manifest -Force -ErrorAction Stop; $Answer = Initialize-AUModule -Log { }; (@(Get-Command -Module $Name | Sort-Object Name | ForEach-Object { $_.Name }) -join ",") + "|" + $Answer.Version + "|" + (Get-Module $Name).Version').AddArgument((Join-Path $TempModuleDir "$ModuleName.psd1")).AddArgument($ModuleName)
+    $ModuleLoaded = @($Shell.Invoke())
+    $ModuleErrors = @($Shell.Streams.Error)
+}
+catch { $ModuleLoaded = @(); $ModuleErrors = @($_) }
+finally { $Shell.Dispose() }
+if ($ModuleErrors.Count -gt 0) { Stop-Build 2 "The module didn't load: $($ModuleErrors[0])" }
+$ExpectedAnswer = (@($ManifestData.FunctionsToExport | Sort-Object) -join ',') + "|$ModuleVersion|$ModuleVersion"
+if ([string]($ModuleLoaded | Select-Object -Last 1) -cne $ExpectedAnswer) { Stop-Build 2 "The module's exports or version aren't what the manifest lists: $($ModuleLoaded | Select-Object -Last 1) (expected $ExpectedAnswer)" }
+
 $Removed = $SourceBytes.Length - $Skip - (New-Object Text.UTF8Encoding($false)).GetByteCount($Stripped)
 Write-Output "Removed $($Removals.Count) comments ($Removed bytes) from #region functions and #region APPUSAGE."
 Write-Output "Embedded mappings: $($Embedded.Length) characters; the built script reads $Identity identity, $Classification classification, and $Component component rules."
@@ -383,8 +500,17 @@ try
             Copy-Item -LiteralPath $From -Destination $To -Force
         }
     }
+    # The module's version folder, replaced whole.
+    $ModuleOutDir = Join-Path (Join-Path $OutDir $ModuleName) $ModuleVersion
+    if (-not (Test-Path -LiteralPath (Join-Path $OutDir $ModuleName))) { $script:CreatedDirs.Insert(0, (Join-Path $OutDir $ModuleName)) }
+    if (Test-Path -LiteralPath $ModuleOutDir) { [IO.Directory]::Delete($ModuleOutDir, $true) }
+    $script:WrittenDirs.Add($ModuleOutDir)
+    [void](New-Item -ItemType Directory -Path (Join-Path $OutDir $ModuleName) -Force)
+    Move-Item -LiteralPath $TempModuleDir -Destination $ModuleOutDir
 }
 catch { Stop-Build 2 "The release artifacts couldn't be written, so none were left: $($_.Exception.Message)" }
+$ModuleBytes = (Get-ChildItem -LiteralPath $ModuleOutDir -File | Measure-Object -Property Length -Sum).Sum
+Write-Output "Module: $ModuleName $ModuleVersion in $ModuleOutDir, $ModuleBytes bytes in 2 files."
 Write-Output "Release artifacts in ${OutDir}: $([IO.Path]::GetFileName($OutPath)), $($Companions -join ', ')."
 Write-Output "Output: $($OutBytes.Length) bytes of the $SizeLimit-byte limit (Task 0.3), $Left bytes left for the signature block. Measure the signed file."
 Stop-Build 0
