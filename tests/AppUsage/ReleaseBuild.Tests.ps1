@@ -91,7 +91,7 @@ Describe 'Build-InventoryRelease.ps1' {
         function New-TestSource([string]$Name, [string]$Head = '', [string]$Tail = '')
         {
             $Dir = New-TestDir $Name
-            foreach ($File in @('Test-AppUsageMappings.ps1', 'customer-mappings.example.json', 'powerstacks-mappings.json'))
+            foreach ($File in @('Test-AppUsageMappings.ps1', 'Set-IntuneRemediationDetectionScript.ps1', 'customer-mappings.example.json', 'powerstacks-mappings.json'))
             {
                 Copy-Item -LiteralPath (Join-Path $RepoRoot $File) -Destination (Join-Path $Dir $File)
             }
@@ -209,7 +209,12 @@ Describe 'Build-InventoryRelease.ps1' {
     }
 
     It 'produces exactly the release artifact set, with no customer-mappings.json in it or in git (F57)' {
-        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'Intune_Windows_Inventory_Modular.ps1', 'PowerStacks.Intune.AppUsage', 'Test-AppUsageMappings.ps1')
+        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'Intune_Windows_Inventory_Modular.ps1', 'PowerStacks.Intune.AppUsage', 'Set-IntuneRemediationDetectionScript.ps1', 'Test-AppUsageMappings.ps1')
+        # The Graph upload helper ships as it is in the repo, and it parses.
+        (Get-FileHash -LiteralPath (Join-Path $OutDir 'Set-IntuneRemediationDetectionScript.ps1') -Algorithm SHA256).Hash | Should -Be (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'Set-IntuneRemediationDetectionScript.ps1') -Algorithm SHA256).Hash
+        $HelperErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $OutDir 'Set-IntuneRemediationDetectionScript.ps1'), [ref]$null, [ref]$HelperErrors)
+        @($HelperErrors).Count | Should -Be 0
         $Tracked = @(& git -C $RepoRoot ls-files)
         $LASTEXITCODE | Should -Be 0
         $Tracked | Should -Contain 'customer-mappings.example.json'

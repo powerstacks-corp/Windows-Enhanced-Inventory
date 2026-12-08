@@ -79,6 +79,28 @@ Set the variables at the top of `Intune_Windows_Inventory.ps1`, and then deploy 
 
 **Deploy the release build, not the file in this repository.** Download `Intune_Windows_Inventory.ps1` from a release of this repository. The file in the repository is the source: it's over the 512 KB size limit Intune puts on a remediation script, and it doesn't have the PowerStacks App Usage mapping rules built in. PowerStacks makes the release build from it with `Build-InventoryRelease.ps1`, which builds the rules in and removes the comments inside functions. Each release also has `Test-AppUsageMappings.ps1` and `customer-mappings.example.json`; keep them with the script. See [What a Release Contains](docs/app-usage.md#what-a-release-contains).
 
+### Upload the Built-In Script to Intune
+
+The Intune admin center's file picker accepts a remediation script of up to 200,000 bytes, and `Intune_Windows_Inventory.ps1` is larger than that. Microsoft Graph accepts a detection script of up to 524,288 bytes, so until the file picker's limit changes, upload the script through Graph with `Set-IntuneRemediationDetectionScript.ps1`, which comes with every release.
+
+1. In the Intune admin center, create the remediation as usual, with any small detection script as a placeholder. Set it to run as SYSTEM in 64-bit PowerShell, and assign it.
+2. On your own computer, install the Graph sign-in module once:
+
+   ```powershell
+   Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
+   ```
+
+3. Run the helper with the remediation's name, or with its ID (the GUID after `/id/` in the remediation's admin center address). Sign in with an account that can manage remediations, such as an Intune Administrator.
+
+   ```powershell
+   .\Set-IntuneRemediationDetectionScript.ps1 -Path .\Intune_Windows_Inventory.ps1 -RemediationName "PowerStacks Inventory" -TenantId contoso.onmicrosoft.com
+   .\Set-IntuneRemediationDetectionScript.ps1 -Path .\Intune_Windows_Inventory.ps1 -RemediationId <remediation ID>
+   ```
+
+The helper checks the file, saves the remediation's current detection script to a backup file, replaces only the detection script, and then reads the remediation back to confirm the stored script matches the file. Nothing else on the remediation changes: the remediation script, the run-as account, the 64-bit setting, the assignments, and the schedule stay as they are. Add `-WhatIf` to see what it would do without changing anything. Keep the backup file as safe as the script itself, because a configured script holds your settings.
+
+The modular script, `Intune_Windows_Inventory_Modular.ps1`, is under the file picker's limit and doesn't need this step.
+
 ### Optional Vendor Configuration
 
 For warranty collection, set the appropriate vendor credentials in the script:

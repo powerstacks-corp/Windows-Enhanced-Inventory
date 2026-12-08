@@ -23,8 +23,9 @@
          functions; its App Usage region loads and Get-AUMappings reads the embedded rules; and it
          is within the 524,288-byte limit Intune puts on a remediation script (Task 0.3).
       5. Moves the output into place as UTF-8 without a BOM, with the source's line endings, then
-         copies the rest of the release artifact set next to it: Test-AppUsageMappings.ps1 and
-         customer-mappings.example.json, from the source script's folder.
+         copies the rest of the release artifact set next to it: Test-AppUsageMappings.ps1,
+         customer-mappings.example.json, and Set-IntuneRemediationDetectionScript.ps1 (the Graph
+         upload helper), from the source script's folder.
 
     It prints our rules version and the output size against the limit. The published file is
     signed after the build, and the signature block adds to the size, so measure the signed file
@@ -97,7 +98,7 @@ $CoreBegin = '# BEGIN APPUSAGE CORE'
 $CoreEnd = '# END APPUSAGE CORE'
 $ModuleName = 'PowerStacks.Intune.AppUsage'
 $ModuleCodeFile = 'AppUsage.Module.ps1'
-$Companions = @('Test-AppUsageMappings.ps1', 'customer-mappings.example.json')
+$Companions = @('Test-AppUsageMappings.ps1', 'customer-mappings.example.json', 'Set-IntuneRemediationDetectionScript.ps1')
 $StrictUtf8 = New-Object Text.UTF8Encoding($false, $true)
 $RegionPattern = '(?ms)^#region APPUSAGE\r?\n(.*?)^#endregion APPUSAGE'
 $script:TempFile = $null
