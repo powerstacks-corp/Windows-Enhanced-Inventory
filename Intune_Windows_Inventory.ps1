@@ -11990,6 +11990,12 @@ function Clear-AUResultData
     foreach ($Name in @('InventoryApps', 'AppFields', 'ExeEntries', 'UnmatchedExeCount', 'WatchingSince', 'ProfilesFound', 'ProfilesRead')) { $Result.$Name = $null }
 }#endfunction
 
+# The version of this App Usage code, and the number of its interface with the inventory script
+# (D56). The module's manifest carries the same version; the interface number changes only when
+# the functions the script calls change.
+$script:AUVersion = '20.1.0'
+$script:AUInterface = 20
+
 function New-AUDeviceColumns
 {
     <#
@@ -11997,7 +12003,7 @@ function New-AUDeviceColumns
     Returns the device columns for row 1, in the spec's order, named for the API mode (Get-AUColumnName).
 .DESCRIPTION
     AppUsageEnabled_b (true: metering was on), WatchingSince_t (Format-AUDate text, or $null),
-    AppUsageScriptVersion_s (the leading number of ScriptVersion), MappingsVersion_s,
+    AppUsageScriptVersion_s ($script:AUVersion, the version of this App Usage code), MappingsVersion_s,
     CustomerMappingsHash_s, UnmatchedExeCount_d, ProfilesFound_d, ProfilesRead_d, and
     AppUsageCollectionStatus_s. The run columns RunId_g,
     RowIndex_d, and RowCount_d are New-AURunRows's. Uses only what Constrained Language Mode allows.
@@ -12006,7 +12012,7 @@ function New-AUDeviceColumns
 .PARAMETER LogAPIMode
     The inventory's $LogAPIMode.
 .PARAMETER ScriptVersion
-    The inventory's $ScriptVersion.
+    The inventory's $ScriptVersion. Not used for a column since D56; kept so callers don't change.
 #>
     param (
         [pscustomobject]$Result,
@@ -12019,11 +12025,8 @@ function New-AUDeviceColumns
     $Columns = [ordered]@{}
     $Columns[(Get-AUColumnName 'AppUsageEnabled' 'b' $LogAPIMode)] = $true
     $Columns[(Get-AUColumnName 'WatchingSince' 't' $LogAPIMode)] = $Watching
-    # The leading number of $ScriptVersion ('19 - August 10, 2026' gives 19), as the samples show; a
-    # version with no leading number is sent as it is, trimmed.
-    $Version = ([string]$ScriptVersion).Trim()
-    if ($Version -match '^(\d+)') { $Version = $Matches[1] }
-    $Columns[(Get-AUColumnName 'AppUsageScriptVersion' 's' $LogAPIMode)] = $Version
+    # The version of this App Usage code (D56), the same from the built-in script and from the module.
+    $Columns[(Get-AUColumnName 'AppUsageScriptVersion' 's' $LogAPIMode)] = [string]$script:AUVersion
     $Columns[(Get-AUColumnName 'MappingsVersion' 's' $LogAPIMode)] = [string]$Result.MappingsVersion
     $Columns[(Get-AUColumnName 'CustomerMappingsHash' 's' $LogAPIMode)] = [string]$Result.CustomerMappingsHash
     $Columns[(Get-AUColumnName 'UnmatchedExeCount' 'd' $LogAPIMode)] = $Result.UnmatchedExeCount
@@ -12040,10 +12043,10 @@ function Invoke-AppUsage
     Runs App Usage for this inventory run and returns what the App Inventory upload needs. Never
     throws, and writes nothing to the console (D28, D40).
 .DESCRIPTION
-    The caller runs it only when $CollectAppMetering is on. It reads the script settings
-    $MinFocusSecondsForUse, $CollectUWPInventory (Store and MSIX apps and their usage, D46),
-    $AppUsageCustomerMappingsPath, $ScriptVersion, $LogAPIMode (the device column names), and
-    $script:AppUsageMappingsEmbedded, and passes them down (F3).
+    The caller runs it only when $CollectAppMetering is on. It reads no variable of the calling
+    script (D56): the caller passes the inventory's settings as parameters, so the same code works
+    inside the script and as a module. It reads $script:AppUsageMappingsEmbedded, which is this
+    code's own, and passes everything down (F3).
     Order: the language mode first, because Constrained Language Mode blocks the .NET calls the rest
     needs (anything but FullLanguage: LanguageMode:<mode>; skipped, D37); then the OS build (below
     26200: UnsupportedOS, no snapshot, D42); then the mappings (Invoke-AURun); then, under the run
@@ -12085,11 +12088,30 @@ function Invoke-AppUsage
     The device's serial number for the ledger and outbox names; read from Win32_BIOS when not given.
 .PARAMETER ComputerName
     The computer name, used when the serial is blank.
+.PARAMETER ScriptVersion
+    The inventory's $ScriptVersion.
+.PARAMETER LogAPIMode
+    The inventory's $LogAPIMode, which names the device columns (Get-AUColumnName).
+.PARAMETER MinFocusSecondsForUse
+    The inventory's $MinFocusSecondsForUse; 1 when it isn't a number.
+.PARAMETER IncludeStoreApps
+    The inventory's $CollectUWPInventory: Store and MSIX apps and their usage (D46).
+.PARAMETER CustomerMappingsPath
+    The inventory's $AppUsageCustomerMappingsPath.
+.PARAMETER MappingsDir
+    The folder to read powerstacks-mappings.json from when no rules are embedded (D41): the
+    script's own folder for a source run, blank otherwise.
 #>
     param (
         [string]$RunId,
         [string]$Serial,
-        [string]$ComputerName = $env:COMPUTERNAME
+        [string]$ComputerName = $env:COMPUTERNAME,
+        [string]$ScriptVersion,
+        [string]$LogAPIMode,
+        [object]$MinFocusSecondsForUse,
+        [bool]$IncludeStoreApps,
+        [string]$CustomerMappingsPath,
+        [string]$MappingsDir
     )
 
     # The script's own preference (powershell.exe -File), whatever the caller's: under Stop, any
@@ -12130,11 +12152,11 @@ function Invoke-AppUsage
             Serial                   = [string]$Serial
             SerialGiven              = $PSBoundParameters.ContainsKey('Serial')
             ComputerName             = [string]$ComputerName
-            IncludeStore             = ($CollectUWPInventory -eq $true)
+            IncludeStore             = ($IncludeStoreApps -eq $true)
             MinFocusSeconds          = $MinFocus
-            CustomerMappingsPath     = [string]$AppUsageCustomerMappingsPath
+            CustomerMappingsPath     = [string]$CustomerMappingsPath
             Embedded                 = [string]$script:AppUsageMappingsEmbedded
-            BesideDir                = [string]$PSScriptRoot
+            BesideDir                = [string]$MappingsDir
             Mappings                 = $null
             CustomerRulesUnavailable = $false
             LedgerPath               = $null
@@ -13100,7 +13122,7 @@ if ($CollectAppInventory)
         Write-CMTraceLog "App Usage is on, calling Invoke-AppUsage..."
         try
         {
-            $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName
+            $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath -MappingsDir $PSScriptRoot
         }
         catch
         {

@@ -180,6 +180,20 @@ BeforeAll {
 
     function Get-TestTokens([object]$Result) { return @($Result.Status -split '; ') }
 
+    # Invoke-AppUsage with the test device's settings, passed the way the inventory's call site
+    # passes them. A test changes a setting by changing its variable before the call.
+    function Invoke-TestAppUsage
+    {
+        param ([string]$RunId, [string]$ComputerName)
+        $Params = @{
+            RunId = $RunId; ScriptVersion = $ScriptVersion; LogAPIMode = $LogAPIMode; MinFocusSecondsForUse = $MinFocusSecondsForUse
+            IncludeStoreApps = ($CollectUWPInventory -eq $true); CustomerMappingsPath = $AppUsageCustomerMappingsPath
+        }
+        if ($PSBoundParameters.ContainsKey('ComputerName')) { $Params.ComputerName = $ComputerName }
+        Invoke-AppUsage @Params
+    }
+
+
     # The default device: a supported build, Full Language, the lock free, a snapshot, three
     # profiles, four apps, and a SRUM read with alpha.exe rows. Each test changes what it needs.
     function Use-TestDevice
@@ -403,7 +417,7 @@ Describe 'App Usage log lines carry no other user''s identity (D18)' {
             Mock Get-AUUsers { Write-Warning "user $($script:UserB) at C:\Users\b"; $script:Users }
             $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA 'omega.exe' 101)) @{ Resource = @([pscustomobject]@{ UserSid = $script:UserA; ExeName = 'omega.exe'; KernelPath = '\Device\HarddiskVolume3\Users\a\AppData\Local\Contoso\omega.exe'; TimeStampUtc = $script:Recent }) }
 
-            $Result = Invoke-AppUsage -RunId $script:Run
+            $Result = Invoke-TestAppUsage -RunId $script:Run
             Get-TestTokens $Result | Should -Not -Contain 'AppUsageFailed'
             # The reads and the stray output were logged ...
             @($script:Logged | Where-Object { $_ -like "*couldn't read omega.exe*" }).Count | Should -BeGreaterThan 0
@@ -435,7 +449,7 @@ Describe 'App Usage log lines carry no other user''s identity (D18)' {
             $script:LeakText = "Access to the path 'C:\Users\au-leak-user\NTUSER.DAT' is denied for $($script:LeakSid)."
             if ($Case -eq 'throws') { Mock Get-AUUsers { throw $script:LeakText } }
             else { Mock Remove-AUSnapshot { $script:LeakText } }
-            $Result = Invoke-AppUsage -RunId $script:Run
+            $Result = Invoke-TestAppUsage -RunId $script:Run
             if ($Case -eq 'throws')
             {
                 Get-TestTokens $Result | Should -Contain 'AppUsageFailed'
@@ -519,7 +533,7 @@ Describe 'Invoke-AppUsage skips' {
 
     It 'reports UnsupportedOS below build 26200 and takes no snapshot (D42)' {
         Mock Get-AUOsBuild { 26100 }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'UnsupportedOS'
         Should -Invoke New-AUWorkDir -Times 0 -Exactly
         Should -Invoke New-AUSnapshot -Times 0 -Exactly
@@ -532,7 +546,7 @@ Describe 'Invoke-AppUsage skips' {
 
     It 'reports AppUsageFailed:OsBuild, not UnsupportedOS, when the build number cannot be read' {
         Mock Get-AUOsBuild { 0 }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'AppUsageFailed:OsBuild'
         Should -Invoke New-AUSnapshot -Times 0 -Exactly
         Should -Invoke Invoke-AUWithLock -Times 0 -Exactly
@@ -542,7 +556,7 @@ Describe 'Invoke-AppUsage skips' {
     It 'reports AppUsageFailed:Serial and skips when the serial number cannot be read' {
         Mock Get-AUSerial { $null }
         $Before = [IO.File]::ReadAllBytes($script:LedgerPath)
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'AppUsageFailed:Serial'
         Should -Invoke Get-AULedgerPath -Times 0 -Exactly
         Should -Invoke Invoke-AUWithLock -Times 0 -Exactly
@@ -553,7 +567,7 @@ Describe 'Invoke-AppUsage skips' {
 
     It 'names the ledger after the computer name when the serial is blank (F44)' {
         Mock Get-AUSerial { '' }
-        $Result = Invoke-AppUsage -RunId $script:Run -ComputerName 'PC-BLANK'
+        $Result = Invoke-TestAppUsage -RunId $script:Run -ComputerName 'PC-BLANK'
         $Result.Status | Should -BeExactly 'OK'
         Should -Invoke Get-AULedgerPath -Times 1 -Exactly -ParameterFilter { $Serial -eq '' -and $ComputerName -eq 'PC-BLANK' }
         $Result.OutboxPath | Should -Match 'AppUsage_PC-BLANK_outbox$'
@@ -561,7 +575,7 @@ Describe 'Invoke-AppUsage skips' {
 
     It 'reports the language mode and skips before the OS check (D37)' {
         Mock Get-AULanguageMode { 'ConstrainedLanguage' }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'LanguageMode:ConstrainedLanguage; skipped'
         $Result.StatusTokens | Should -Be @('LanguageMode:ConstrainedLanguage', 'skipped')
         Should -Invoke Get-AUOsBuild -Times 0 -Exactly
@@ -578,11 +592,9 @@ Describe 'Invoke-AppUsage skips' {
         [IO.File]::WriteAllText($Child, @"
 `$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
 function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
-`$ScriptVersion = 'clm'
-`$LogAPIMode = 'LogIngestionAPI'
 `$LoadRecords = @(. '$Region' *>&1)
 "loadrecords=`$(`$LoadRecords.Count)"
-`$All = @(Invoke-AppUsage -RunId '$($script:Run)' *>&1)
+`$All = @(Invoke-AppUsage -RunId '$($script:Run)' -ScriptVersion 'clm' -LogAPIMode 'LogIngestionAPI' -MinFocusSecondsForUse 1 -IncludeStoreApps `$false -CustomerMappingsPath '' *>&1)
 "outputs=`$(`$All.Count)"
 "status=`$(`$All[0].Status)"
 "column=`$(`$All[0].DeviceColumns['AppUsageCollectionStatus_s'])"
@@ -599,20 +611,20 @@ function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
 
     It 'reports AppUsageBusy when the lock is not acquired, and does nothing under it' {
         Mock Invoke-AUWithLock { [pscustomobject]@{ Acquired = $false; Abandoned = $false; Result = $null; Error = $null } }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'AppUsageBusy'
         Should -Invoke New-AUSnapshot -Times 0 -Exactly
         $Result.InventoryApps | Should -BeNullOrEmpty
         $Result.AppFields | Should -BeNullOrEmpty
         $Result.ExeEntries | Should -BeNullOrEmpty
         $Before = [IO.File]::ReadAllBytes($script:LedgerPath)
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         [IO.File]::ReadAllBytes($script:LedgerPath) | Should -Be $Before
     }
 
     It 'skips the run when our embedded rules are missing (Source None)' {
         $script:AppUsageMappingsEmbedded = ''
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'MappingsUnavailable:Missing'
         Should -Invoke Invoke-AUWithLock -Times 0 -Exactly
         $Result.InventoryApps | Should -BeNullOrEmpty
@@ -624,7 +636,7 @@ function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
         Save-TestLedger @($Entry)
         $Before = [IO.File]::ReadAllBytes($script:LedgerPath)
         $script:AppUsageMappingsEmbedded = ConvertTo-TestEmbedded '{"schemaVersion":1,"powerStacks":{"identityRules":[]}}'
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'MappingsUnavailable:Invalid'
         Should -Invoke Invoke-AUWithLock -Times 0 -Exactly
         [IO.File]::ReadAllBytes($script:LedgerPath) | Should -Be $Before
@@ -632,7 +644,7 @@ function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
 
     It 'skips the run with SrumReadFailed:WorkDirUntrusted when the work root is untrusted' {
         Mock New-AUWorkDir { throw "$($script:AUWorkDirUntrustedStatus): C:\Windows\PowerStacksAppUsage isn't a folder only SYSTEM and Administrators control, so it was left alone." }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'SrumReadFailed:WorkDirUntrusted'
         Get-TestTokens $Result | Should -Not -Contain 'AppUsageFailed'
         Should -Invoke New-AUSnapshot -Times 0 -Exactly
@@ -643,7 +655,7 @@ function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
 
     It 'skips the run with ShadowCopyFailed, and still removes the work folder' {
         Mock New-AUSnapshot { [pscustomobject]@{ WorkDir = $WorkDir; ShadowId = $null; SrumDbPath = $null; HiveCopies = @{}; MachineDomainSid = ''; Status = 'ShadowCopyFailed' } }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'ShadowCopyFailed'
         Should -Invoke Get-AUInstalledApps -Times 0 -Exactly
         Should -Invoke Read-AUSrum -Times 0 -Exactly
@@ -653,7 +665,7 @@ function Write-CMTraceLog { param (`$Message, `$Component, `$Type) }
 
     It 'skips the run with LowDiskSpace, and still removes the work folder (I4)' {
         Mock New-AUSnapshot { [pscustomobject]@{ WorkDir = $WorkDir; ShadowId = $null; SrumDbPath = $null; HiveCopies = @{}; MachineDomainSid = ''; Status = 'LowDiskSpace' } }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Be @('LowDiskSpace')
         $Result.DeviceColumns['AppUsageCollectionStatus_s'] | Should -BeExactly 'LowDiskSpace'
         Should -Invoke Get-AUInstalledApps -Times 0 -Exactly
@@ -668,7 +680,7 @@ Describe 'Invoke-AppUsage never throws and stays silent (D28, D40)' {
 
     It 'turns an unexpected error before the lock into AppUsageFailed' {
         Mock Get-AUOsBuild { throw 'registry gone' }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'AppUsageFailed'
         $Result.InventoryApps | Should -BeNullOrEmpty
         $Result.DeviceColumns['AppUsageCollectionStatus_s'] | Should -BeExactly 'AppUsageFailed'
@@ -676,7 +688,7 @@ Describe 'Invoke-AppUsage never throws and stays silent (D28, D40)' {
 
     It 'turns an error under the lock into AppUsageFailed, with blank results, the budget closed, and the snapshot removed' {
         Mock Get-AUKnownExes { throw 'aggregation failed' }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'AppUsageFailed'
         $Result.InventoryApps | Should -BeNullOrEmpty
         $Result.AppFields | Should -BeNullOrEmpty
@@ -691,7 +703,7 @@ Describe 'Invoke-AppUsage never throws and stays silent (D28, D40)' {
         Mock Get-AUUsers { Write-Host 'host'; Write-Warning 'warning'; Write-Information 'information'; Write-Error 'error'; $script:Users }
         Mock Remove-AUSnapshot { Write-Output 'stray output'; Write-Host 'host again'; Write-Error 'another error' }
         Mock Get-AUServiceBinaries { Write-Warning 'service warning'; @{} }
-        $All = @(Invoke-AppUsage -RunId $script:Run *>&1)
+        $All = @(Invoke-TestAppUsage -RunId $script:Run *>&1)
         $All.Count | Should -Be 1
         $All[0].RunId | Should -BeExactly $script:Run
         $All[0].ExeEntries | Should -Not -BeNullOrEmpty
@@ -702,7 +714,7 @@ Describe 'Invoke-AppUsage never throws and stays silent (D28, D40)' {
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) Write-Error 'Write-CMTraceLog failed: the log is being used by another process.' }
         Mock Get-AUUsers { Write-Error 'stray error'; $script:Users }
         $ErrorActionPreference = 'Stop'
-        try { $All = @(Invoke-AppUsage -RunId $script:Run 2>$null) }
+        try { $All = @(Invoke-TestAppUsage -RunId $script:Run 2>$null) }
         finally { $ErrorActionPreference = 'Continue' }
         $Results = @($All | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
         $Results.Count | Should -Be 1
@@ -716,14 +728,14 @@ Describe 'Invoke-AppUsage results' {
     BeforeEach { Use-TestDevice }
 
     It 'returns the contract fields, with the device columns in the spec order' {
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.PSObject.Properties.Name) | Should -Be @('RunId', 'Status', 'StatusTokens', 'InventoryApps', 'AppFields', 'ExeEntries', 'UnmatchedExeCount', 'WatchingSince',
             'ProfilesFound', 'ProfilesRead', 'MappingsVersion', 'CustomerMappingsHash', 'DeviceColumns', 'LedgerPath', 'OutboxPath', 'Timings')
         $Result.RunId | Should -BeExactly $script:Run
         $Result.Status | Should -BeExactly 'OK'
         @($Result.DeviceColumns.Keys) | Should -Be @('AppUsageEnabled_b', 'WatchingSince_t', 'AppUsageScriptVersion_s', 'MappingsVersion_s', 'CustomerMappingsHash_s',
             'UnmatchedExeCount_d', 'ProfilesFound_d', 'ProfilesRead_d', 'AppUsageCollectionStatus_s')
-        $Result.DeviceColumns['AppUsageScriptVersion_s'] | Should -BeExactly '20'
+        $Result.DeviceColumns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.0'
         $Result.DeviceColumns['MappingsVersion_s'] | Should -BeExactly '2026.11.22.9'
         $Result.DeviceColumns['CustomerMappingsHash_s'] | Should -Match '^[0-9a-f]{64}$'
         $Result.DeviceColumns['WatchingSince_t'] | Should -BeExactly '2026-10-01T08:00:00.0000000Z'
@@ -734,33 +746,53 @@ Describe 'Invoke-AppUsage results' {
         foreach ($Stage in @('Snapshot', 'Discovery', 'LedgerRead', 'SrumRead', 'Merge', 'Facts', 'Aggregation', 'LedgerWrite', 'Total')) { $Result.Timings.Contains($Stage) | Should -BeTrue -Because $Stage }
     }
 
-    It 'sends the leading number of the script version, <Expected>, for <Version> (plan Task 23)' -ForEach @(
-        @{ Version = '19 - August 10, 2026'; Expected = '19' }
-        @{ Version = '20 - test'; Expected = '20' }
-        @{ Version = ' 20'; Expected = '20' }
-        @{ Version = '120-beta'; Expected = '120' }
-        @{ Version = 'clm'; Expected = 'clm' }
-        @{ Version = ''; Expected = '' }
+    It 'reports the module version in AppUsageScriptVersion, whatever the script version is: <Version> (D56)' -ForEach @(
+        @{ Version = '19 - August 10, 2026' }
+        @{ Version = '20 - test' }
+        @{ Version = 'clm' }
+        @{ Version = '' }
     ) {
         $Columns = New-AUDeviceColumns -Result (New-AUFailedResult -RunId $script:Run -LogAPIMode 'LogIngestionAPI' -ScriptVersion $Version) -LogAPIMode 'LogIngestionAPI' -ScriptVersion $Version
-        $Columns['AppUsageScriptVersion_s'] | Should -BeExactly $Expected
+        $Columns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.0'
+        $script:AUVersion | Should -BeExactly '20.1.0'
+        $script:AUInterface | Should -Be 20
+    }
+
+    It 'reads no setting from the caller: different values in the caller''s scope change nothing (D56)' {
+        # The caller's variables say the classic API, Store apps on, and an unsafe customer path.
+        $Good = $script:CustomerPath
+        $script:LogAPIMode = 'DataCollectorAPI'
+        $script:CollectUWPInventory = $true
+        $script:AppUsageCustomerMappingsPath = 'relative\customer-mappings.json'
+        $script:ScriptVersion = 'not the version'
+        $script:MinFocusSecondsForUse = 'abc'
+        $Package = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'
+        $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 50 30 $script:Recent $Package))
+        $script:Merged = $null
+        Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ Rows = $Rows; MinFocus = $MinFocusSeconds } }
+        $Result = Invoke-AppUsage -RunId $script:Run -ScriptVersion '20 - test' -LogAPIMode 'LogIngestionAPI' -MinFocusSecondsForUse 7 -IncludeStoreApps $false -CustomerMappingsPath $Good
+        @($Result.DeviceColumns.Keys) | Should -Contain 'AppUsageCollectionStatus_s'
+        @($Result.DeviceColumns.Keys) | Should -Not -Contain 'AppUsageCollectionStatus'
+        $Result.Status | Should -Not -Match 'InvalidCustomerMappings'
+        @($script:Merged.Rows | Where-Object { $_.ExeInfo -eq $Package }).Count | Should -Be 0
+        $script:Merged.MinFocus | Should -Be 7
     }
 
     It 'names the device columns without suffixes for the classic API' {
         $script:LogAPIMode = 'DataCollectorAPI'
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.DeviceColumns.Keys) | Should -Contain 'AppUsageCollectionStatus'
         @($Result.DeviceColumns.Keys) | Should -Not -Contain 'AppUsageCollectionStatus_s'
     }
 
     It 'gives the run a new GUID when the RunId is not one' {
-        $Result = Invoke-AppUsage -RunId 'not-a-guid'
+        $Result = Invoke-TestAppUsage -RunId 'not-a-guid'
         [guid]::Parse($Result.RunId) | Should -Not -Be ([guid]::Empty)
         Should -Invoke New-AUWorkDir -Times 1 -Exactly -ParameterFilter { $RunId -eq $Result.RunId }
     }
 
     It 'builds the inventory entries and their usage fields from discovery, one per DisplayName' {
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.InventoryApps.AppName) | Should -Be @('Contoso Alpha', 'Contoso Beta', 'Fabrikam Tool')
         @($Result.InventoryApps | Where-Object AppName -eq 'Contoso Beta').AppVersion | Should -BeExactly '1.5'
         $Result.AppFields['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Used'
@@ -778,7 +810,7 @@ Describe 'Invoke-AppUsage results' {
         $script:AppUsageMappingsEmbedded = ConvertTo-TestEmbedded $Shipped
         $Name = 'Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.51.36247'
         $script:Discovery = New-TestDiscovery @{ Apps = @((New-TestApp 'Contoso Alpha'), (New-TestApp $Name 'Microsoft Corporation')) }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.InventoryApps.AppName) | Should -Contain $Name
         $Result.AppFields[$Name].AppUsageStatus | Should -BeExactly 'Component'
         $Result.AppFields['Contoso Alpha'].AppUsageStatus | Should -Not -BeExactly 'Component'
@@ -787,7 +819,7 @@ Describe 'Invoke-AppUsage results' {
     It 'writes the ledger with the merged rows and the stored target' {
         $Facts = New-TestFacts 'alpha.exe'
         Save-TestLedger @((New-TestEntry $script:UserA 'alpha.exe' @{ Facts = $Facts }))
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $Entry = Get-TestLedgerEntry $script:UserA 'alpha.exe'
         Get-TestCounted $Entry | Should -Be 'E1|100=30'
         $Entry.StoredTarget.MatchRuleId | Should -BeExactly 'ps-alpha'
@@ -797,7 +829,7 @@ Describe 'Invoke-AppUsage results' {
 
     It 'reports DiscoveryFailed and leaves the inventory to its own read, but keeps the usage evidence' {
         $script:Discovery = New-TestDiscovery @{ ScopeRead = (New-TestScopeRead @{ Machine = 'Unread' }) }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'DiscoveryFailed'
         $Result.InventoryApps | Should -BeNullOrEmpty
         $Result.AppFields | Should -BeNullOrEmpty
@@ -807,14 +839,14 @@ Describe 'Invoke-AppUsage results' {
 
     It 'reports DiscoveryFailed when a signed-in user was not read' {
         $script:Discovery = New-TestDiscovery @{ ScopeRead = (New-TestScopeRead @{ $script:UserA = 'Unread' }); ProfilesRead = 2 }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'DiscoveryFailed'
         Get-TestTokens $Result | Should -Contain 'ProfileUnread:1'
     }
 
     It 'reports unread profiles, hive copies left loaded, and an unread Windows Installer map' {
         $script:Discovery = New-TestDiscovery @{ ScopeRead = (New-TestScopeRead @{ $script:UserB = 'Unread' }); ProfilesRead = 2; HiveUnloadFailures = 2; MsiFileMapRead = $false }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Tokens = Get-TestTokens $Result
         $Tokens | Should -Contain 'ProfileUnread:1'
         $Tokens | Should -Contain 'HiveUnloadFailed:2'
@@ -829,7 +861,7 @@ Describe 'Invoke-AppUsage results' {
         @{ Case = 'unsafe path'; Token = 'InvalidCustomerMappings:UnsafePath'; Setup = { $script:AppUsageCustomerMappingsPath = 'relative\customer-mappings.json' } }
     ) {
         & $Setup
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain $Token
         $Result.ExeEntries | Should -Not -BeNullOrEmpty
         $Result.DeviceColumns['CustomerMappingsHash_s'] | Should -BeExactly ''
@@ -837,7 +869,7 @@ Describe 'Invoke-AppUsage results' {
 
     It 'reports OK when there is no customer file: the blank hash says so' {
         Remove-Item -LiteralPath $script:CustomerPath
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Result.Status | Should -BeExactly 'OK'
         $Result.ExeEntries | Should -Not -BeNullOrEmpty
         $Result.DeviceColumns['CustomerMappingsHash_s'] | Should -BeExactly ''
@@ -846,7 +878,7 @@ Describe 'Invoke-AppUsage results' {
 
     It 'reports LedgerReset for an unreadable ledger' {
         [IO.File]::WriteAllText($script:LedgerPath, '{ broken')
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'LedgerReset'
     }
 
@@ -854,7 +886,7 @@ Describe 'Invoke-AppUsage results' {
         [IO.File]::WriteAllText($script:LedgerPath, '{"SchemaVersion":1,"WatchingSince":"2026-10-01T00:00:00.0000000Z","Entries":[{"UserSid":"S-1-5-21-1-2-3-1001","ExeInfo":"!!oldtool.exe!2025/01/01:10:00:00!1a2b!","ExeName":"oldtool.exe","FirstSeen":"2026-10-02T09:00:00.0000000Z","Counted":[{"K":"OLDEPOCH|1","F":10.0,"I":6.0,"T":"2026-10-02T09:00:00.0000000Z"}],"ArchivedFocus":7.0,"ArchivedInput":2.0,"LastFocusOrInputTime":null,"LastInteractiveRunTime":null,"LastRanTime":"2026-10-02T09:00:00.0000000Z","Facts":null,"FactsVerified":false,"StoredTarget":null}]}')
         # Files other tests' unreadable ledgers left in the folder don't count.
         $AsideBefore = @(Get-ChildItem -Path (Split-Path -Parent $script:LedgerPath) -Filter '*.corrupt-*.json').Count
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Not -Contain 'LedgerReset'
         $Result.DeviceColumns['WatchingSince_t'] | Should -BeExactly '2026-10-01T00:00:00.0000000Z'
         $Text = [IO.File]::ReadAllText($script:LedgerPath)
@@ -868,7 +900,7 @@ Describe 'Invoke-AppUsage results' {
         $script:Order = New-Object 'System.Collections.Generic.List[string]'
         Mock Invoke-AULedgerFold { $script:Order.Add('Fold') }
         Mock Write-AULedger { $script:Order.Add('Write'); throw 'disk full' }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($script:Order) | Should -Be @('Fold', 'Write')
         Get-TestTokens $Result | Should -Contain 'LedgerWriteFailed'
         Get-TestTokens $Result | Should -Not -Contain 'AppUsageFailed'
@@ -879,7 +911,7 @@ Describe 'Invoke-AppUsage results' {
     It 'logs the time each stage took' {
         $script:Logged = New-Object 'System.Collections.Generic.List[string]'
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) $script:Logged.Add($Message) }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         foreach ($Stage in @('Snapshot', 'Discovery', 'LedgerRead', 'SrumRead', 'Merge', 'Facts', 'Aggregation', 'LedgerWrite'))
         {
             @($script:Logged | Where-Object { $_ -like "App Usage: stage $Stage took * ms." }).Count | Should -Be 1 -Because $Stage
@@ -890,7 +922,7 @@ Describe 'Invoke-AppUsage results' {
         $script:Logged = New-Object 'System.Collections.Generic.List[string]'
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) $script:Logged.Add($Message) }
         Mock New-AUReadBudget { [pscustomobject]@{ Id = 'run-budget'; TimeoutMs = 5000; RemainingMs = 120000; Runspace = $null; ScriptText = $null; Reads = 3; TimedOut = 0; Skipped = 0; UntrustedOwner = 2; Cache = @{}; FixedDrives = $null } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         @($script:Logged | Where-Object { $_ -like 'App Usage: recalculated * 3 timed file reads, 0 timed out, 0 skipped, 2 with an untrusted owner.' }).Count | Should -Be 1
     }
 }
@@ -908,7 +940,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
     ) {
         $script:Srum = New-TestSrum @() $Read
         Mock Merge-AUSrumRecords { }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Should -Invoke Merge-AUSrumRecords -Times 0 -Exactly
         Get-TestTokens $Result | Should -Contain $Token
         $Result.AppFields['Contoso Alpha'].AppUsageStatus | Should -BeNullOrEmpty
@@ -916,7 +948,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
 
     It 'leaves the counted keys unchanged after a failed SRUM read' {
         $script:Srum = New-TestSrum @() @{ Status = 'SrumReadFailed:EsentMissing'; Epoch = $null }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $Entry = Get-TestLedgerEntry $script:UserA 'alpha.exe'
         Get-TestCounted $Entry | Should -Be 'E1|90=40 E1|95=5'
         $Entry.ArchivedFocus | Should -Be 0
@@ -925,7 +957,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
     It 'reports a snapshot that could not copy SRUM, and does not read it' {
         Mock New-AUSnapshot { [pscustomobject]@{ WorkDir = $WorkDir; ShadowId = $null; SrumDbPath = $null; HiveCopies = @{}; MachineDomainSid = $script:MachineDomain; Status = 'SrumReadFailed:CopyFailed' } }
         Mock Merge-AUSrumRecords { }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         Get-TestTokens $Result | Should -Contain 'SrumReadFailed:CopyFailed'
         Should -Invoke Read-AUSrum -Times 0 -Exactly
         Should -Invoke Merge-AUSrumRecords -Times 0 -Exactly
@@ -940,7 +972,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100)) @{ Repaired = $Repaired; Complete = $Complete }
         $script:Merged = $null
         Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ NoArchive = $NoArchive.IsPresent; Rows = $Rows; UserTypes = $UserTypes; Lowest = $LowestAutoIncId; Epoch = $Epoch; MinFocus = $MinFocusSeconds } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $script:Merged.NoArchive | Should -Be $NoArchive
         $script:Merged.Epoch | Should -BeExactly 'E1'
         $script:Merged.MinFocus | Should -Be 1
@@ -948,7 +980,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
 
     It 'archives nothing of a repaired read, end to end' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100)) @{ Epoch = 'E2'; Repaired = $true }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         Get-TestCounted (Get-TestLedgerEntry $script:UserA 'alpha.exe') | Should -Be 'E1|90=40 E1|95=5 E2|100=30'
     }
 
@@ -956,7 +988,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA.ToLowerInvariant() 'alpha.exe' 100), (New-TestRow $script:Gone 'gamma.exe' 101), (New-TestRow $null 'system' 102 0 $script:Recent 'System'))
         $script:Merged = $null
         Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ UserTypes = $UserTypes } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $Types = $script:Merged.UserTypes
         $Types[$script:UserA] | Should -BeExactly 'CloudOnly'
         $Types[$script:UserA.ToLowerInvariant()] | Should -BeExactly 'CloudOnly'
@@ -971,7 +1003,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 50 30 $script:Recent $Package))
         $script:Merged = $null
         Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ Rows = $Rows; Lowest = $LowestAutoIncId } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         @($script:Merged.Rows | Where-Object { $_.ExeInfo -eq $Package }).Count | Should -Be 0
         @($script:Merged.Rows).Count | Should -Be 1
         $script:Merged.Lowest | Should -Be 50
@@ -986,7 +1018,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 200), $Blank, (New-TestRow $script:UserA 'alpha.exe' 150), $Spaces)
         $script:Merged = $null
         Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ Rows = $Rows; Lowest = $LowestAutoIncId } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $script:Merged.Lowest | Should -Be 150
     }
 
@@ -996,7 +1028,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 50 30 $script:Recent $Package))
         $script:Merged = $null
         Mock Merge-AUSrumRecords { $script:Merged = [pscustomobject]@{ Rows = $Rows } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         @($script:Merged.Rows | Where-Object { $_.ExeInfo -eq $Package }).Count | Should -Be 1
         Should -Invoke Get-AUInstalledApps -Times 1 -Exactly -ParameterFilter { $IncludeStore }
     }
@@ -1008,7 +1040,7 @@ Describe 'Invoke-AppUsage and SRUM (F10, F35, carries)' {
         $Ledger = Read-AULedger -Path $script:LedgerPath
         $Ledger.Entries["$($script:UserA)|$Package"] = $Store
         Write-AULedger -Ledger $Ledger -Path $script:LedgerPath
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $Package }).Count | Should -Be 0
         (Read-AULedger -Path $script:LedgerPath).Entries.ContainsKey("$($script:UserA)|$Package") | Should -BeTrue
     }
@@ -1030,7 +1062,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         }
         Mock Get-AUClassification { $script:Calls.Add("Classification:$MatchSection"); [pscustomobject]@{ RuleRole = $null; ClassificationRuleId = $null; Ignored = $false; IgnoreRuleId = $null } }
         Mock Get-AURole { $script:Calls.Add("Role:$($Classification.Ignored)"); 'App' }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $Zeta = @($script:Calls | Select-Object -Last 6)
         $Zeta | Should -Be @('Find:zeta.exe', 'Facts:zeta.exe', 'Identity:zeta.exe', 'Target:None', 'Classification:Customer', 'Role:False')
         # alpha.exe, then zeta.exe (the entries run in key order).
@@ -1042,7 +1074,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         # the stored customer target is retained. PowerStacks' ps-ignore-tool names tool.exe.
         $Stored = [pscustomobject]@{ Section = 'Customer'; MatchRuleId = 'c-tool'; RuleType = 'identity'; TargetPattern = 'Fabrikam Tool*'; TargetPublisher = 'Fabrikam'; ResolvedAppName = 'Fabrikam Tool'; ProductCode = $null; PackageFamily = $null; EvidenceUsed = 'Verified' }
         Save-TestLedger @((New-TestEntry $script:UserA 'tool.exe' @{ Facts = (New-TestFacts 'tool.exe'); StoredTarget = $Stored; LastRanTime = $script:Earlier }))
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Tool = Get-TestExe $Result 'tool.exe'
         $Tool.Count | Should -Be 1
         $Tool[0].MappingSection | Should -BeExactly 'Retained'
@@ -1057,7 +1089,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
             (New-TestEntry $script:UserB 'gamma.exe' @{ Facts = (New-TestFacts 'gamma.exe'); LastRanTime = $script:Earlier })
         )
         $script:Srum = New-TestSrum @((New-TestRow $script:Gone 'gamma.exe' 100 30))
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Gamma = @(Get-TestExe $Result 'gamma.exe')
         # Both users' entries share the build and target, so they combine: Unknown wins over NotInstalled.
         $Gamma.Count | Should -Be 1
@@ -1079,7 +1111,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         Mock Get-AUInstallStatus { if ($null -eq $script:ScopeSeen) { $script:ScopeSeen = $ScopeRead.Clone() }; 'Unmapped' }
         $script:Logged = New-Object 'System.Collections.Generic.List[string]'
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) $script:Logged.Add($Message) }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $script:ScopeSeen[$script:Gone] | Should -BeExactly 'Deleted'
         $script:ScopeSeen[$Dwm] | Should -BeExactly 'NoProfile'
         $script:ScopeSeen[$Umfd] | Should -BeExactly 'NoProfile'
@@ -1099,7 +1131,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         Mock ConvertTo-AUExeUsage { $script:Entries = $Entries; & $script:RealExeUsage -Entries $Entries }
         $script:Logged = New-Object 'System.Collections.Generic.List[string]'
         function Write-CMTraceLog { param ([string]$Message, [string]$Component, [int]$Type) $script:Logged.Add($Message) }
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         foreach ($Sid in @($Dwm, $Service))
         {
             $Entry = @($script:Entries | Where-Object { $_.UserSid -eq $Sid })
@@ -1118,7 +1150,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         Save-TestLedger @((New-TestEntry $script:Gone 'gamma.exe' @{ Facts = (New-TestFacts 'gamma.exe'); LastRanTime = $script:Earlier }))
         $script:Entries = $null
         Mock ConvertTo-AUExeUsage { $script:Entries = $Entries; @() }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         $Entry = @($script:Entries | Where-Object { $_.UserSid -eq $script:Gone })
         $Entry.Count | Should -Be 1
         $Entry[0].InstallStatus | Should -BeExactly 'NotInstalled'
@@ -1131,7 +1163,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
             (New-TestEntry $script:UserA 'noise1.exe' @{ Facts = (New-TestFacts 'noise1.exe' @{ FileCompanyName = 'Noise' }); LastRanTime = $script:Earlier })
             (New-TestEntry $script:UserA 'other.exe' @{ Facts = (New-TestFacts 'other.exe' @{ FileCompanyName = 'Other' }); LastRanTime = $script:Earlier })
         )
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Noise = Get-TestExe $Result 'noise1.exe'
         $Noise.Count | Should -Be 1
         $Noise[0].ClassificationRuleId | Should -BeExactly 'ps-ignore-noise'
@@ -1143,12 +1175,12 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
 
     It 'matches an Unmapped entry absent from SRUM once a new customer rule names its exe (D13)' {
         Save-TestLedger @((New-TestEntry $script:UserA 'beta.exe' @{ Facts = (New-TestFacts 'beta.exe'); LastRanTime = $script:Recent; LastFocusOrInputTime = $script:Recent }))
-        $First = Invoke-AppUsage -RunId $script:Run
+        $First = Invoke-TestAppUsage -RunId $script:Run
         (Get-TestExe $First 'beta.exe')[0].InstallStatus | Should -BeExactly 'Unmapped'
         $First.AppFields['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
 
         Set-TestCustomerFile @($script:CustomerToolRule, $script:CustomerBetaRule)
-        $Second = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString())
+        $Second = Invoke-TestAppUsage -RunId ([guid]::NewGuid().ToString())
         $Beta = Get-TestExe $Second 'beta.exe'
         $Beta[0].MappingSection | Should -BeExactly 'Customer'
         $Beta[0].MappingRuleId | Should -BeExactly 'c-beta'
@@ -1160,7 +1192,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
     It 'clears a stored target whose rule was dropped' {
         $Stored = [pscustomobject]@{ Section = 'Customer'; MatchRuleId = 'c-removed'; RuleType = 'identity'; TargetPattern = 'Contoso Old*'; TargetPublisher = 'Contoso'; ResolvedAppName = 'Contoso Old'; ProductCode = $null; PackageFamily = $null; EvidenceUsed = 'Verified' }
         Save-TestLedger @((New-TestEntry $script:UserA 'old.exe' @{ Facts = (New-TestFacts 'old.exe'); StoredTarget = $Stored; LastRanTime = $script:Earlier }))
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         (Get-TestExe $Result 'old.exe')[0].MappingSection | Should -BeExactly 'None'
         (Get-TestLedgerEntry $script:UserA 'old.exe').StoredTarget | Should -BeNullOrEmpty
     }
@@ -1169,7 +1201,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         $Stored = [pscustomobject]@{ Section = 'Customer'; MatchRuleId = 'c-removed'; RuleType = 'identity'; TargetPattern = 'Contoso Old*'; TargetPublisher = 'Contoso'; ResolvedAppName = 'Contoso Old'; ProductCode = $null; PackageFamily = $null; EvidenceUsed = 'Verified' }
         Save-TestLedger @((New-TestEntry $script:UserA 'old.exe' @{ Facts = (New-TestFacts 'old.exe'); StoredTarget = $Stored; LastRanTime = $script:Earlier }))
         [IO.File]::WriteAllText($script:CustomerPath, '{ not json')
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         (Get-TestExe $Result 'old.exe')[0].MappingSection | Should -BeExactly 'Retained'
         (Get-TestLedgerEntry $script:UserA 'old.exe').StoredTarget.MatchRuleId | Should -BeExactly 'c-removed'
     }
@@ -1186,7 +1218,7 @@ Describe 'Invoke-AppUsage recalculates every entry (D13, F16, F17, F22, F29)' {
         }
         Mock Find-AUExePath { [pscustomobject]@{ Path = 'C:\Apps\delta.exe'; Verified = $true } }
         Mock Get-AUExeFacts { New-TestFacts 'delta.exe' @{ RunPath = $Path; FileCompanyName = 'Delta' } }
-        $null = Invoke-AppUsage -RunId $script:Run
+        $null = Invoke-TestAppUsage -RunId $script:Run
         Should -Invoke Find-AUExePath -Times 1 -Exactly -ParameterFilter { $ExeInfo.ExeName -eq 'delta.exe' -and $ReadBudget.Id -eq 'run-budget' -and @($KernelPaths) -contains '\Device\HarddiskVolume3\Apps\delta.exe' }
         Should -Invoke Find-AUExePath -Times 0 -Exactly -ParameterFilter { $ExeInfo.ExeName -eq 'alpha.exe' }
         Should -Invoke Get-AUExeFacts -Times 1 -Exactly -ParameterFilter { $Path -eq 'C:\Apps\delta.exe' -and $ReadBudget.Id -eq 'run-budget' -and $ExeInfoText -eq (New-TestExeInfo 'delta.exe') }
@@ -1295,7 +1327,7 @@ Describe 'Packaged IDs end to end (D53 a)' {
 
     It 'heals a stale ledger entry: the exe name from the ID, mapped by ps-own-store, and the app Used (Review Focus 1)' {
         $script:CollectUWPInventory = $true
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Teams = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:TeamsInfo })
         $Teams.Count | Should -Be 1
         $Teams[0].ExeName | Should -BeExactly 'msedgewebview2.exe'
@@ -1315,7 +1347,7 @@ Describe 'Packaged IDs end to end (D53 a)' {
 
     It 'leaves packaged entries out of the output when Store inventory is off, never as an unmapped Win32 exe (Review Focus 2)' {
         $script:CollectUWPInventory = $false
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:TeamsInfo }).Count | Should -Be 0
         @($Result.ExeEntries | Where-Object { ([string]$_.ExeName).Contains('!') }).Count | Should -Be 0
         @($Result.ExeEntries | Where-Object { $_.ExeName -eq 'msedgewebview2.exe' }).Count | Should -Be 0
@@ -1349,7 +1381,7 @@ Describe 'Packaged exe keys never collide with Win32 exe names (D30, D53 a)' {
         $script:Discovery.Apps = @($script:Discovery.Apps) + @($Notes)
         $script:Srum = New-TestSrum @((New-TestRow $script:UserA 'alpha.exe' 100), (New-TestRow $script:UserA '' 101 30 $script:Recent $script:Win32Broker))
 
-        $Result = Invoke-AppUsage -RunId $script:Run
+        $Result = Invoke-TestAppUsage -RunId $script:Run
         $Mapped = @($Result.ExeEntries | Where-Object { $_.ExeInfo -eq $script:NotesBroker })
         $Mapped.Count | Should -Be 1
         $Mapped[0].ExeName | Should -BeExactly 'runtimebroker.exe'

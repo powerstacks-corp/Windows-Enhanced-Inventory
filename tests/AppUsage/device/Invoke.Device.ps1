@@ -112,8 +112,8 @@ $Ledger = Get-AULedgerPath -Serial (Get-AUSerial) -ComputerName $env:COMPUTERNAM
 $Out.LedgerExistedBefore = [IO.File]::Exists($Ledger)
 try
 {
-    $Out.Run1 = Get-RunSummary (Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) *>&1)
-    $Out.Run2 = Get-RunSummary (Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) *>&1)
+    $Out.Run1 = Get-RunSummary (Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath *>&1)
+    $Out.Run2 = Get-RunSummary (Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath *>&1)
 }
 catch { $Out.Error = "$($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)" }
 
