@@ -270,6 +270,35 @@ Describe 'App Inventory with metering on' {
         $Run.Response | Should -Match '^204 : Upload payload size is [\d.]+Kb \(1 row\) $'
     }
 
+    It 'a wrong setting doesn''t stop the inventory: the rows are sent, its default is used, and the status carries ConfigInvalid (D56)' {
+        $Run = Invoke-TestMetered -Settings @{ MinFocusSecondsForUse = 'abc' }
+        @($Run.Errors).Count | Should -Be 0
+        $Run.Sends.Count | Should -Be 1
+        $Row = ConvertFrom-TestSend $Run.Sends[0]
+        @($Row.AppUsageCollectionStatus_s -split '; ') | Should -Contain 'ConfigInvalid:MinFocusSecondsForUse'
+        $Apps = ConvertFrom-TestJsonArray (Expand-TestInventoryPieces (Get-TestRowPieces $Row 'InstalledApps'))
+        @($Apps).Count | Should -Be 5
+        @($Run.Log | Where-Object { $_ -match 'the setting \$MinFocusSecondsForUse must be a whole number of 1 or more' }).Count | Should -Be 1
+    }
+
+    It 'good settings add nothing to the status or the log (D56)' {
+        $Run = Invoke-TestMetered
+        (ConvertFrom-TestSend $Run.Sends[0]).AppUsageCollectionStatus_s | Should -Not -Match 'ConfigInvalid'
+        @($Run.Log | Where-Object { $_ -match 'the setting \$' }).Count | Should -Be 0
+    }
+
+    It 'treats $CollectAppMetering given as text as off: version 19''s upload, with an error line in the log (D56)' {
+        Mock Invoke-AppUsage { throw 'App Usage must not run when the setting is wrong.' }
+        $Off = Invoke-TestAppInventory -ScriptText $script:ScriptText -Apps (New-TestV19Apps)
+        $Run = Invoke-TestMetered -Settings @{ CollectAppMetering = 'False' }
+        Should -Invoke Invoke-AppUsage -Times 0 -Exactly
+        @($Run.Errors).Count | Should -Be 0
+        @($Run.MainApp.PSObject.Properties.Name) | Should -Be @($Off.MainApp.PSObject.Properties.Name)
+        $Run.Sends[0].Text | Should -BeExactly $Off.Sends[0].Text
+        @($Run.Log | Where-Object { $_ -match 'the setting \$CollectAppMetering must be \$true or \$false, but it''s text in quotation marks' }).Count | Should -Be 1
+        @($Off.Log | Where-Object { $_ -match 'the setting \$' }).Count | Should -Be 0
+    }
+
     It 'uses the inventory''s own read and reports DiscoveryFailed when the all-profile read fails (D36)' {
         $script:Discovery = New-TestDiscovery -Failed
         $Off = Invoke-TestAppInventory -ScriptText $script:ScriptText -Apps (New-TestV19Apps)

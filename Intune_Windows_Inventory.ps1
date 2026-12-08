@@ -11371,6 +11371,132 @@ function Add-AUStatusToken
     }
     if (-not $Tokens.Contains($Text)) { $Tokens.Add($Text) }
 }#endfunction
+
+# The App Usage settings the inventory script checks before it uses them (D56): the kind of value
+# each must hold, the value used when it's wrong, and that value in words for the log.
+$script:AUSettingRules = @(
+    @{ Name = 'CollectAppMetering'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
+    @{ Name = 'MinFocusSecondsForUse'; Kind = 'WholeNumber'; Default = 1; DefaultText = '1' }
+    @{ Name = 'AppUsageCustomerMappingsPath'; Kind = 'Text'; Default = ''; DefaultText = 'a blank value' }
+    @{ Name = 'AppUsageModuleSigner'; Kind = 'Signer'; Default = ''; DefaultText = 'a blank value' }
+)
+
+function Test-AUSettings
+{
+    <#
+.SYNOPSIS
+    Checks the inventory script's App Usage settings and returns the values to use (D56). Never throws.
+.DESCRIPTION
+    A wrong setting gets its default, which is always the safe choice (off, 1, or blank), one error
+    line in the log, and a ConfigInvalid:<setting> status token. Every wrong setting is reported in
+    the same call. A log line names the setting, says what's wrong and what the script did, and says
+    how to fix it; it never prints the value, which can hold a path or a secret.
+    A switch must be a real $true or $false: text counts as on in PowerShell whatever it says, so
+    "False" in quotation marks would turn a setting on. While $CollectAppMetering isn't $true nothing
+    else is used, so nothing else is checked.
+    Returns a PSCustomObject: Values (a hashtable of setting name to the value to use, for each name
+    checked) and Tokens (string[], one ConfigInvalid:<setting> for each wrong setting).
+.PARAMETER Settings
+    Setting name (without $) to its value as the script has it. A name that isn't there is a setting
+    whose line was deleted.
+.PARAMETER Names
+    The settings to check, of those on $script:AUSettingRules. The modular script adds
+    AppUsageModuleSigner.
+#>
+    param (
+        [Collections.IDictionary]$Settings,
+        [string[]]$Names = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
+    )
+
+    $Values = @{}
+    $Tokens = New-Object 'System.Collections.Generic.List[string]'
+    try
+    {
+        if ($null -eq $Settings) { $Settings = @{} }
+        foreach ($Rule in $script:AUSettingRules)
+        {
+            $Name = [string]$Rule.Name
+            if (@($Names) -notcontains $Name) { continue }
+            $Values[$Name] = $Rule.Default
+            $Problem = $null
+            if (-not $Settings.Contains($Name))
+            {
+                $Problem = "the setting `$$Name is missing, so the script used $($Rule.DefaultText). To fix it, restore the line from the original script."
+            }
+            else
+            {
+                $Value = $Settings[$Name]
+                if ($Rule.Kind -eq 'Switch')
+                {
+                    if ($Value -is [bool]) { $Values[$Name] = $Value }
+                    else
+                    {
+                        $What = 'a value of another kind'
+                        $Why = "That isn't `$true or `$false"
+                        $Fix = "set it to `$true or `$false"
+                        if ($null -eq $Value -or ($Value -is [string] -and $Value.Trim() -eq ''))
+                        {
+                            $What = 'empty'
+                            $Why = "An empty value isn't `$true or `$false"
+                        }
+                        elseif ($Value -is [string])
+                        {
+                            $What = 'text in quotation marks'
+                            $Why = 'Text always counts as on'
+                            if ($Value.Trim() -match '^\$?(true|false)$') { $Fix = 'remove the quotation marks' }
+                            else { $Fix = "set it to `$true or `$false, without quotation marks" }
+                        }
+                        elseif ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte])
+                        {
+                            $What = 'a number'
+                            $Why = "A number isn't `$true or `$false"
+                        }
+                        $Problem = "the setting `$$Name must be `$true or `$false, but it's $What. $Why, so the script treated it as `$false. To fix it, $Fix."
+                    }
+                }
+                elseif ($Rule.Kind -eq 'WholeNumber')
+                {
+                    $Number = $null
+                    if ($Value -is [int] -or $Value -is [long] -or $Value -is [int16] -or $Value -is [byte]) { $Number = [long]$Value }
+                    elseif (($Value -is [double] -or $Value -is [decimal] -or $Value -is [single]) -and [double]$Value -eq [Math]::Floor([double]$Value) -and [double]$Value -le 2147483647)
+                    {
+                        $Number = [long]$Value
+                    }
+                    if ($null -ne $Number -and $Number -ge 1) { $Values[$Name] = $Number }
+                    else { $Problem = "the setting `$$Name must be a whole number of 1 or more, so the script used $($Rule.DefaultText). To fix it, set it to a whole number such as 1, without quotation marks." }
+                }
+                elseif ($Rule.Kind -eq 'Text')
+                {
+                    if ($Value -is [string]) { $Values[$Name] = $Value }
+                    else { $Problem = "the setting `$$Name must be text in quotation marks: the path of your mapping rules file, or '' for none. The script used a blank value, so your rules aren't read. To fix it, put the path in quotation marks." }
+                }
+                elseif ($Rule.Kind -eq 'Signer')
+                {
+                    # A certificate thumbprint, or the ID (an EKU) of one Artifact Signing certificate
+                    # profile. 1.3.6.1.4.1.311.97.1.0 is on every Artifact Signing public certificate,
+                    # so it names no one; an ID needs at least four numbers after 97.
+                    $Text = ''
+                    if ($Value -is [string]) { $Text = ($Value -replace '\s', '') }
+                    if ($Text -match '^[0-9A-Fa-f]{40}$') { $Values[$Name] = $Text.ToUpperInvariant() }
+                    elseif ($Text -match '^1\.3\.6\.1\.4\.1\.311\.97(\.[0-9]+){4,}$') { $Values[$Name] = $Text }
+                    else { $Problem = "the setting `$$Name must be a certificate thumbprint (40 characters, 0 to 9 and A to F) or the ID of an Artifact Signing certificate profile, which starts with 1.3.6.1.4.1.311.97. Without it no module can be trusted, so App Usage can't load. To fix it, use the value from the script as PowerStacks published it, or your own signer." }
+                }
+            }
+            if ($Problem)
+            {
+                $Tokens.Add("ConfigInvalid:$Name")
+                try { Write-AULog $Problem -Type 3 } catch { }
+            }
+            # App Usage off: nothing else is used, so nothing else is checked.
+            if ($Name -eq 'CollectAppMetering' -and $Values[$Name] -ne $true) { break }
+        }
+    }
+    catch
+    {
+        try { Write-AULog "the settings couldn't be checked: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+    }
+    return [pscustomobject]@{ Values = $Values; Tokens = $Tokens.ToArray() }
+}#endfunction
 # END APPUSAGE CORE
 
 function Get-AUOsBuild
@@ -13161,6 +13287,34 @@ if ($CollectAppInventory)
     # App Usage (software metering) runs only with $CollectAppMetering on. With it off, this section
     # runs exactly version 19's code. No App Usage failure stops or changes the inventory, and the
     # exit code is the inventory's (D28); App Usage's result goes in AppUsageCollectionStatus_s.
+    # The App Usage settings are checked before they're used (D56): a wrong one is logged with how to
+    # fix it, its safe default is used, and the status gets ConfigInvalid:<setting>. Nothing here can
+    # stop the inventory. While $CollectAppMetering is a real $false, nothing else is checked, and a
+    # wrong $CollectAppMetering counts as off, so its error is in the log only.
+    $AUSettingTokens = @()
+    try
+    {
+        $AUSettingNames = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
+        $AURawSettings = @{}
+        foreach ($AUSettingName in $AUSettingNames)
+        {
+            $AUVariable = Get-Variable -Name $AUSettingName -ErrorAction SilentlyContinue
+            if ($null -ne $AUVariable) { $AURawSettings[$AUSettingName] = $AUVariable.Value }
+        }
+        $AUChecked = Test-AUSettings -Settings $AURawSettings -Names $AUSettingNames
+        $CollectAppMetering = ($AUChecked.Values['CollectAppMetering'] -eq $true)
+        if ($CollectAppMetering)
+        {
+            $MinFocusSecondsForUse = $AUChecked.Values['MinFocusSecondsForUse']
+            $AppUsageCustomerMappingsPath = $AUChecked.Values['AppUsageCustomerMappingsPath']
+        }
+        $AUSettingTokens = @($AUChecked.Tokens)
+    }
+    catch
+    {
+        Write-CMTraceLog "App Usage settings could not be checked, so they are used as they are: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+    }
+
     $AUResult = $null
     if ($CollectAppMetering)
     {
@@ -13184,6 +13338,22 @@ if ($CollectAppInventory)
             {
                 Write-CMTraceLog "App Usage result could not be built: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
                 $AUResult = $null
+            }
+        }
+        if ($AUResult -and $AUSettingTokens.Count -gt 0)
+        {
+            # The wrong settings go in the status, after what the run itself reported.
+            try
+            {
+                $AUTokenList = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($AUToken in @($AUResult.StatusTokens) + @($AUSettingTokens)) { Add-AUStatusToken $AUTokenList $AUToken }
+                $AUResult.StatusTokens = $AUTokenList.ToArray()
+                $AUResult.Status = Format-AUStatus $AUResult.StatusTokens
+                if ($AUResult.DeviceColumns) { $AUResult.DeviceColumns[(Get-AUColumnName 'AppUsageCollectionStatus' 's' $LogAPIMode)] = $AUResult.Status }
+            }
+            catch
+            {
+                Write-CMTraceLog "App Usage setting problems could not be added to the status: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
             }
         }
         if ($AUResult)
