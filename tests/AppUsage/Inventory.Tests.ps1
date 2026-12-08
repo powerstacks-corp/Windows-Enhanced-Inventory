@@ -281,6 +281,20 @@ Describe 'App Inventory with metering on' {
         @($Run.Log | Where-Object { $_ -match 'the setting \$MinFocusSecondsForUse must be a whole number of 1 or more' }).Count | Should -Be 1
     }
 
+    It 'keeps a status value it doesn''t know when it adds ConfigInvalid: a newer module''s values reach the upload as they are (D56)' {
+        # The modular script accepts a newer module, which can report values this script's own list doesn't have.
+        Mock Invoke-AppUsage {
+            $Result = New-AUFailedResult -RunId $RunId -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
+            $Result.StatusTokens = @('DiscoveryFailed', 'ValueFromANewerModule:7')
+            $Result.Status = 'DiscoveryFailed; ValueFromANewerModule:7'
+            $Result
+        }
+        $script:SentTokens = $null
+        Mock Send-AUInventoryRun { $script:SentTokens = @($StatusTokens); throw 'the test stops the send here' }
+        [void](Invoke-TestMetered -Settings @{ MinFocusSecondsForUse = 'abc' })
+        $script:SentTokens | Should -Be @('DiscoveryFailed', 'ValueFromANewerModule:7', 'ConfigInvalid:MinFocusSecondsForUse')
+    }
+
     It 'good settings add nothing to the status or the log (D56)' {
         $Run = Invoke-TestMetered
         (ConvertFrom-TestSend $Run.Sends[0]).AppUsageCollectionStatus_s | Should -Not -Match 'ConfigInvalid'

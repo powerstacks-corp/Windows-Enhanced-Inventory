@@ -13675,10 +13675,17 @@ if ($CollectAppInventory)
             # The wrong settings go in the status, after what the run itself reported.
             try
             {
+                # The run's own values are kept as they are, never checked against this script's
+                # list: the modular script accepts a newer module, which can report values this
+                # script doesn't know. Only the setting values, which are this script's, are checked.
                 $AUTokenList = New-Object 'System.Collections.Generic.List[string]'
-                foreach ($AUToken in @($AUResult.StatusTokens) + @($AUSettingTokens)) { Add-AUStatusToken $AUTokenList $AUToken }
+                foreach ($AUToken in @($AUResult.StatusTokens))
+                {
+                    if (-not [string]::IsNullOrWhiteSpace($AUToken) -and $AUToken -cne 'OK' -and -not $AUTokenList.Contains($AUToken)) { $AUTokenList.Add($AUToken) }
+                }
+                foreach ($AUToken in @($AUSettingTokens)) { Add-AUStatusToken $AUTokenList $AUToken }
                 $AUResult.StatusTokens = $AUTokenList.ToArray()
-                $AUResult.Status = Format-AUStatus $AUResult.StatusTokens
+                $AUResult.Status = ($AUResult.StatusTokens -join '; ')
                 if ($AUResult.DeviceColumns) { $AUResult.DeviceColumns[(Get-AUColumnName 'AppUsageCollectionStatus' 's' $LogAPIMode)] = $AUResult.Status }
             }
             catch
