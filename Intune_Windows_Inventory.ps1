@@ -12851,7 +12851,8 @@ function Import-AUModule
         Import-Module -Name $ManifestPath -Force -DisableNameChecking -ErrorAction Stop
         $Answer = Initialize-AUModule -Log $Log
         if ($null -eq $Answer -or [int]$Answer.Interface -ne [int]$script:AUInterface) { throw "the module answered with interface '$($Answer.Interface)', not $($script:AUInterface)." }
-        Write-AULog "loaded the App Usage module, version $($Answer.Version)."
+        # The module is loaded whether or not this line can be written.
+        try { Write-AULog "loaded the App Usage module, version $($Answer.Version)." } catch { }
         return $true
     }
     catch

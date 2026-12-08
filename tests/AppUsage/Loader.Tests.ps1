@@ -250,6 +250,13 @@ Describe 'Import-AUModule and Initialize-AUEngine' {
         $script:Lines | Should -Contain 'App Usage: loaded the App Usage module, version 20.1.0.'
     }
 
+    It 'still loads when writing the log line about it fails' {
+        Mock Write-CMTraceLog { throw 'the log is locked' }
+        $Folder = New-TestModuleVersion $script:Root '20.1.0'
+        Import-AUModule -ManifestPath (Join-Path $Folder 'PowerStacks.Intune.AppUsage.psd1') -Log { } | Should -BeTrue
+        (Get-Module PowerStacks.Intune.AppUsage).Version | Should -Be ([version]'20.1.0')
+    }
+
     It 'answers $false, unloads it, and doesn''t throw when <Case>' -ForEach @(
         @{ Case = 'the module throws while it loads'; Body = "throw 'broken module'"; Interface = 20 }
         @{ Case = 'the module answers with another interface number'; Body = ''; Interface = 21 }
