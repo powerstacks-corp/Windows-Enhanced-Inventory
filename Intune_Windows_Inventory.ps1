@@ -212,6 +212,10 @@ $CollectUWPInventory = $false # Set to true to collect UWP (modern app) inventor
 $CollectAppMetering = $false # Set to true to collect App Usage (software metering): which installed apps are used, from SRUM. Windows 11 25H2 and later. Store app usage follows $CollectUWPInventory.
 $MinFocusSecondsForUse = 1 # App Usage: seconds of focus that count as a use.
 $AppUsageCustomerMappingsPath = 'C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json' # App Usage: your own mapping rules, if you deliver this file. Your rules win over ours.
+# BEGIN APPUSAGE MODULE SETTINGS
+# App Usage module settings. This script doesn't hold the App Usage code: it loads the PowerStacks.Intune.AppUsage module from C:\Program Files\WindowsPowerShell\Modules, and only a version signed by the signer below.
+$AppUsageModuleSigner = '<stamped by the build>' # App Usage module: who must have signed it. PowerStacks by default. Change it only if you sign the module yourself: your certificate's thumbprint.
+# END APPUSAGE MODULE SETTINGS
 
 #Warranty keys
 $WarrantyDellClientID = "<ENTER YOUR DELL WARRANTY CLIENT ID HERE>"
@@ -12607,6 +12611,292 @@ function Format-AUInventoryResponse
 }#endfunction
 #endregion APPUSAGE
 
+#region APPUSAGELOADER
+# The modular script's loader (D56). The modular script has only the core blocks of the App Usage
+# code; the rest comes from the PowerStacks.Intune.AppUsage module on the device. These functions
+# find the newest version there that this script accepts, check its signature, and load it. The
+# release build empties this region in the built-in script. Keep this region ASCII.
+
+$script:AUModuleName = 'PowerStacks.Intune.AppUsage'
+# The only files a version folder may hold. PSGetModuleInfo.xml is the note PowerShellGet leaves in
+# a folder it installed; PowerShell never runs it.
+$script:AUModuleCodeFiles = @('PowerStacks.Intune.AppUsage.psd1', 'PowerStacks.Intune.AppUsage.psm1')
+$script:AUModuleOtherFiles = @('PSGetModuleInfo.xml')
+# Manifest keys that would make PowerShell load something besides the module's own .psm1.
+$script:AUModuleForbiddenKeys = @('ScriptsToProcess', 'NestedModules', 'RequiredAssemblies', 'RequiredModules', 'TypesToProcess', 'FormatsToProcess')
+
+function Get-AUModulesRoot
+{
+    <#
+.SYNOPSIS
+    Returns the all-users modules folder, C:\Program Files\WindowsPowerShell\Modules: the only place
+    the script loads the module from, because only administrators and SYSTEM can write there.
+#>
+    return (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell\Modules')
+}#endfunction
+
+function Test-AUModuleFolderTrusted
+{
+    <#
+.SYNOPSIS
+    Tests whether a folder may hold the module: it exists, it's a real folder (not a junction or
+    another link), and it's under the trusted root.
+.PARAMETER Path
+    The folder.
+.PARAMETER Root
+    The trusted root: Program Files, which only administrators and SYSTEM can write. Tests give
+    another folder.
+#>
+    param (
+        [string]$Path,
+        [string]$Root = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+        $Full = [IO.Path]::GetFullPath($Path)
+        if ([string]::IsNullOrWhiteSpace($Root)) { return $false }
+        $Under = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+        if (-not $Full.StartsWith($Under, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $Item = Get-Item -LiteralPath $Full -Force -ErrorAction Stop
+        if (-not $Item.PSIsContainer) { return $false }
+        if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        return $true
+    }
+    catch { return $false }
+}#endfunction
+
+function Test-AUSignerMatch
+{
+    <#
+.SYNOPSIS
+    Tests whether a signing certificate is the trusted signer: its thumbprint equals the signer, or
+    the signer (an Artifact Signing certificate profile ID) is one of its enhanced key usages.
+.PARAMETER Certificate
+    The signer certificate of a signature.
+.PARAMETER Signer
+    The trusted signer, as Test-AUSettings returned it.
+#>
+    param (
+        [object]$Certificate,
+        [string]$Signer
+    )
+
+    if ($null -eq $Certificate -or [string]::IsNullOrWhiteSpace($Signer)) { return $false }
+    if ($Signer -match '^[0-9A-Fa-f]{40}$') { return ([string]$Certificate.Thumbprint -eq $Signer) }
+    foreach ($Extension in @($Certificate.Extensions))
+    {
+        if ($Extension -isnot [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) { continue }
+        foreach ($Usage in $Extension.EnhancedKeyUsages)
+        {
+            if ([string]$Usage.Value -ceq $Signer) { return $true }
+        }
+    }
+    return $false
+}#endfunction
+
+function Test-AUModuleSignature
+{
+    <#
+.SYNOPSIS
+    Tests whether a module version folder may be loaded: it holds only the module's two code files,
+    both carry a valid, time-stamped signature of the trusted signer, and the manifest loads nothing
+    but the module's own .psm1. Logs why a folder is refused. Never throws.
+.PARAMETER Folder
+    The version folder.
+.PARAMETER Signer
+    The trusted signer: a certificate thumbprint or an Artifact Signing certificate profile ID.
+#>
+    param (
+        [string]$Folder,
+        [string]$Signer
+    )
+
+    $Label = Split-Path -Leaf $Folder
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Signer)) { Write-AULog "module version $Label isn't used: no trusted signer is set." -Type 2; return $false }
+        $Items = @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop)
+        foreach ($Item in $Items)
+        {
+            if ($Item.PSIsContainer -or ((@($script:AUModuleCodeFiles) + @($script:AUModuleOtherFiles)) -notcontains $Item.Name))
+            {
+                Write-AULog "module version $Label isn't used: its folder holds something besides the module's own files." -Type 2
+                return $false
+            }
+        }
+        foreach ($File in $script:AUModuleCodeFiles)
+        {
+            $Path = Join-Path $Folder $File
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-AULog "module version $Label isn't used: $File isn't there." -Type 2; return $false }
+            $Signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            if ([string]$Signature.Status -ne 'Valid') { Write-AULog "module version $Label isn't used: the signature of $File is $($Signature.Status)." -Type 2; return $false }
+            if ($null -eq $Signature.TimeStamperCertificate) { Write-AULog "module version $Label isn't used: the signature of $File has no time stamp." -Type 2; return $false }
+            if (-not (Test-AUSignerMatch $Signature.SignerCertificate $Signer)) { Write-AULog "module version $Label isn't used: $File isn't signed by the trusted signer." -Type 2; return $false }
+        }
+        $Manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $Folder $script:AUModuleCodeFiles[0]) -ErrorAction Stop
+        foreach ($Key in $script:AUModuleForbiddenKeys)
+        {
+            if ($Manifest.ContainsKey($Key)) { Write-AULog "module version $Label isn't used: its manifest has $Key." -Type 2; return $false }
+        }
+        if ([string]$Manifest.RootModule -ne $script:AUModuleCodeFiles[1]) { Write-AULog "module version $Label isn't used: its manifest names another root module." -Type 2; return $false }
+        if ([string]$Manifest.ModuleVersion -ne $Label) { Write-AULog "module version $Label isn't used: its manifest gives another version." -Type 2; return $false }
+        return $true
+    }
+    catch
+    {
+        try { Write-AULog "module version $Label isn't used: it couldn't be checked: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $false
+    }
+}#endfunction
+
+function Find-AUInstalledModule
+{
+    <#
+.SYNOPSIS
+    Finds the newest module version on the device that this script accepts and that passes the
+    signature check. Never throws.
+.DESCRIPTION
+    A version is accepted when its first number is the interface number and it's at or above the
+    minimum. Returns ManifestPath and Version, or ManifestPath $null with Reason: NotInstalled (no
+    module there, or its folder isn't a real folder under Program Files), VersionUnsupported (only
+    versions outside the range), or SignatureInvalid (versions in range, none passes).
+.PARAMETER ModulesRoot
+    The modules folder (Get-AUModulesRoot).
+.PARAMETER Interface
+    $script:AUInterface.
+.PARAMETER MinimumVersion
+    $script:AUVersion: the module version this script was built with.
+.PARAMETER Signer
+    The trusted signer.
+.PARAMETER TrustedRoot
+    The folder the module must be under: Program Files. Tests give another folder.
+#>
+    param (
+        [string]$ModulesRoot,
+        [int]$Interface,
+        [version]$MinimumVersion,
+        [string]$Signer,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    $Result = [pscustomobject]@{ ManifestPath = $null; Version = $null; Reason = 'NotInstalled' }
+    try
+    {
+        $Base = Join-Path $ModulesRoot $script:AUModuleName
+        if (-not (Test-Path -LiteralPath $Base)) { return $Result }
+        if (-not (Test-AUModuleFolderTrusted -Path $Base -Root $TrustedRoot))
+        {
+            Write-AULog "the module folder isn't used: it isn't a real folder under Program Files." -Type 2
+            return $Result
+        }
+        $Versions = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($Item in @(Get-ChildItem -LiteralPath $Base -Force -ErrorAction Stop))
+        {
+            $Parsed = $null
+            if ($Item.PSIsContainer -and $Item.Name -match '^\d+\.\d+\.\d+$' -and [version]::TryParse($Item.Name, [ref]$Parsed)) { $Versions.Add([pscustomobject]@{ Version = $Parsed; Path = $Item.FullName }) }
+        }
+        if ($Versions.Count -eq 0) { return $Result }
+        $InRange = @($Versions | Where-Object { $_.Version.Major -eq $Interface -and $_.Version -ge $MinimumVersion } | Sort-Object -Property Version -Descending)
+        if ($InRange.Count -eq 0)
+        {
+            Write-AULog "no module version on the device is one this script accepts ($Interface.x at or above $MinimumVersion): $(@($Versions | ForEach-Object { $_.Version.ToString() }) -join ', ')." -Type 2
+            $Result.Reason = 'VersionUnsupported'
+            return $Result
+        }
+        $Result.Reason = 'SignatureInvalid'
+        foreach ($Candidate in $InRange)
+        {
+            if (-not (Test-AUModuleFolderTrusted -Path $Candidate.Path -Root $TrustedRoot))
+            {
+                Write-AULog "module version $($Candidate.Version) isn't used: its folder isn't a real folder under Program Files." -Type 2
+                continue
+            }
+            if (Test-AUModuleSignature -Folder $Candidate.Path -Signer $Signer)
+            {
+                $Result.ManifestPath = Join-Path $Candidate.Path $script:AUModuleCodeFiles[0]
+                $Result.Version = $Candidate.Version
+                $Result.Reason = ''
+                return $Result
+            }
+        }
+        return $Result
+    }
+    catch
+    {
+        try { Write-AULog "the module couldn't be looked for: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $Result
+    }
+}#endfunction
+
+function Import-AUModule
+{
+    <#
+.SYNOPSIS
+    Loads a checked module version by the full path of its manifest and connects it to this script's
+    logger. Returns $true when it loaded and is the interface this script expects. Never throws.
+.PARAMETER ManifestPath
+    The manifest Find-AUInstalledModule returned.
+.PARAMETER Log
+    This script's Write-CMTraceLog, as ${function:Write-CMTraceLog}.
+#>
+    param (
+        [string]$ManifestPath,
+        [scriptblock]$Log
+    )
+
+    try
+    {
+        Import-Module -Name $ManifestPath -Force -DisableNameChecking -ErrorAction Stop
+        $Answer = Initialize-AUModule -Log $Log
+        if ($null -eq $Answer -or [int]$Answer.Interface -ne [int]$script:AUInterface) { throw "the module answered with interface '$($Answer.Interface)', not $($script:AUInterface)." }
+        Write-AULog "loaded the App Usage module, version $($Answer.Version)."
+        return $true
+    }
+    catch
+    {
+        try { Write-AULog "the App Usage module didn't load: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+        try { Remove-Module -Name $script:AUModuleName -Force -ErrorAction SilentlyContinue } catch { }
+        return $false
+    }
+}#endfunction
+
+function Initialize-AUEngine
+{
+    <#
+.SYNOPSIS
+    Makes the App Usage code available to the modular script: finds, checks, and loads the module.
+    Never throws.
+.DESCRIPTION
+    Returns Ready ($true when Invoke-AppUsage can be called) and Tokens (ModuleUnavailable:<reason>
+    when not ready: NotInstalled, VersionUnsupported, SignatureInvalid, or LoadFailed).
+.PARAMETER Signer
+    The trusted signer, as Test-AUSettings returned it; blank when the setting is wrong.
+#>
+    param (
+        [string]$Signer
+    )
+
+    try
+    {
+        $Found = Find-AUInstalledModule -ModulesRoot (Get-AUModulesRoot) -Interface ([int]$script:AUInterface) -MinimumVersion ([version]$script:AUVersion) -Signer $Signer
+        if (-not $Found.ManifestPath)
+        {
+            Write-AULog "no App Usage module can be used ($($Found.Reason)), so App Usage doesn't run and the inventory uses its own app read." -Type 2
+            return [pscustomobject]@{ Ready = $false; Tokens = @("ModuleUnavailable:$($Found.Reason)") }
+        }
+        if (Import-AUModule -ManifestPath $Found.ManifestPath -Log ${function:Write-CMTraceLog}) { return [pscustomobject]@{ Ready = $true; Tokens = @() } }
+        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+    }
+    catch
+    {
+        try { Write-AULog "the App Usage module couldn't be made ready: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+    }
+}#endfunction
+#endregion APPUSAGELOADER
+
 #region script
 
 Write-CMTraceLog "========== Script Execution Started =========="
@@ -13292,9 +13582,14 @@ if ($CollectAppInventory)
     # stop the inventory. While $CollectAppMetering is a real $false, nothing else is checked, and a
     # wrong $CollectAppMetering counts as off, so its error is in the log only.
     $AUSettingTokens = @()
+    # The modular script (D56) doesn't hold the App Usage code: Invoke-AppUsage comes from the
+    # PowerStacks.Intune.AppUsage module, which is trusted only when the signer below signed it.
+    $AUModular = -not (Test-Path -LiteralPath function:Invoke-AppUsage)
+    $AUModuleSigner = ''
     try
     {
         $AUSettingNames = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
+        if ($AUModular) { $AUSettingNames += 'AppUsageModuleSigner' }
         $AURawSettings = @{}
         foreach ($AUSettingName in $AUSettingNames)
         {
@@ -13307,6 +13602,7 @@ if ($CollectAppInventory)
         {
             $MinFocusSecondsForUse = $AUChecked.Values['MinFocusSecondsForUse']
             $AppUsageCustomerMappingsPath = $AUChecked.Values['AppUsageCustomerMappingsPath']
+            if ($AUModular) { $AUModuleSigner = [string]$AUChecked.Values['AppUsageModuleSigner'] }
         }
         $AUSettingTokens = @($AUChecked.Tokens)
     }
@@ -13316,28 +13612,61 @@ if ($CollectAppInventory)
     }
 
     $AUResult = $null
-    if ($CollectAppMetering)
+    $AUNoEngine = $false
+    if ($CollectAppMetering -and $AUModular)
     {
-        Write-CMTraceLog "App Usage is on, calling Invoke-AppUsage..."
+        # No App Usage code in this script: find, check, and load the module. When none can be used,
+        # App Usage doesn't run, the inventory uses its own app read and upload, and the row
+        # carries ModuleUnavailable:<reason>.
+        $AUEngineTokens = @('ModuleUnavailable:LoadFailed')
         try
         {
-            $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath -MappingsDir $PSScriptRoot
+            $AUEngine = Initialize-AUEngine -Signer $AUModuleSigner
+            if ($AUEngine.Ready) { $AUEngineTokens = @() } else { $AUEngineTokens = @($AUEngine.Tokens) }
         }
         catch
         {
-            Write-CMTraceLog "App Usage failed, so the inventory uses its own read: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
-            $AUResult = $null
+            Write-CMTraceLog "The App Usage module could not be loaded: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
         }
-        if ($null -eq $AUResult -or $null -eq $AUResult.DeviceColumns)
+        if ($AUEngineTokens.Count -gt 0)
         {
+            $AUNoEngine = $true
             try
             {
-                $AUResult = New-AUFailedResult -RunId $(if ($AUResult) { $AUResult.RunId } else { '' }) -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
+                $AUResult = New-AUFailedResult -RunId '' -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion -StatusTokens $AUEngineTokens
             }
             catch
             {
                 Write-CMTraceLog "App Usage result could not be built: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
                 $AUResult = $null
+            }
+        }
+    }
+    if ($CollectAppMetering)
+    {
+        if (-not $AUNoEngine)
+        {
+            Write-CMTraceLog "App Usage is on, calling Invoke-AppUsage..."
+            try
+            {
+                $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath -MappingsDir $PSScriptRoot
+            }
+            catch
+            {
+                Write-CMTraceLog "App Usage failed, so the inventory uses its own read: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+                $AUResult = $null
+            }
+            if ($null -eq $AUResult -or $null -eq $AUResult.DeviceColumns)
+            {
+                try
+                {
+                    $AUResult = New-AUFailedResult -RunId $(if ($AUResult) { $AUResult.RunId } else { '' }) -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
+                }
+                catch
+                {
+                    Write-CMTraceLog "App Usage result could not be built: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+                    $AUResult = $null
+                }
             }
         }
         if ($AUResult -and $AUSettingTokens.Count -gt 0)
@@ -13391,7 +13720,7 @@ if ($CollectAppInventory)
         $AppArray = @(ConvertTo-AUAppArray -Apps $MyApps)
     }
 
-    if ($AUResult)
+    if ($AUResult -and -not $AUNoEngine)
     {
         # The usage fields on each entry; blank when App Usage has none for this run.
         try
@@ -13411,7 +13740,7 @@ if ($CollectAppInventory)
     # With metering on, the run's rows go through the outbox and split runs (D44): one row when it
     # fits, more when it doesn't, so a large device never hits the 10-chunk limit below (F45).
     $AUInventorySent = $false
-    if ($AUResult)
+    if ($AUResult -and -not $AUNoEngine)
     {
         Write-CMTraceLog "Building the App Inventory rows with App Usage..."
         try
@@ -13507,6 +13836,16 @@ if ($CollectAppInventory)
         $MainApp = New-Object -TypeName PSObject
         $MainApp | Add-Member -MemberType NoteProperty -Name "ComputerName$(if($LogAPIMode -eq "LogIngestionAPI"){"_s"})" -Value "$ComputerName" -Force
         $MainApp | Add-Member -MemberType NoteProperty -Name "ManagedDeviceID$(if($LogAPIMode -eq "LogIngestionAPI"){"_g"})" -Value "$ManagedDeviceID" -Force
+
+        if ($AUNoEngine -and $AUResult -and $AUResult.DeviceColumns)
+        {
+            # The modular script with no module to run (D56): the row is version 19's, plus the App
+            # Usage device columns, so the status reaches the workspace.
+            foreach ($AUColumn in $AUResult.DeviceColumns.Keys)
+            {
+                $MainApp | Add-Member -MemberType NoteProperty -Name $AUColumn -Value $AUResult.DeviceColumns[$AUColumn] -Force
+            }
+        }
 
         Write-CMTraceLog "Adding app inventory chunks to the upload object..."
         $i = 0

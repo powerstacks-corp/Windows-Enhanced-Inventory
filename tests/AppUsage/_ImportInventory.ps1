@@ -348,9 +348,8 @@ function Export-TestV19Fixture([string]$Path = (Join-Path $PSScriptRoot 'fixture
 
 # A copy of the whole script for a child powershell.exe: settings changed, logs in LogDir, and the
 # given functions defined just before the script region, so they replace the real ones.
-function New-TestInventoryCopy([string]$Path, [hashtable]$Settings = @{}, [string]$Stubs = '', [string]$LogDir)
+function New-TestInventoryCopy([string]$Path, [hashtable]$Settings = @{}, [string]$Stubs = '', [string]$LogDir, [string]$Text = (Get-TestScriptText))
 {
-    $Text = Get-TestScriptText
     foreach ($Name in $Settings.Keys)
     {
         $Pattern = '(?m)^\$' + [regex]::Escape($Name) + ' = [^\r\n#]*'

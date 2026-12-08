@@ -30,6 +30,14 @@
     signed after the build, and the signature block adds to the size, so measure the signed file
     too.
 
+    It also writes, next to the built script (D56):
+      - <OutFile's name>_Modular.ps1, the modular script. Its App Usage region holds only the core
+        blocks (# BEGIN / # END APPUSAGE CORE), and it loads the rest from the module. It must be
+        200,000 bytes or less, the limit of the Intune admin center's file picker.
+      - PowerStacks.Intune.AppUsage\<version>\, the module: the App Usage region plus
+        AppUsage\AppUsage.Module.ps1, and the manifest from the AppUsage folder.
+    The built script itself, the built-in script, has no module settings and an empty loader region.
+
     It never reads a customer mappings file: the only mappings it reads is the file named
     powerstacks-mappings.json, and a PowerStacks file can't hold a customer section.
 
@@ -51,6 +59,11 @@
     Where to write the built script, for example .\release\Intune_Windows_Inventory.ps1. It can't be
     the source script.
 
+.PARAMETER ModuleSigner
+    Who signs the PowerStacks.Intune.AppUsage module: a certificate thumbprint, or the ID of an
+    Artifact Signing certificate profile. The build writes it as $AppUsageModuleSigner in the
+    modular script. Without it the modular script keeps the placeholder and trusts no module.
+
 .EXAMPLE
     .\Build-InventoryRelease.ps1 -SourceScript .\Intune_Windows_Inventory.ps1 -MappingsPath .\powerstacks-mappings.json -OutFile .\release\Intune_Windows_Inventory.ps1
 #>
@@ -62,12 +75,19 @@ param (
     [string]$MappingsPath,
 
     [Parameter(Mandatory = $true)]
-    [string]$OutFile
+    [string]$OutFile,
+
+    [string]$ModuleSigner
 )
 
 $ErrorActionPreference = 'Stop'
 $SizeLimit = 524288
-$StripRegions = @('functions', 'APPUSAGE')
+$StripRegions = @('functions', 'APPUSAGE', 'APPUSAGELOADER')
+# The modular script (D56): the limit of the Intune admin center's file picker, and its settings block.
+$ModularLimit = 200000
+$SettingsBegin = '# BEGIN APPUSAGE MODULE SETTINGS'
+$SettingsEnd = '# END APPUSAGE MODULE SETTINGS'
+$SignerLine = "`$AppUsageModuleSigner = '<stamped by the build>'"
 $BeginMarker = '# BEGIN APPUSAGE MAPPINGS'
 $EndMarker = '# END APPUSAGE MAPPINGS'
 $EmptyAssignment = "`$script:AppUsageMappingsEmbedded = ''"
@@ -222,6 +242,14 @@ if (-not (Get-Command Write-CMTraceLog -ErrorAction SilentlyContinue))
 }
 . ([scriptblock]::Create($Region.Groups[1].Value))
 if (-not (Get-Command Test-AUMappings -ErrorAction SilentlyContinue)) { Stop-Build 2 "$SourcePath has no Test-AUMappings." }
+# The signer for the modular script, checked with the script's own rule.
+$StampSigner = ''
+if ($PSBoundParameters.ContainsKey('ModuleSigner'))
+{
+    $SignerCheck = Test-AUSettings -Settings @{ CollectAppMetering = $true; AppUsageModuleSigner = $ModuleSigner } -Names @('CollectAppMetering', 'AppUsageModuleSigner')
+    if (@($SignerCheck.Tokens).Count -gt 0) { Stop-Build 2 '-ModuleSigner must be a certificate thumbprint (40 characters, 0 to 9 and A to F) or the ID of one Artifact Signing certificate profile.' }
+    $StampSigner = [string]$SignerCheck.Values['AppUsageModuleSigner']
+}
 
 # 1. Validate our rules.
 try { $Mappings = $MappingsText | ConvertFrom-Json }
@@ -402,9 +430,40 @@ if ($Unknown.Count -gt 0) { Stop-Build 2 "The App Usage code calls a command tha
 $Unknown = @(Get-BuildUnknownCommands $CoreText @('Write-CMTraceLog'))
 if ($Unknown.Count -gt 0) { Stop-Build 2 "A core block calls a command that isn't in core, so nothing was built: $($Unknown -join ', ')" }
 if (@([Text.Encoding]::UTF8.GetBytes($ModuleText) | Where-Object { $_ -gt 127 }).Count -gt 0) { Stop-Build 2 'The module code must be ASCII.' }
-$OutErrors = $null
-[void][System.Management.Automation.Language.Parser]::ParseInput($Output, [ref]$null, [ref]$OutErrors)
-if ($OutErrors.Count -gt 0) { Stop-Build 2 "The built script doesn't parse without its core markers: $($OutErrors[0].Message) (line $($OutErrors[0].Extent.StartLineNumber))" }
+
+# 4c. The two scripts (D56). The modular script: the App Usage region holds only core, the settings
+# block loses its marker lines, and the signer is stamped. The built-in script: no settings block and
+# an empty loader region.
+$SettingsPattern = "(?ms)^$([regex]::Escape($SettingsBegin))\r?\n.*?^$([regex]::Escape($SettingsEnd))\r?\n"
+$LoaderPattern = '(?ms)^#region APPUSAGELOADER\r?\n(.*?)^#endregion APPUSAGELOADER\r?$'
+$InventoryPattern = '(?ms)^# region APPINVENTORY\r?\n(.*?)^# end region APPINVENTORY\r?$'
+if ([regex]::Matches($Output, $SettingsPattern).Count -ne 1) { Stop-Build 2 "$SourcePath needs exactly one $SettingsBegin line followed by one $SettingsEnd line." }
+if ([regex]::Matches($Output, $LoaderPattern).Count -ne 1) { Stop-Build 2 "$SourcePath needs exactly one #region APPUSAGELOADER followed by one #endregion APPUSAGELOADER." }
+if ([regex]::Matches($Output, $InventoryPattern).Count -ne 1) { Stop-Build 2 "$SourcePath needs exactly one # region APPINVENTORY followed by one # end region APPINVENTORY." }
+$RegionNow = [regex]::Match($Output, $RegionPattern).Groups[1]
+$Modular = $Output.Substring(0, $RegionNow.Index) + $CoreText + $Output.Substring($RegionNow.Index + $RegionNow.Length)
+$Modular = [regex]::Replace($Modular, "(?m)^(?:$([regex]::Escape($SettingsBegin))|$([regex]::Escape($SettingsEnd)))\r?\n", '')
+if ([regex]::Matches($Modular, [regex]::Escape($SignerLine)).Count -ne 1) { Stop-Build 2 "The settings block must have exactly one line that starts with $SignerLine." }
+if ($StampSigner) { $Modular = $Modular.Replace($SignerLine, "`$AppUsageModuleSigner = '$StampSigner'") }
+$Output = [regex]::Replace($Output, $SettingsPattern, '')
+$LoaderNow = [regex]::Match($Output, $LoaderPattern).Groups[1]
+$Output = $Output.Remove($LoaderNow.Index, $LoaderNow.Length)
+
+foreach ($Pair in @(@('built-in', $Output), @('modular', $Modular)))
+{
+    $OutErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Pair[1], [ref]$null, [ref]$OutErrors)
+    if ($OutErrors.Count -gt 0) { Stop-Build 2 "The $($Pair[0]) script doesn't parse: $($OutErrors[0].Message) (line $($OutErrors[0].Extent.StartLineNumber))" }
+}
+# What the modular script's own App Usage parts call must be in the script or among the module's exports.
+$ModularAst = [System.Management.Automation.Language.Parser]::ParseInput($Modular, [ref]$null, [ref]$null)
+$ModularFunctions = @($ModularAst.FindAll({ param ($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+$ModularParts = [regex]::Match($Modular, $RegionPattern).Groups[1].Value + "`r`n" + [regex]::Match($Modular, $LoaderPattern).Groups[1].Value + "`r`n" + [regex]::Match($Modular, $InventoryPattern).Groups[1].Value
+$Unknown = @(Get-BuildUnknownCommands $ModularParts (@($ModularFunctions) + @($ManifestData.FunctionsToExport)))
+if ($Unknown.Count -gt 0) { Stop-Build 2 "The modular script calls a command that neither it nor the module's exports have, so nothing was built: $($Unknown -join ', ')" }
+$ModularBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Modular)
+if ($ModularBytes.Length -gt $ModularLimit) { Stop-Build 1 "Modular script: $($ModularBytes.Length) bytes, $($ModularBytes.Length - $ModularLimit) bytes over the $ModularLimit-byte limit of the Intune admin center's file picker, so nothing was built." }
+$ModularPath = Join-Path $OutDir ([IO.Path]::GetFileNameWithoutExtension($OutPath) + '_Modular' + [IO.Path]::GetExtension($OutPath))
 
 foreach ($Name in $Companions)
 {
@@ -490,6 +549,8 @@ try
     Move-Item -LiteralPath $script:TempFile -Destination $OutPath -Force
     $script:TempFile = $null
     $script:WrittenFiles.Add($OutPath)
+    $script:WrittenFiles.Add($ModularPath)
+    [IO.File]::WriteAllBytes($ModularPath, $ModularBytes)
     foreach ($Name in $Companions)
     {
         $From = Join-Path $SourceDir $Name
@@ -511,6 +572,7 @@ try
 catch { Stop-Build 2 "The release artifacts couldn't be written, so none were left: $($_.Exception.Message)" }
 $ModuleBytes = (Get-ChildItem -LiteralPath $ModuleOutDir -File | Measure-Object -Property Length -Sum).Sum
 Write-Output "Module: $ModuleName $ModuleVersion in $ModuleOutDir, $ModuleBytes bytes in 2 files."
+Write-Output "Modular script: $($ModularBytes.Length) bytes of the $ModularLimit-byte limit of the Intune admin center's file picker, in $([IO.Path]::GetFileName($ModularPath)). Signer: $(if ($StampSigner) { $StampSigner } else { 'not set (the placeholder)' })."
 Write-Output "Release artifacts in ${OutDir}: $([IO.Path]::GetFileName($OutPath)), $($Companions -join ', ')."
 Write-Output "Output: $($OutBytes.Length) bytes of the $SizeLimit-byte limit (Task 0.3), $Left bytes left for the signature block. Measure the signed file."
 Stop-Build 0
