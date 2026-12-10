@@ -430,11 +430,12 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
         }
     }
 
-    It 'saves the failed row and every row after it, sends them first and unchanged next run, and reports PendingRows until the outbox is empty' {
+    It 'saves the failed row and every row sent after it (row 1 last, D53 f), sends them first and unchanged next run, and reports PendingRows until the outbox is empty' {
         $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson ('["' + (Get-TestHex (New-Object Random 9) 400000) + '"]') -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI' -MaxRowBytes 200000 -RunId $script:RunA
         $Rows.Count | Should -Be 4
         $Bodies = Get-TestRunBodies $Rows
         $Sender = New-TestSender -Fail 3
+        # Send order is rows 2, 3, 4, then 1 (D53 f), so the third call is row 4.
         $Budget = 1
         $Result = Send-AURunRows -Rows $Rows -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block -MaxRowBytes 200000
         $Sender.State.Calls | Should -Be 3
@@ -442,8 +443,8 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
         $Result.Pending | Should -Be 2
         $Result.Saved | Should -Be 2
         $Budget | Should -Be 0
-        Get-TestOutboxNames $script:Outbox | Should -Be @("$($script:RunA)-3.json", "$($script:RunA)-4.json")
-        Test-TestBytesEqual ([IO.File]::ReadAllBytes((Join-Path $script:Outbox "$($script:RunA)-3.json"))) $Bodies[2] | Should -BeTrue
+        Get-TestOutboxNames $script:Outbox | Should -Be @("$($script:RunA)-1.json", "$($script:RunA)-4.json")
+        Test-TestBytesEqual ([IO.File]::ReadAllBytes((Join-Path $script:Outbox "$($script:RunA)-4.json"))) $Bodies[3] | Should -BeTrue
 
         # Next run, still failing: PendingRows on its row 1, and its own rows wait too.
         $Sender2 = New-TestSender -AlwaysFail
@@ -451,9 +452,9 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
         $Flush = Send-AUOutbox -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender2.Block -MaxRowBytes 200000
         $Flush.PendingRows | Should -BeTrue
         $Flush.Remaining | Should -Be 2
-        Test-TestBytesEqual $Sender2.State.Bodies[0] $Bodies[2] | Should -BeTrue
+        Test-TestBytesEqual $Sender2.State.Bodies[0] $Bodies[3] | Should -BeTrue
 
-        # The run after: the outbox goes first, unchanged, then the run's own rows.
+        # The run after: the outbox goes first, unchanged, row 4 then row 1, then the run's own rows.
         $Sender3 = New-TestSender
         $Budget = 1
         $Flush = Send-AUOutbox -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender3.Block -MaxRowBytes 200000
@@ -463,8 +464,8 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
         $Next = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson $script:Normal.Apps -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI'
         [void](Send-AURunRows -Rows $Next -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender3.Block)
         $Sender3.State.Calls | Should -Be 3
-        Test-TestBytesEqual $Sender3.State.Bodies[0] $Bodies[2] | Should -BeTrue
-        Test-TestBytesEqual $Sender3.State.Bodies[1] $Bodies[3] | Should -BeTrue
+        Test-TestBytesEqual $Sender3.State.Bodies[0] $Bodies[3] | Should -BeTrue
+        Test-TestBytesEqual $Sender3.State.Bodies[1] $Bodies[0] | Should -BeTrue
         (ConvertFrom-TestBody $Sender3.State.Bodies[2]).RunId_g | Should -BeExactly $Next[0].RunId_g
         Get-TestOutboxNames $script:Outbox | Should -BeNullOrEmpty
     }
@@ -472,11 +473,12 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
     It 'leaves exactly the failed row when the budget allows another send' {
         $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson ('["' + (Get-TestHex (New-Object Random 9) 400000) + '"]') -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI' -MaxRowBytes 200000 -RunId $script:RunA
         $Sender = New-TestSender -Fail 3
+        # Rows go 2, 3, 4, 1 (D53 f): the third call, row 4, fails, and row 1 is still sent.
         $Budget = 2
         $Result = Send-AURunRows -Rows $Rows -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block -MaxRowBytes 200000
         $Sender.State.Calls | Should -Be 4
         $Result.Sent | Should -Be 3
-        Get-TestOutboxNames $script:Outbox | Should -Be @("$($script:RunA)-3.json")
+        Get-TestOutboxNames $script:Outbox | Should -Be @("$($script:RunA)-4.json")
     }
 
     It 'sends the older run first, then the newer, then the current run (F53)' {
@@ -504,7 +506,7 @@ Describe 'Send-AURunRows and Send-AUOutbox (D44, F50 to F53)' {
         $Current = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson $script:Normal.Apps -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI' -RunId $script:RunA
         [void](Send-AURunRows -Rows $Current -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block)
         $Order = @($Sender.State.Bodies | ForEach-Object { $Row = ConvertFrom-TestBody $_; "$($Row.RunId_g)/$($Row.RowIndex_d)" })
-        $Order | Should -Be @("$Old/1", "$Old/2", "$Newer/1", "$Newer/2", "$($script:RunA)/1")
+        $Order | Should -Be @("$Old/2", "$Old/1", "$Newer/2", "$Newer/1", "$($script:RunA)/1")
     }
 
     It 'spends one attempt on the outbox and one retry cycle in total when every send fails (F51)' {
@@ -1037,5 +1039,120 @@ Describe 'The sender contract: Ok and Permanent (Task 17 follow-ups)' {
         $Result.Pending | Should -Be 1
         $Result.Saved | Should -Be 0
         $Result.OutboxSkipped | Should -BeTrue
+    }
+}
+
+Describe 'Row 1 complete and sent last (D53 f)' {
+    BeforeAll {
+        # The RunId_g/RowIndex_d of each body a sender recorded, in the order it was sent.
+        function Get-TestSendOrder($Sender)
+        {
+            return @($Sender.State.Bodies | ForEach-Object { $Row = ConvertFrom-TestBody $_; "$($Row.RunId_g)/$($Row.RowIndex_d)" })
+        }
+
+        # A 3-row run at a 200,000-byte limit, InstalledApps only.
+        function New-TestThreeRows([string]$RunId)
+        {
+            $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson ('["' + (Get-TestHex (New-Object Random 23) 290000) + '"]') -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI' -MaxRowBytes 200000 -RunId $RunId
+            $Rows.Count | Should -Be 3
+            return , $Rows
+        }
+
+        $script:RunB = '88888888-8888-4888-8888-888888888888'
+    }
+
+    BeforeEach {
+        $script:Outbox = Join-Path $TestDrive ("AppUsage_SN{0}_outbox" -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    }
+
+    It 'puts every InstalledApps piece in row 1 when they fit, and only ExeUsage pieces in later rows' {
+        $Apps = '["' + (Get-TestHex (New-Object Random 21) 110000) + '"]'
+        $Exes = '["' + (Get-TestHex (New-Object Random 22) 1035000) + '"]'
+        (ConvertTo-AUChunks -Json $Apps -ChunkSize 64512).Count | Should -Be 3
+        (ConvertTo-AUChunks -Json $Exes -ChunkSize 64512).Count | Should -Be 25
+        $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson $Apps -ExeUsageJson $Exes -LogAPIMode 'LogIngestionAPI' -MaxRowBytes 300000 -RunId $script:RunA
+        $Rows.Count | Should -BeGreaterThan 1
+        Get-TestPieceNumbers $Rows[0] 'InstalledApps' | Should -Be @(1, 2, 3)
+        foreach ($Row in $Rows[1..($Rows.Count - 1)])
+        {
+            @($Row.PSObject.Properties.Name | Where-Object { $_ -match '^InstalledApps' }) | Should -BeNullOrEmpty -Because "row $($Row.RowIndex_d) carries only ExeUsage pieces"
+        }
+        # Row 1 alone rebuilds the complete InstalledApps list.
+        Join-TestBlob @($Rows[0]) 'InstalledApps' | Should -BeExactly $Apps
+        Join-TestBlob $Rows 'ExeUsage' | Should -BeExactly $Exes
+    }
+
+    It 'keeps the D44 split when InstalledApps alone does not fit row 1' {
+        $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson $script:ManyApps.Apps -ExeUsageJson $script:ManyApps.Exes -LogAPIMode 'LogIngestionAPI' -RunId $script:RunA
+        Get-TestPieceNumbers $Rows[0] 'InstalledApps' | Should -Be @(1..10)
+        Get-TestPieceNumbers $Rows[1] 'InstalledApps' | Should -Not -BeNullOrEmpty
+        Join-TestBlob $Rows 'InstalledApps' | Should -BeExactly $script:ManyApps.Apps
+    }
+
+    It 'sends rows 2 to N in order, then row 1 (Ruling 14)' {
+        $Rows = New-TestThreeRows $script:RunA
+        $Sender = New-TestSender
+        $Budget = 1
+        $Result = Send-AURunRows -Rows $Rows -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block -MaxRowBytes 200000
+        $Result.Sent | Should -Be 3
+        @($Sender.State.Bodies | ForEach-Object { [int](ConvertFrom-TestBody $_).RowIndex_d }) | Should -Be @(2, 3, 1)
+        $Bodies = Get-TestRunBodies $Rows
+        Test-TestBytesEqual $Sender.State.Bodies[2] $Bodies[0] | Should -BeTrue
+    }
+
+    It 'sends a 1-row run as before' {
+        $Rows = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson $script:Normal.Apps -ExeUsageJson $script:Normal.Exes -LogAPIMode 'LogIngestionAPI' -RunId $script:RunA
+        $Rows.Count | Should -Be 1
+        $Sender = New-TestSender
+        $Budget = 1
+        $Result = Send-AURunRows -Rows $Rows -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block
+        $Result.Sent | Should -Be 1
+        @($Sender.State.Bodies | ForEach-Object { [int](ConvertFrom-TestBody $_).RowIndex_d }) | Should -Be @(1)
+    }
+
+    It 'saves every unsent row, row 1 included, once the budget is spent, and replays the run with row 1 last before the next run (Review Focus 4)' {
+        $Rows = New-TestThreeRows $script:RunA
+        $Bodies = Get-TestRunBodies $Rows
+        $Failing = New-TestSender -AlwaysFail
+        $Budget = 1
+        $Result = Send-AURunRows -Rows $Rows -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Failing.Block -MaxRowBytes 200000
+        # Only row 2 is attempted; its failure spends the budget, so rows 3 and 1 are saved unsent.
+        $Failing.State.Calls | Should -BeGreaterThan 0
+        @($Failing.State.Bodies | ForEach-Object { [int](ConvertFrom-TestBody $_).RowIndex_d } | Sort-Object -Unique) | Should -Be @(2)
+        $Budget | Should -Be 0
+        $Result.Sent | Should -Be 0
+        $Result.Saved | Should -Be 3
+        Get-TestOutboxNames $script:Outbox | Should -Be @("$($script:RunA)-1.json", "$($script:RunA)-2.json", "$($script:RunA)-3.json")
+        Test-TestBytesEqual ([IO.File]::ReadAllBytes((Join-Path $script:Outbox "$($script:RunA)-1.json"))) $Bodies[0] | Should -BeTrue
+
+        # The next run: the saved run goes first with row 1 last, then this run's rows, again with row 1 last.
+        $Sender = New-TestSender
+        $Budget = 1
+        $Flush = Send-AUOutbox -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block -MaxRowBytes 200000
+        $Flush.Sent | Should -Be 3
+        $Flush.PendingRows | Should -BeFalse
+        $Next = New-TestThreeRows $script:RunB
+        [void](Send-AURunRows -Rows $Next -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Sender.Block -MaxRowBytes 200000)
+        Get-TestSendOrder $Sender | Should -Be @("$($script:RunA)/2", "$($script:RunA)/3", "$($script:RunA)/1", "$($script:RunB)/2", "$($script:RunB)/3", "$($script:RunB)/1")
+        Test-TestBytesEqual $Sender.State.Bodies[2] $Bodies[0] | Should -BeTrue
+        Get-TestOutboxNames $script:Outbox | Should -BeNullOrEmpty
+    }
+
+    It 'lists an outbox oldest run first, and within a run rows 2 to N, then row 1' {
+        $Failing = New-TestSender -AlwaysFail
+        $Budget = 1
+        [void](Send-AURunRows -Rows (New-TestThreeRows $script:RunA) -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Failing.Block -MaxRowBytes 200000)
+        $Two = New-AURunRows -MainColumns (New-TestMain) -InstalledAppsJson ('["' + (Get-TestHex (New-Object Random 10) 150000) + '"]') -ExeUsageJson '' -LogAPIMode 'LogIngestionAPI' -MaxRowBytes 200000 -RunId $script:RunB
+        $Two.Count | Should -Be 2
+        $Budget = 1
+        [void](Send-AURunRows -Rows $Two -OutboxDir $script:Outbox -RetryBudget ([ref]$Budget) -LogAPIMode 'LogIngestionAPI' -Sender $Failing.Block -MaxRowBytes 200000)
+        foreach ($Name in Get-TestOutboxNames $script:Outbox)
+        {
+            $Time = if ($Name -like "$($script:RunA)*") { [datetime]'2026-11-01T00:00:00Z' } else { [datetime]'2026-11-02T00:00:00Z' }
+            [IO.File]::SetLastWriteTimeUtc((Join-Path $script:Outbox $Name), $Time.ToUniversalTime())
+        }
+        # Assigned as the code does: the function returns its list as one object.
+        $Files = Get-AUOutboxFiles -OutboxDir $script:Outbox
+        @($Files | ForEach-Object { "$($_.RunId)/$($_.RowIndex)" }) | Should -Be @("$($script:RunA)/2", "$($script:RunA)/3", "$($script:RunA)/1", "$($script:RunB)/2", "$($script:RunB)/1")
     }
 }

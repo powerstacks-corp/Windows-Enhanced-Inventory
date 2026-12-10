@@ -743,38 +743,276 @@ Describe 'Remove-AUSnapshot' {
     }
 }
 
-Describe 'SRUM id map and row resolution (archive safety)' {
-    BeforeEach {
-        $script:Map = @{ Apps = @{}; Sids = @{}; KnownIds = @{}; BadSids = 0 }
+# A real ESE database with SRUM's three tables, built in TestDrive with the same in-box ManagedEsent
+# assembly the reader loads, so Read-AUSrumTables is tested end to end. No table has an index, so rows
+# are read in the order they were added.
+Describe 'Read-AUSrumTables on a database built for the test' -Skip:(-not (Test-Path (Join-Path $env:SystemRoot 'Microsoft.NET\assembly\GAC_MSIL\microsoft.isam.esent.interop'))) {
+    BeforeAll {
+        $null = Initialize-AUEsent -Path $script:AUEsentPath
+
+        # Rows are hashtables of column name to value; a column that is missing or $null stays unset.
+        function New-TestSrumDb
+        {
+            param (
+                [object[]]$IdRows = @(),
+                [object[]]$TimelineRows = @(),
+                [object[]]$ResourceRows = @(),
+                [switch]$NoTimeline,
+                [switch]$NoResource
+            )
+
+            $Folder = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $Folder
+            $Path = Join-Path $Folder 'SRUDB.dat'
+            $Api = [Microsoft.Isam.Esent.Interop.Api]
+            $Nil = [Microsoft.Isam.Esent.Interop.JET_SESID]::Nil
+            $Instance = New-Object Microsoft.Isam.Esent.Interop.JET_INSTANCE
+            $Session = New-Object Microsoft.Isam.Esent.Interop.JET_SESID
+            $DbId = New-Object Microsoft.Isam.Esent.Interop.JET_DBID
+            $Name = "AUTest-$([guid]::NewGuid().ToString('N'))"
+            [void]$Api::JetCreateInstance2([ref]$Instance, $Name, $Name, [Microsoft.Isam.Esent.Interop.CreateInstanceGrbit]::None)
+            try
+            {
+                [void]$Api::JetSetSystemParameter($Instance, $Nil, [Microsoft.Isam.Esent.Interop.JET_param]::Recovery, 0, 'Off')
+                foreach ($Param in 'SystemPath', 'LogFilePath', 'TempPath') { [void]$Api::JetSetSystemParameter($Instance, $Nil, [Microsoft.Isam.Esent.Interop.JET_param]::$Param, 0, "$Folder\") }
+                [void]$Api::JetSetSystemParameter($Instance, $Nil, [Microsoft.Isam.Esent.Interop.JET_param]::NoInformationEvent, 1, $null)
+                [void]$Api::JetInit2([ref]$Instance, [Microsoft.Isam.Esent.Interop.InitGrbit]::None)
+                $Api::JetBeginSession($Instance, [ref]$Session, '', '')
+                $Api::JetCreateDatabase($Session, $Path, '', [ref]$DbId, [Microsoft.Isam.Esent.Interop.CreateDatabaseGrbit]::OverwriteExisting)
+                $AddTable = {
+                    param ([string]$TableName, [Collections.Specialized.OrderedDictionary]$Types, [object[]]$Rows)
+                    $TableId = New-Object Microsoft.Isam.Esent.Interop.JET_TABLEID
+                    $Api::JetBeginTransaction($Session)
+                    $Api::JetCreateTable($Session, $DbId, $TableName, 0, 100, [ref]$TableId)
+                    $Ids = @{}
+                    foreach ($ColumnName in $Types.Keys)
+                    {
+                        $Definition = New-Object Microsoft.Isam.Esent.Interop.JET_COLUMNDEF
+                        $Definition.coltyp = [Enum]::Parse([Microsoft.Isam.Esent.Interop.JET_coltyp], [string]$Types[$ColumnName])
+                        $ColumnId = New-Object Microsoft.Isam.Esent.Interop.JET_COLUMNID
+                        $Api::JetAddColumn($Session, $TableId, $ColumnName, $Definition, $null, 0, [ref]$ColumnId)
+                        $Ids[$ColumnName] = $ColumnId
+                    }
+                    foreach ($Row in $Rows)
+                    {
+                        $Api::JetPrepareUpdate($Session, $TableId, [Microsoft.Isam.Esent.Interop.JET_prep]::Insert)
+                        foreach ($ColumnName in $Row.Keys)
+                        {
+                            if ($null -ne $Row[$ColumnName]) { $Api::SetColumn($Session, $TableId, $Ids[$ColumnName], $Row[$ColumnName]) }
+                        }
+                        $Api::JetUpdate($Session, $TableId)
+                    }
+                    $Api::JetCloseTable($Session, $TableId)
+                    $Api::JetCommitTransaction($Session, [Microsoft.Isam.Esent.Interop.CommitTransactionGrbit]::None)
+                }
+                # 15 is LongLong, a 64-bit integer: the type of SRUM's EndTime column.
+                & $AddTable 'SruDbIdMapTable' ([ordered]@{ IdType = 'UnsignedByte'; IdIndex = 'Long'; IdBlob = 'LongBinary' }) $IdRows
+                if (-not $NoTimeline)
+                {
+                    & $AddTable $script:AUTimelineTable ([ordered]@{ AppId = 'Long'; UserId = 'Long'; AutoIncId = 'Long'; EndTime = '15'; TimeStamp = 'DateTime'; $script:AUFocusColumn = 'Long'; $script:AUInputColumn = 'Long' }) $TimelineRows
+                }
+                if (-not $NoResource)
+                {
+                    & $AddTable $script:AUResourceTable ([ordered]@{ AppId = 'Long'; UserId = 'Long'; AutoIncId = 'Long'; TimeStamp = 'DateTime' }) $ResourceRows
+                }
+            }
+            finally
+            {
+                # A clean close and stop, each step on its own, so the file is left in Clean Shutdown state.
+                foreach ($Step in { $Api::JetCloseDatabase($Session, $DbId, [Microsoft.Isam.Esent.Interop.CloseDatabaseGrbit]::None) }, { $Api::JetDetachDatabase($Session, $Path) }, { $Api::JetEndSession($Session, [Microsoft.Isam.Esent.Interop.EndSessionGrbit]::None) }, { $Api::JetTerm($Instance) })
+                {
+                    try { [void](& $Step) } catch { }
+                }
+            }
+            return $Path
+        }
+
+        function Get-TestSidBytes([string]$Sid)
+        {
+            $Value = New-Object Security.Principal.SecurityIdentifier $Sid
+            $Bytes = New-Object byte[] $Value.BinaryLength
+            $Value.GetBinaryForm($Bytes, 0)
+            return , $Bytes
+        }
+        function Get-TestTextBytes([string]$Text) { return , [Text.Encoding]::Unicode.GetBytes($Text + "`0") }
+
+        $script:UserSid = 'S-1-5-21-1-2-3-1001'
+        $script:AlphaInfo = '!!alpha.exe!2026/01/01:00:00:00!1a2b!'
+        $script:AlphaPath = '\Device\HarddiskVolume3\Program Files\Contoso\Alpha.exe'
+        $script:BetaPath = '\Device\HarddiskVolume3\Tools\beta.exe'
+        # Ids 1 and 2 are users, 3 is a known id with no value (the kernel's "no user"), 10 an executable
+        # build, 11 and 12 one kernel path in two casings, 13 a package name, and 14 a second path.
+        $script:IdRows = @(
+            @{ IdType = [byte]3; IdIndex = 1; IdBlob = (Get-TestSidBytes 'S-1-5-18') }
+            @{ IdType = [byte]3; IdIndex = 2; IdBlob = (Get-TestSidBytes $script:UserSid) }
+            @{ IdType = [byte]3; IdIndex = 3 }
+            @{ IdType = [byte]0; IdIndex = 10; IdBlob = (Get-TestTextBytes $script:AlphaInfo) }
+            @{ IdType = [byte]0; IdIndex = 11; IdBlob = (Get-TestTextBytes $script:AlphaPath) }
+            @{ IdType = [byte]0; IdIndex = 12; IdBlob = (Get-TestTextBytes $script:AlphaPath.ToUpperInvariant()) }
+            @{ IdType = [byte]0; IdIndex = 13; IdBlob = (Get-TestTextBytes 'Contoso.App_8wekyb3d8bbwe') }
+            @{ IdType = [byte]0; IdIndex = 14; IdBlob = (Get-TestTextBytes $script:BetaPath) }
+        )
+        $script:End = [datetime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc)
+        # 46327.25 as an OLE date is 2026-11-01T06:00:00Z.
+        $script:Stamp = [double]46327.25
+        $script:StampUtc = [datetime]::new(2026, 11, 1, 6, 0, 0, [DateTimeKind]::Utc)
     }
 
-    It 'maps a user SID, an app identifier, and a known entry with no value' {
-        Add-AUIdMapEntry -IdMap $script:Map -IdType 3 -IdIndex 4 -Blob ([byte[]](1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0))
-        Add-AUIdMapEntry -IdMap $script:Map -IdType 0 -IdIndex 7 -Blob ([Text.Encoding]::Unicode.GetBytes("!!a.exe!2026/01/01:00:00:00!0!`0"))
-        Add-AUIdMapEntry -IdMap $script:Map -IdType 3 -IdIndex 2 -Blob $null
-        $script:Map.Sids[4] | Should -Be 'S-1-5-18'
-        $script:Map.Apps[7] | Should -Be '!!a.exe!2026/01/01:00:00:00!0!'
-        $script:Map.KnownIds.ContainsKey(2) | Should -BeTrue
-        $script:Map.Sids.ContainsKey(2) | Should -BeFalse
-        $script:Map.BadSids | Should -Be 0
+    Context 'a complete database' {
+        BeforeAll {
+            $Db = New-TestSrumDb -IdRows $script:IdRows -TimelineRows @(
+                @{ AppId = 10; UserId = 2; AutoIncId = 100; EndTime = [long]$script:End.ToFileTimeUtc(); TimeStamp = $script:Stamp; InFocusS = 30; UserInputS = 4 }
+                @{ AppId = 10; UserId = 3; AutoIncId = 101; EndTime = [long]0; TimeStamp = $script:Stamp }
+                @{ AppId = 10; UserId = 1; AutoIncId = 102; EndTime = [long]-1; TimeStamp = $script:Stamp }
+                @{ AppId = 10; UserId = 1; AutoIncId = 103; EndTime = [long]::MaxValue; TimeStamp = $script:Stamp }
+                @{ AppId = 10; UserId = 1; AutoIncId = 104 }
+            ) -ResourceRows @(
+                @{ AppId = 11; UserId = 2; AutoIncId = 1; TimeStamp = $script:Stamp }
+                @{ AppId = 11; UserId = 2; AutoIncId = 2; TimeStamp = ($script:Stamp + 1) }
+                @{ AppId = 12; UserId = 2; AutoIncId = 3; TimeStamp = $script:Stamp }
+                @{ AppId = 11; UserId = 1; AutoIncId = 4; TimeStamp = $script:Stamp }
+                @{ AppId = 13; UserId = 2; AutoIncId = 5; TimeStamp = $script:Stamp }
+                @{ UserId = 2; AutoIncId = 6; TimeStamp = $script:Stamp }
+                @{ AppId = 14; UserId = 3; AutoIncId = 7; TimeStamp = $script:Stamp }
+                @{ AppId = 14; UserId = 99; AutoIncId = 8 }
+                @{ AppId = 14; AutoIncId = 9 }
+            )
+            $script:Output = @(Read-AUSrumTables -DbPath $Db)
+            $script:Tables = $script:Output[0]
+        }
+
+        It 'returns one object, complete, with no failure' {
+            # One object and nothing else: App Usage code never leaks pipeline output (D40).
+            $script:Output.Count | Should -Be 1
+            $script:Tables.Failure | Should -BeNullOrEmpty
+            $script:Tables.Complete | Should -BeTrue
+        }
+
+        It 'reads every timeline row in order, with the user and executable from the id map' {
+            @($script:Tables.Timeline).Count | Should -Be 5
+            @($script:Tables.Timeline | ForEach-Object { $_.AutoIncId }) | Should -Be @(100, 101, 102, 103, 104)
+            foreach ($Row in $script:Tables.Timeline)
+            {
+                $Row.ExeInfo | Should -BeExactly $script:AlphaInfo
+                @($Row.PSObject.Properties | ForEach-Object { $_.Name }) | Should -Be @('UserSid', 'ExeInfo', 'AutoIncId', 'EndTimeUtc', 'FocusSeconds', 'InputSeconds')
+            }
+            $script:Tables.Timeline[0].UserSid | Should -Be $script:UserSid
+            $script:Tables.Timeline[2].UserSid | Should -Be 'S-1-5-18'
+        }
+
+        It 'keeps a row whose user id is known but has no value, with a null UserSid' {
+            $script:Tables.Timeline[1].UserSid | Should -BeNullOrEmpty
+        }
+
+        It 'reads focus and input as 64-bit seconds, with unset read as 0' {
+            $script:Tables.Timeline[0].FocusSeconds | Should -Be 30
+            $script:Tables.Timeline[0].InputSeconds | Should -Be 4
+            $script:Tables.Timeline[1].FocusSeconds | Should -Be 0
+            $script:Tables.Timeline[1].InputSeconds | Should -Be 0
+            foreach ($Row in $script:Tables.Timeline)
+            {
+                $Row.FocusSeconds | Should -BeOfType [long]
+                $Row.InputSeconds | Should -BeOfType [long]
+            }
+        }
+
+        It 'reads EndTime as a Utc date' {
+            $script:Tables.Timeline[0].EndTimeUtc | Should -Be $script:End
+            $script:Tables.Timeline[0].EndTimeUtc.Kind | Should -Be 'Utc'
+        }
+
+        It 'uses the row TimeStamp when EndTime is <Name>' -ForEach @(
+            @{ Name = '0 (unset)'; Index = 1 }
+            @{ Name = 'negative'; Index = 2 }
+            @{ Name = 'past the last representable date'; Index = 3 }
+        ) {
+            $script:Tables.Timeline[$Index].EndTimeUtc | Should -Be $script:StampUtc
+            $script:Tables.Timeline[$Index].EndTimeUtc.Kind | Should -Be 'Utc'
+        }
+
+        It 'gives a null end time when EndTime and TimeStamp are both unset' {
+            $script:Tables.Timeline[4].EndTimeUtc | Should -BeNullOrEmpty
+        }
+
+        It 'returns one run path for each user and kernel path, ignoring case, from path ids only' {
+            $Rows = @($script:Tables.Resource | Sort-Object { [string]$_.UserSid }, KernelPath)
+            $Rows.Count | Should -Be 3
+            $Rows[0].UserSid | Should -BeNullOrEmpty
+            $Rows[0].KernelPath | Should -BeExactly $script:BetaPath
+            $Rows[0].ExeName | Should -BeExactly 'beta.exe'
+            $Rows[1].UserSid | Should -Be 'S-1-5-18'
+            $Rows[1].KernelPath | Should -BeExactly $script:AlphaPath
+            $Rows[2].UserSid | Should -Be $script:UserSid
+            # The casing seen first is kept.
+            $Rows[2].KernelPath | Should -BeExactly $script:AlphaPath
+            $Rows[2].ExeName | Should -BeExactly 'alpha.exe'
+        }
+
+        It 'gives each run path UserSid, ExeName, and KernelPath, and nothing else' {
+            foreach ($Row in $script:Tables.Resource)
+            {
+                @($Row.PSObject.Properties | ForEach-Object { $_.Name }) | Should -Be @('UserSid', 'ExeName', 'KernelPath')
+            }
+        }
+
+        It 'is read by Read-AUSrum with the epoch from esentutl' {
+            $Db = New-TestSrumDb -IdRows $script:IdRows -TimelineRows @(@{ AppId = 10; UserId = 2; AutoIncId = 100; EndTime = [long]$script:End.ToFileTimeUtc() })
+            $Read = Read-AUSrum -DbPath $Db
+            $Read.Status | Should -Be 'OK'
+            $Read.Epoch | Should -Match '^Create time:'
+            $Read.Repaired | Should -BeFalse
+            $Read.Complete | Should -BeTrue
+            @($Read.Timeline).Count | Should -Be 1
+        }
     }
 
-    It 'drops a user id whose SID does not parse from the known ids, so its rows are unresolved' {
-        Add-AUIdMapEntry -IdMap $script:Map -IdType 3 -IdIndex 9 -Blob ([byte[]](1, 9))
-        Add-AUIdMapEntry -IdMap $script:Map -IdType 0 -IdIndex 7 -Blob ([Text.Encoding]::Unicode.GetBytes('x.exe'))
-        $script:Map.KnownIds.ContainsKey(9) | Should -BeFalse
-        $script:Map.Sids.ContainsKey(9) | Should -BeFalse
-        $script:Map.BadSids | Should -Be 1
-        Test-AUTimelineRowResolved -AppId 7 -UserId 9 -AutoIncId 100 -KnownIds $script:Map.KnownIds | Should -BeFalse
+    # A row that can't be keyed reliably in the ledger makes the read incomplete, so nothing is archived.
+    Context 'rows that are not resolved (archive safety)' {
+        It 'counts the read as incomplete for a row with <Name>, and still returns the row' -ForEach @(
+            @{ Name = 'no AutoIncId'; Row = @{ AppId = 10; UserId = 2 } }
+            @{ Name = 'no AppId'; Row = @{ UserId = 2; AutoIncId = 100 } }
+            @{ Name = 'no UserId'; Row = @{ AppId = 10; AutoIncId = 100 } }
+            @{ Name = 'an AppId that is not in the id map'; Row = @{ AppId = 77; UserId = 2; AutoIncId = 100 } }
+            @{ Name = 'a UserId that is not in the id map'; Row = @{ AppId = 10; UserId = 77; AutoIncId = 100 } }
+        ) {
+            $Good = @{ AppId = 10; UserId = 2; AutoIncId = 99; EndTime = [long]$script:End.ToFileTimeUtc() }
+            $Tables = Read-AUSrumTables -DbPath (New-TestSrumDb -IdRows $script:IdRows -TimelineRows @($Good, $Row))
+            $Tables.Failure | Should -BeNullOrEmpty
+            $Tables.Complete | Should -BeFalse
+            @($Tables.Timeline).Count | Should -Be 2
+            if ($Row.AppId -ne 10) { $Tables.Timeline[1].ExeInfo | Should -BeNullOrEmpty }
+            if ($Row.UserId -ne 2) { $Tables.Timeline[1].UserSid | Should -BeNullOrEmpty }
+        }
+
+        It 'drops a user id whose SID does not parse, so its rows are not resolved' {
+            $Ids = @($script:IdRows) + @(@{ IdType = [byte]3; IdIndex = 9; IdBlob = [byte[]](1, 9) })
+            $Tables = Read-AUSrumTables -DbPath (New-TestSrumDb -IdRows $Ids -TimelineRows @(@{ AppId = 10; UserId = 9; AutoIncId = 100 }))
+            $Tables.Complete | Should -BeFalse
+            $Tables.Timeline[0].UserSid | Should -BeNullOrEmpty
+        }
+
+        It 'skips an id map row with no IdIndex' {
+            $Ids = @($script:IdRows) + @(@{ IdType = [byte]0; IdBlob = (Get-TestTextBytes 'orphan.exe') })
+            $Tables = Read-AUSrumTables -DbPath (New-TestSrumDb -IdRows $Ids -TimelineRows @(@{ AppId = 10; UserId = 2; AutoIncId = 100 }))
+            $Tables.Complete | Should -BeTrue
+        }
     }
 
-    It 'counts a row as resolved only with an AutoIncId and known AppId and UserId' {
-        $Known = @{ 2 = $true; 7 = $true }
-        Test-AUTimelineRowResolved -AppId 7 -UserId 2 -AutoIncId 100 -KnownIds $Known | Should -BeTrue
-        Test-AUTimelineRowResolved -AppId 7 -UserId 2 -AutoIncId $null -KnownIds $Known | Should -BeFalse
-        Test-AUTimelineRowResolved -AppId $null -UserId 2 -AutoIncId 100 -KnownIds $Known | Should -BeFalse
-        Test-AUTimelineRowResolved -AppId 7 -UserId $null -AutoIncId 100 -KnownIds $Known | Should -BeFalse
-        Test-AUTimelineRowResolved -AppId 8 -UserId 2 -AutoIncId 100 -KnownIds $Known | Should -BeFalse
+    Context 'missing tables' {
+        It 'stops with NoTimeline when the timeline table is not in the database' {
+            $Tables = Read-AUSrumTables -DbPath (New-TestSrumDb -IdRows $script:IdRows -NoTimeline)
+            $Tables.Failure | Should -Be 'NoTimeline'
+            $Tables.Complete | Should -BeFalse
+            @($Tables.Timeline).Count | Should -Be 0
+        }
+
+        It 'still returns the usage rows, with no run paths, when the resource table is not in the database' {
+            $Tables = Read-AUSrumTables -DbPath (New-TestSrumDb -IdRows $script:IdRows -TimelineRows @(@{ AppId = 10; UserId = 2; AutoIncId = 100 }) -NoResource)
+            $Tables.Failure | Should -BeNullOrEmpty
+            $Tables.Complete | Should -BeTrue
+            @($Tables.Timeline).Count | Should -Be 1
+            @($Tables.Resource).Count | Should -Be 0
+        }
     }
 }
 
@@ -938,13 +1176,12 @@ Describe 'Read-AUSrum on the Task 0.1 sandbox database (F71)' -Skip:(-not (Test-
         ($Rows | Measure-Object -Property FocusSeconds -Sum).Sum | Should -Be 0
     }
 
-    It 'reads kernel paths from the resource table with lowercase exe names and Utc times' {
+    It 'reads kernel paths from the resource table with lowercase exe names' {
         @($script:Fixture.Resource).Count | Should -BeGreaterThan 0
         foreach ($Row in $script:Fixture.Resource)
         {
             $Row.KernelPath | Should -BeLike '\*'
             $Row.ExeName | Should -BeExactly ($Row.KernelPath.Split('\')[-1].ToLowerInvariant())
-            $Row.TimeStampUtc.Kind | Should -Be 'Utc'
         }
         @($script:Fixture.Resource | Where-Object { $_.KernelPath -like '*\ProbeBackground.exe' }).Count | Should -BeGreaterThan 0
     }

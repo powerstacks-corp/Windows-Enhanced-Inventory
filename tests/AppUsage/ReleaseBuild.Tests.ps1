@@ -71,6 +71,18 @@ Describe 'Build-InventoryRelease.ps1' {
         $Build = Invoke-TestBuild $SourceScript $ShippedMappings $OutFile
         $Source = [IO.File]::ReadAllText($SourceScript, [Text.Encoding]::UTF8)
         $Built = [IO.File]::ReadAllText($OutFile, [Text.Encoding]::UTF8)
+        $ModularFile = Join-Path $OutDir 'Intune_Windows_Inventory_Modular.ps1'
+        $Modular = ''
+        if (Test-Path -LiteralPath $ModularFile) { $Modular = [IO.File]::ReadAllText($ModularFile, [Text.Encoding]::UTF8) }
+        # The source as the built-in script carries it (D56): no module settings, and an empty loader region.
+        $SourceBuiltIn = [regex]::Replace($Source, '(?ms)^# BEGIN APPUSAGE MODULE SETTINGS\r?\n.*?^# END APPUSAGE MODULE SETTINGS\r?\n', '')
+        $SourceBuiltIn = [regex]::Replace($SourceBuiltIn, '(?ms)(^#region APPUSAGELOADER\r?\n).*?(^#endregion APPUSAGELOADER)', '$1$2')
+        $TestThumb = 'AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12'
+        function Get-TestFunctionNames([string]$Text)
+        {
+            $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+            return @($Ast.FindAll({ param ($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+        }
         $Ours = [IO.File]::ReadAllText($ShippedMappings) | ConvertFrom-Json
         $Absent = Join-Path (New-TestDir 'nocustomer') 'customer-mappings.json'
 
@@ -79,10 +91,12 @@ Describe 'Build-InventoryRelease.ps1' {
         function New-TestSource([string]$Name, [string]$Head = '', [string]$Tail = '')
         {
             $Dir = New-TestDir $Name
-            foreach ($File in @('Test-AppUsageMappings.ps1', 'customer-mappings.example.json', 'powerstacks-mappings.json'))
+            foreach ($File in @('Test-AppUsageMappings.ps1', 'Set-IntuneRemediationDetectionScript.ps1', 'customer-mappings.example.json', 'powerstacks-mappings.json'))
             {
                 Copy-Item -LiteralPath (Join-Path $RepoRoot $File) -Destination (Join-Path $Dir $File)
             }
+            # The module-only files the build reads from AppUsage next to the source script (D56).
+            Copy-Item -LiteralPath (Join-Path $RepoRoot 'AppUsage') -Destination (Join-Path $Dir 'AppUsage') -Recurse
             $Marker = "#region APPUSAGE`r`n"
             $Text = $Source.Insert($Source.IndexOf($Marker) + $Marker.Length, $Head)
             if ($Tail) { $Text = $Text.Insert($Text.IndexOf('#endregion APPUSAGE'), $Tail) }
@@ -110,6 +124,10 @@ Describe 'Build-InventoryRelease.ps1' {
         $Build.ExitCode | Should -Be 0 -Because $Build.Output
         $Build.Output | Should -Match ([regex]::Escape("PowerStacks mappings version $($Ours.powerStacks.version)"))
         $Build.Output | Should -Match "Output: $((Get-Item $OutFile).Length) bytes of the 524288-byte limit"
+        # Every rule family is counted, component rules included (D53 e).
+        $Counts = "$(@($Ours.powerStacks.identityRules).Count) identity rules, $(@($Ours.powerStacks.classificationRules).Count) classification rules, and $(@($Ours.powerStacks.componentRules).Count) component rules."
+        $Build.Output | Should -Match ([regex]::Escape($Counts))
+        $Build.Output | Should -Match ([regex]::Escape("the built script reads $(@($Ours.powerStacks.identityRules).Count) identity, $(@($Ours.powerStacks.classificationRules).Count) classification, and $(@($Ours.powerStacks.componentRules).Count) component rules."))
     }
 
     It 'writes UTF-8 without a BOM, with CRLF line endings' {
@@ -123,7 +141,7 @@ Describe 'Build-InventoryRelease.ps1' {
     }
 
     It 'keeps everything before #region functions unchanged: the header help, the LEGAL DISCLAIMER, and #region initialize with its settings comments' {
-        $Head = $Source.Substring(0, (Get-TestRegionSpan $Source 'functions')[0])
+        $Head = $SourceBuiltIn.Substring(0, (Get-TestRegionSpan $SourceBuiltIn 'functions')[0])
         $Built.StartsWith($Head, [StringComparison]::Ordinal) | Should -BeTrue
         $Head | Should -Match '(?m)^\.SYNOPSIS'
         $Head | Should -Match '########### LEGAL DISCLAIMER ###########'
@@ -161,7 +179,7 @@ Describe 'Build-InventoryRelease.ps1' {
                     $Token.Kind -eq 'Comment' -and @($Ranges | Where-Object { $Token.Extent.StartOffset -ge $_[0] -and $Token.Extent.EndOffset -le $_[1] }).Count -eq 0
                 } | ForEach-Object { $_.Text })
         }
-        (& $Outside $Built) | Should -Be (& $Outside $Source)
+        (& $Outside $Built) | Should -Be (& $Outside $SourceBuiltIn)
     }
 
     It 'loads its APPUSAGE region with the region regex _Import.ps1 and the validator use (F55)' {
@@ -191,7 +209,12 @@ Describe 'Build-InventoryRelease.ps1' {
     }
 
     It 'produces exactly the release artifact set, with no customer-mappings.json in it or in git (F57)' {
-        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'Test-AppUsageMappings.ps1')
+        @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('customer-mappings.example.json', 'Intune_Windows_Inventory.ps1', 'Intune_Windows_Inventory_Modular.ps1', 'PowerStacks.Intune.AppUsage', 'Set-IntuneRemediationDetectionScript.ps1', 'Test-AppUsageMappings.ps1')
+        # The Graph upload helper ships as it is in the repo, and it parses.
+        (Get-FileHash -LiteralPath (Join-Path $OutDir 'Set-IntuneRemediationDetectionScript.ps1') -Algorithm SHA256).Hash | Should -Be (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'Set-IntuneRemediationDetectionScript.ps1') -Algorithm SHA256).Hash
+        $HelperErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $OutDir 'Set-IntuneRemediationDetectionScript.ps1'), [ref]$null, [ref]$HelperErrors)
+        @($HelperErrors).Count | Should -Be 0
         $Tracked = @(& git -C $RepoRoot ls-files)
         $LASTEXITCODE | Should -Be 0
         $Tracked | Should -Contain 'customer-mappings.example.json'
@@ -218,6 +241,53 @@ Describe 'Build-InventoryRelease.ps1' {
         $r = Invoke-TestScript (Join-Path $OutDir 'Test-AppUsageMappings.ps1') @('-Path', $Customer)
         $r.ExitCode | Should -Be 0 -Because $r.Output
         $r.Output | Should -Match 'is valid'
+    }
+
+    It 'stops, naming the command, when the App Usage code calls a command that doesn''t exist (D56)' {
+        $Path = New-TestSource 'bad-command' "function Test-AUBadCommand { Invoke-AUNoSuchCommandXyz -Name 1 }`r`n"
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'Invoke-AUNoSuchCommandXyz'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when a core block calls a function that isn''t in core (D56)' {
+        $Path = New-TestSource 'bad-core' '' "# BEGIN APPUSAGE CORE`r`nfunction Test-AUBadCore { Get-AUMappings -Embedded '' -BesideDir '' -CustomerPath '' }`r`n# END APPUSAGE CORE`r`n"
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'core'
+        $r.Output | Should -Match 'Get-AUMappings'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when the manifest version isn''t $script:AUVersion (D56)' {
+        $Path = New-TestSource 'bad-version'
+        $ManifestCopy = Join-Path (Split-Path $Path) 'AppUsage\PowerStacks.Intune.AppUsage.psd1'
+        [IO.File]::WriteAllText($ManifestCopy, [IO.File]::ReadAllText($ManifestCopy).Replace("ModuleVersion     = '20.1.0'", "ModuleVersion     = '20.9.9'"))
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match '20\.9\.9'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when the module-only files aren''t next to the source script (D56)' {
+        $Path = New-TestSource 'no-module-files'
+        Remove-Item -LiteralPath (Join-Path (Split-Path $Path) 'AppUsage') -Recurse -Force
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'AppUsage'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'the built-in script holds no core marker, and the source has them in pairs (D56)' {
+        $Built | Should -Not -Match 'APPUSAGE CORE'
+        $Begins = ([regex]::Matches($Source, '(?m)^# BEGIN APPUSAGE CORE\r?$')).Count
+        $Begins | Should -BeGreaterThan 5
+        ([regex]::Matches($Source, '(?m)^# END APPUSAGE CORE\r?$')).Count | Should -Be $Begins
     }
 
     It 'an invalid rule stops the build, naming its ID, and nothing is written' {
@@ -255,16 +325,96 @@ Describe 'Build-InventoryRelease.ps1' {
         Test-Path $Out | Should -BeFalse
     }
 
-    It 'has only the SourceScript, MappingsPath, and OutFile parameters' {
+    It 'has only the SourceScript, MappingsPath, OutFile, and ModuleSigner parameters' {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile($Builder, [ref]$null, [ref]$null)
-        @($Ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) | Should -Be @('SourceScript', 'MappingsPath', 'OutFile')
+        @($Ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) | Should -Be @('SourceScript', 'MappingsPath', 'OutFile', 'ModuleSigner')
+    }
+
+    It 'writes the modular script: it parses, is UTF-8 without a BOM with CRLF, and fits the admin center''s 200,000-byte file picker (D56)' {
+        Test-Path -LiteralPath $ModularFile | Should -BeTrue
+        $Bytes = [IO.File]::ReadAllBytes($ModularFile)
+        $Bytes.Length | Should -BeLessOrEqual 200000
+        $Bytes[0] | Should -Not -Be 0xEF
+        (Get-TestTokens $Modular).Errors.Count | Should -Be 0
+        ([regex]::Matches($Modular, "(?<!`r)`n")).Count | Should -Be 0
+        $Build.Output | Should -Match 'Modular script: \d+ bytes of the 200000-byte'
+    }
+
+    It 'the modular script has core and the loader, and none of the rest of the App Usage code (D56)' {
+        $Names = Get-TestFunctionNames $Modular
+        foreach ($Name in @('New-AUFailedResult', 'ConvertTo-AUAppArray', 'ConvertTo-AUChunks', 'Get-AUSafeLogText', 'Test-AUSettings', 'Format-AUStatus', 'Initialize-AUEngine', 'Find-AUInstalledModule', 'Test-AUModuleSignature', 'Import-AUModule')) { $Names | Should -Contain $Name }
+        foreach ($Name in @('Invoke-AppUsage', 'Send-AUInventoryRun', 'Add-AUAppFields', 'Get-AUMappings', 'Read-AULedger', 'Merge-AUSrumRecords', 'Initialize-AUModule')) { $Names | Should -Not -Contain $Name }
+        $Modular | Should -Not -Match 'APPUSAGE CORE'
+        $Modular | Should -Not -Match 'AppUsageMappingsEmbedded'
+        $Modular | Should -Match "(?m)^\`$script:AUVersion = '20\.1\.0'\r?`$"
+        $Modular | Should -Match "(?m)^\`$AppUsageModuleSigner = '<stamped by the build>' # App Usage module: "
+        $Modular | Should -Not -Match 'APPUSAGE MODULE SETTINGS'
+        (Get-TestRegionLines $Modular) | Should -Be (Get-TestRegionLines $Source)
+    }
+
+    It 'the modular script is the built-in script everywhere else: the same text outside the App Usage, loader, and settings parts (D56)' {
+        $Strip = {
+            param ([string]$Text)
+            $Text = [regex]::Replace($Text, '(?ms)(^#region APPUSAGE\r?\n).*?(^#endregion APPUSAGE\r?$)', '$1$2')
+            $Text = [regex]::Replace($Text, '(?ms)(^#region APPUSAGELOADER\r?\n).*?(^#endregion APPUSAGELOADER\r?$)', '$1$2')
+            $Text = [regex]::Replace($Text, '(?m)^# App Usage module settings\..*\r?\n', '')
+            return [regex]::Replace($Text, '(?m)^\$AppUsageModuleSigner = .*\r?\n', '')
+        }
+        (& $Strip $Modular) | Should -BeExactly (& $Strip $Built)
+    }
+
+    It 'the built-in script has no loader and no module setting (D56)' {
+        $Names = Get-TestFunctionNames $Built
+        foreach ($Name in @('Initialize-AUEngine', 'Find-AUInstalledModule', 'Test-AUModuleSignature', 'Import-AUModule', 'Initialize-AUModule')) { $Names | Should -Not -Contain $Name }
+        $Names | Should -Contain 'Invoke-AppUsage'
+        $Built | Should -Not -Match '(?m)^\$AppUsageModuleSigner\b'
+        $Built | Should -Not -Match 'APPUSAGE MODULE SETTINGS'
+        $Built | Should -Match '(?m)^#region APPUSAGELOADER\r?\n#endregion APPUSAGELOADER\r?$'
+    }
+
+    It '-ModuleSigner replaces the placeholder in the modular script only (D56)' {
+        $Dir = New-TestDir 'signer'
+        $Out = Join-Path $Dir 'Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestScript $Builder @('-SourceScript', $SourceScript, '-MappingsPath', $ShippedMappings, '-OutFile', $Out, '-ModuleSigner', $TestThumb)
+        $r.ExitCode | Should -Be 0 -Because $r.Output
+        $Stamped = [IO.File]::ReadAllText((Join-Path $Dir 'Intune_Windows_Inventory_Modular.ps1'), [Text.Encoding]::UTF8)
+        $Stamped | Should -Match "(?m)^\`$AppUsageModuleSigner = '$TestThumb' # App Usage module: "
+        $Stamped | Should -Not -Match 'stamped by the build'
+        [IO.File]::ReadAllText($Out, [Text.Encoding]::UTF8) | Should -BeExactly $Built
+    }
+
+    It 'stops when -ModuleSigner isn''t a thumbprint or an Artifact Signing profile ID: <Signer> (D56)' -ForEach @(
+        @{ Signer = 'PowerStacks' }
+        @{ Signer = '1.3.6.1.4.1.311.97.1.0' }
+    ) {
+        $Dir = New-TestDir ("badsigner-" + [guid]::NewGuid().ToString('N'))
+        $Out = Join-Path $Dir 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestScript $Builder @('-SourceScript', $SourceScript, '-MappingsPath', $ShippedMappings, '-OutFile', $Out, '-ModuleSigner', $Signer)
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'ModuleSigner'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'stops when the modular script would need a function that neither it nor the module''s exports have (D56)' {
+        # The App Inventory section calls a module function that isn't exported.
+        $Path = New-TestSource 'bad-modular' '' "function Test-AUNotExported { 1 }`r`n"
+        $Text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+        $Anchor = "    `$AUResult = `$null`r`n    `$AUNoEngine = `$false`r`n"
+        $Text.Contains($Anchor) | Should -BeTrue
+        $Text = $Text.Replace($Anchor, $Anchor + "    if (`$false) { Test-AUNotExported }`r`n")
+        [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'Test-AUNotExported'
+        Test-Path (Split-Path $Out) | Should -BeFalse
     }
 
     It 'an over-limit build leaves nothing that looks like a release' {
-        # Comments outside the stripped regions are kept, so 300 KB of them push the output over.
-        $Padding = (1..3000 | ForEach-Object { '# ' + ('x' * 97) }) -join "`r`n"
-        $Big = New-TestSource 'oversize'
-        [IO.File]::AppendAllText($Big, "`r`n" + $Padding + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        # App Usage code outside core is in the built-in script and not in the modular script, so
+        # 100 KB of it pushes only the built-in script over its limit.
+        $Code = "`$script:AUTestPadding = '" + ('x' * 100000) + "'`r`n"
+        $Big = New-TestSource 'oversize' '' $Code
         $Dir = Split-Path $Big
         $r = Invoke-TestBuild $Big (Join-Path $Dir 'powerstacks-mappings.json') (Join-Path $Dir 'out\Intune_Windows_Inventory.ps1')
         $r.ExitCode | Should -Be 1
@@ -276,6 +426,19 @@ Describe 'Build-InventoryRelease.ps1' {
         $r = Invoke-TestBuild $Big (Join-Path $Dir 'powerstacks-mappings.json') (Join-Path $Existing 'Intune_Windows_Inventory.ps1')
         $r.ExitCode | Should -Be 1
         @(Get-ChildItem -LiteralPath $Existing -Force) | Should -BeNullOrEmpty
+    }
+
+    It 'a modular script over the 200,000-byte file picker limit stops the build and leaves nothing (D56)' {
+        # Comments outside the stripped regions are kept in both scripts, so 60 KB of them push the
+        # modular script over its limit while the built-in script still fits.
+        $Padding = (1..600 | ForEach-Object { '# ' + ('x' * 97) }) -join "`r`n"
+        $Big = New-TestSource 'oversize-modular'
+        [IO.File]::AppendAllText($Big, "`r`n" + $Padding + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        $Dir = Split-Path $Big
+        $r = Invoke-TestBuild $Big (Join-Path $Dir 'powerstacks-mappings.json') (Join-Path $Dir 'out\Intune_Windows_Inventory.ps1')
+        $r.ExitCode | Should -Be 1
+        $r.Output | Should -Match 'Modular script: \d+ bytes, \d+ bytes over the 200000-byte limit'
+        Test-Path (Join-Path $Dir 'out') | Should -BeFalse
     }
 
     It 'leaves nothing that looks like a release when writing it fails: <Failing> throws' -ForEach @(
@@ -435,15 +598,17 @@ Describe 'Seed rules in powerstacks-mappings.json' {
         )
 
         # The typical device's apps, plus a case's own extra entry when it names one.
-        function Get-TestCaseApps([string]$Extra)
+        function Get-TestCaseApps([string]$Extra, [string]$ExtraPublisher)
         {
             if (-not $Extra) { return , $Apps }
-            return , @($Apps + @((New-TestApp $Extra 'Microsoft Corporation')))
+            if (-not $ExtraPublisher) { $ExtraPublisher = 'Microsoft Corporation' }
+            return , @($Apps + @((New-TestApp $Extra $ExtraPublisher)))
         }
     }
 
     BeforeDiscovery {
         $IdentityCases = @(
+            @{ Id = 'ps-onedrive-2'; Exe = 'OneDrive.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDrive.exe'; Company = 'Microsoft Corporation'; Product = 'Microsoft OneDrive'; Description = 'Microsoft OneDrive'; App = 'Microsoft OneDrive' }
             @{ Id = 'ps-onedrive-1'; Exe = 'OneDrive.Sync.Service.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\26.212.1029.0006\OneDrive.Sync.Service.exe'; Company = 'Microsoft Corporation'; Product = 'Microsoft OneDrive Sync Service'; Description = 'Microsoft OneDrive Sync Service'; App = 'Microsoft OneDrive' }
             @{ Id = 'ps-m365apps-1'; Exe = 'WINWORD.EXE'; Path = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; Company = 'Microsoft Corporation'; Product = 'Microsoft Office'; Description = 'Microsoft Word'; App = 'Microsoft 365 Apps for enterprise - en-us' }
             @{ Id = 'ps-m365apps-2'; Exe = 'EXCEL.EXE'; Path = 'C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE'; Company = 'Microsoft Corporation'; Product = 'Microsoft Office'; Description = 'Microsoft Excel'; App = 'Microsoft 365 Apps for enterprise - en-us' }
@@ -459,6 +624,30 @@ Describe 'Seed rules in powerstacks-mappings.json' {
             @{ Id = 'ps-adobecc-3'; Exe = 'Creative Cloud UI Helper.exe'; Path = 'C:\Program Files\Adobe\Adobe Creative Cloud\ACC\Creative Cloud UI Helper.exe'; Company = 'Adobe Inc.'; Product = 'Creative Cloud UI Helper'; Description = 'Creative Cloud UI Helper'; App = 'Adobe Creative Cloud' }
             @{ Id = 'ps-adobecc-4'; Exe = 'Adobe Desktop Service.exe'; Path = 'C:\Program Files (x86)\Common Files\Adobe\Adobe Desktop Common\ADS\Adobe Desktop Service.exe'; Company = 'Adobe Inc.'; Product = 'Adobe Desktop Service'; Description = 'Adobe Desktop Service'; App = 'Adobe Creative Cloud' }
             @{ Id = 'ps-adobecc-5'; Exe = 'CoreSync.exe'; Path = 'C:\Program Files (x86)\Adobe\Adobe Sync\CoreSync\CoreSync.exe'; Company = 'Adobe Inc.'; Product = 'Core Sync'; Description = 'Core Sync'; App = 'Adobe Creative Cloud' }
+            # The named rules from the QA PCs (D53 e), with the CompanyName read from each file. Where
+            # the file's ProductName equals the entry's name, the ARP comparison maps a verified build
+            # first, so those cases leave the names blank to test the rule itself.
+            @{ Id = 'ps-acrobat-1'; Exe = 'Acrobat.exe'; Path = 'C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe'; Company = 'Adobe Systems Incorporated'; Product = 'Adobe Acrobat'; Description = 'Adobe Acrobat'; App = 'Adobe Acrobat (64-bit)' }
+            @{ Id = 'ps-photoshop-1'; Exe = 'Photoshop.exe'; Path = 'C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe'; Company = 'Adobe'; Product = $null; Description = $null; App = 'Adobe Photoshop 2026'; Extra = 'Adobe Photoshop 2026'; ExtraPublisher = 'Adobe Inc.' }
+            @{ Id = 'ps-7zip-1'; Exe = '7zFM.exe'; Path = 'C:\Program Files\7-Zip\7zFM.exe'; Company = 'Igor Pavlov'; Product = $null; Description = $null; App = '7-Zip 23.01 (x64)'; Extra = '7-Zip 23.01 (x64)'; ExtraPublisher = 'Igor Pavlov' }
+            @{ Id = 'ps-notepadpp-1'; Exe = 'notepad++.exe'; Path = 'C:\Program Files\Notepad++\notepad++.exe'; Company = 'Don HO'; Product = 'Notepad++'; Description = 'Notepad++'; App = 'Notepad++ (64-bit x64)'; Extra = 'Notepad++ (64-bit x64)'; ExtraPublisher = 'Notepad++ Team' }
+            @{ Id = 'ps-irfanview-1'; Exe = 'i_view64.exe'; Path = 'C:\Program Files\IrfanView\i_view64.exe'; Company = 'Irfan Skiljan'; Product = $null; Description = $null; App = 'IrfanView 4.73 (64-bit)'; Extra = 'IrfanView 4.73 (64-bit)'; ExtraPublisher = 'Irfan Skiljan' }
+            @{ Id = 'ps-githubdesktop-1'; Exe = 'GitHubDesktop.exe'; Path = 'C:\Users\a\AppData\Local\GitHubDesktop\app-3.5.8\GitHubDesktop.exe'; Company = 'GitHub, Inc.'; Product = $null; Description = $null; App = 'GitHub Desktop'; Extra = 'GitHub Desktop'; ExtraPublisher = 'GitHub, Inc.' }
+            @{ Id = 'ps-cursor-1'; Exe = 'Cursor.exe'; Path = 'C:\Users\a\AppData\Local\Programs\cursor\Cursor.exe'; Company = 'Anysphere'; Product = $null; Description = $null; App = 'Cursor (User)'; Extra = 'Cursor (User)'; ExtraPublisher = 'Anysphere' }
+            @{ Id = 'ps-asana-1'; Exe = 'Asana.exe'; Path = 'C:\Users\a\AppData\Local\Asana\app-2.10.6\Asana.exe'; Company = 'Asana, Inc.'; Product = $null; Description = $null; App = 'Asana'; Extra = 'Asana'; ExtraPublisher = 'Asana, Inc.' }
+            @{ Id = 'ps-logioptionsplus-1'; Exe = 'logioptionsplus_agent.exe'; Path = 'C:\Program Files\LogiOptionsPlus\logioptionsplus_agent.exe'; Company = 'Logitech, Inc.'; Product = 'Logi Options+ Agent'; Description = 'Logi Options+ Agent'; App = 'Logi Options+'; Extra = 'Logi Options+'; ExtraPublisher = 'Logitech' }
+            @{ Id = 'ps-imazing-1'; Exe = 'iMazing.exe'; Path = 'C:\Program Files\DigiDNA\iMazing\iMazing.exe'; Company = 'DigiDNA'; Product = $null; Description = $null; App = 'iMazing'; Extra = 'iMazing'; ExtraPublisher = 'DigiDNA' }
+            @{ Id = 'ps-insta360studio-1'; Exe = 'Insta360 Studio.exe'; Path = 'C:\Program Files\Insta360 Studio\Insta360 Studio.exe'; Company = 'Insta360'; Product = 'Insta360 Studio'; Description = 'Insta360 Studio'; App = 'Insta360 Studio version 5.9.10'; Extra = 'Insta360 Studio version 5.9.10'; ExtraPublisher = 'Insta360' }
+            @{ Id = 'ps-insta360link-1'; Exe = 'Insta360 Link Controller.exe'; Path = 'C:\Program Files\Insta360 Link Controller\Insta360 Link Controller.exe'; Company = 'Arashi Vision Inc.'; Product = 'Insta360 Link Controller'; Description = 'Insta360 Link Controller'; App = 'Insta360 Link Controller version 2.2.3.13'; Extra = 'Insta360 Link Controller version 2.2.3.13'; ExtraPublisher = 'Arashi Vision Inc.' }
+            @{ Id = 'ps-dwgtrueview-1'; Exe = 'dwgviewr.exe'; Path = 'C:\Program Files\Autodesk\DWG TrueView 2026 - English\dwgviewr.exe'; Company = 'Autodesk, Inc.'; Product = 'DWG TrueView'; Description = 'DWG TrueView Application'; App = 'Autodesk DWG TrueView 2026 - English'; Extra = 'Autodesk DWG TrueView 2026 - English'; ExtraPublisher = 'Autodesk, Inc.' }
+            @{ Id = 'ps-ssms-1'; Exe = 'SSMS.exe'; Path = 'C:\Program Files\Microsoft SQL Server Management Studio 22\Release\Common7\IDE\SSMS.exe'; Company = 'Microsoft Corporation'; Product = $null; Description = $null; App = 'SQL Server Management Studio 22'; Extra = 'SQL Server Management Studio 22'; ExtraPublisher = 'Microsoft Corporation' }
+            @{ Id = 'ps-pandoc-1'; Exe = 'pandoc.exe'; Path = 'C:\Users\a\AppData\Local\Pandoc\pandoc.exe'; Company = ''; Product = $null; Description = $null; App = 'Pandoc 3.10'; Extra = 'Pandoc 3.10'; ExtraPublisher = 'John MacFarlane' }
+            @{ Id = 'ps-terraform-1'; Exe = 'terraform.exe'; Path = 'C:\Users\a\AppData\Local\Microsoft\WinGet\Packages\Hashicorp.Terraform_Microsoft.Winget.Source_8wekyb3d8bbwe\terraform.exe'; Company = ''; Product = $null; Description = $null; App = 'HashiCorp Terraform'; Extra = 'HashiCorp Terraform'; ExtraPublisher = 'HashiCorp' }
+            @{ Id = 'ps-canonijscan-1'; Exe = 'SCANUTILITY.exe'; Path = 'C:\Program Files (x86)\Canon\IJ Scan Utility\SCANUTILITY.exe'; Company = 'CANON INC.'; Product = $null; Description = $null; App = 'Canon IJ Scan Utility'; Extra = 'Canon IJ Scan Utility'; ExtraPublisher = 'Canon Inc.' }
+            @{ Id = 'ps-canonwifi-1'; Exe = 'cnwidadr2.exe'; Path = 'C:\Program Files (x86)\Canon\Wi-Fi Connection Assistant\cnwidadr2.exe'; Company = 'CANON INC.'; Product = $null; Description = 'Wi-Fi Connection Assistant'; App = 'Canon Wi-Fi Connection Assistant'; Extra = 'Canon Wi-Fi Connection Assistant'; ExtraPublisher = 'Canon Inc.' }
+            @{ Id = 'ps-keepass-1'; Exe = 'KeePass.exe'; Path = 'C:\Program Files\KeePass Password Safe 2\KeePass.exe'; Company = 'Dominik Reichl'; Product = 'KeePass'; Description = 'KeePass'; App = 'KeePass Password Safe 2.57.1'; Extra = 'KeePass Password Safe 2.57.1'; ExtraPublisher = 'Dominik Reichl' }
+            @{ Id = 'ps-zoom-1'; Exe = 'Zoom.exe'; Path = 'C:\Users\a\AppData\Roaming\Zoom\bin\Zoom.exe'; Company = 'Zoom Communications, Inc.'; Product = $null; Description = $null; App = 'Zoom Workplace'; Extra = 'Zoom Workplace'; ExtraPublisher = 'Zoom Communications, Inc.' }
+            @{ Id = 'ps-webex-1'; Exe = 'CiscoCollabHost.exe'; Path = 'C:\Users\a\AppData\Local\Programs\Cisco Spark\CiscoCollabHost.exe'; Company = 'Cisco Systems, Inc.'; Product = $null; Description = $null; App = 'Webex'; Extra = 'Webex'; ExtraPublisher = 'Cisco Systems, Inc' }
         )
         $ClassificationCases = @(
             @{ Id = 'ps-class-windows-msftcorp'; Exe = 'Defrag.exe'; Path = 'C:\Windows\System32\Defrag.exe'; Company = 'Microsoft Corp.'; Role = 'Windows' }
@@ -491,7 +680,7 @@ Describe 'Seed rules in powerstacks-mappings.json' {
     }
 
     It '<Id> maps <Exe> to <App>' -ForEach $IdentityCases {
-        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path $Company $Product $Description) $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path $Company $Product $Description) $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchSection | Should -Be 'PowerStacks'
         $r.MatchRuleId | Should -Be $Id
         $r.ResolvedAppName | Should -Be $App
@@ -502,13 +691,13 @@ Describe 'Seed rules in powerstacks-mappings.json' {
         $Facts = New-TestFacts $Exe $Path $null $null $null
         $Facts.FactsVerified = $false
         $Facts.PathEvidence = [pscustomobject]@{ CompanyName = $Company; ProductName = $Product }
-        $r = Resolve-AUIdentity $Facts $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity $Facts $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchRuleId | Should -Be $Id
         $r.EvidenceUsed | Should -Be 'CurrentFileAtPath'
     }
 
     It '<Id> leaves <Exe> from another publisher unmatched' -ForEach $IdentityCases {
-        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path 'Contoso Ltd.' $Product $Description) $Shipped (Get-TestCaseApps $Extra)
+        $r = Resolve-AUIdentity (New-TestFacts $Exe $Path 'Contoso Ltd.' $Product $Description) $Shipped (Get-TestCaseApps $Extra $ExtraPublisher)
         $r.MatchSection | Should -Be 'None'
         $r.MatchRuleId | Should -BeNullOrEmpty
     }

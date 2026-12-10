@@ -11,17 +11,24 @@ BeforeAll {
 
     $ChildScript = @'
 param([string]$Name, [string]$Mode, [string]$ReadyFile, [string]$StopFile, [string]$ResultFile, [int]$LimitSeconds)
+# Writes the whole file under a temporary name, then renames it, so the test never sees it half written.
+function Write-ChildFile([string]$Path, [string]$Text)
+{
+    $Temp = $Path + '.tmp'
+    [IO.File]::WriteAllText($Temp, $Text)
+    [IO.File]::Move($Temp, $Path)
+}
 $Mutex = New-Object System.Threading.Mutex($false, $Name)
 try { $Got = $Mutex.WaitOne(2000) } catch [System.Threading.AbandonedMutexException] { $Got = $true }
 if ($Mode -eq 'Probe')
 {
-    [IO.File]::WriteAllText($ResultFile, [string]$Got)
+    Write-ChildFile $ResultFile ([string]$Got)
     if ($Got) { $Mutex.ReleaseMutex() }
     $Mutex.Dispose()
     exit 0
 }
-if (-not $Got) { [IO.File]::WriteAllText($ReadyFile, 'NotAcquired'); exit 1 }
-[IO.File]::WriteAllText($ReadyFile, 'Acquired')
+if (-not $Got) { Write-ChildFile $ReadyFile 'NotAcquired'; exit 1 }
+Write-ChildFile $ReadyFile 'Acquired'
 if ($Mode -eq 'Abandon') { [Environment]::Exit(0) }
 $Deadline = [DateTime]::UtcNow.AddSeconds($LimitSeconds)
 while (-not [IO.File]::Exists($StopFile) -and [DateTime]::UtcNow -lt $Deadline) { Start-Sleep -Milliseconds 50 }
@@ -55,7 +62,21 @@ exit 0
             if ($Child.Process.HasExited -and -not [IO.File]::Exists($Path)) { throw "The child process exited ($($Child.Process.ExitCode)) without writing $Path." }
             Start-Sleep -Milliseconds 50
         }
-        return [IO.File]::ReadAllText($Path)
+        # The child renames a finished file into place, but a scanner or the indexer can still hold it
+        # open for a moment, so the read retries, sharing the file, until the same deadline.
+        while ($true)
+        {
+            try
+            {
+                $Stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                try { $Text = (New-Object IO.StreamReader($Stream)).ReadToEnd() }
+                finally { $Stream.Dispose() }
+                if ($Text) { return $Text }
+            }
+            catch [IO.IOException] { }
+            if ([DateTime]::UtcNow -ge $Deadline) { throw "The child process's file $Path couldn't be read within $script:ReadyTimeoutSeconds seconds." }
+            Start-Sleep -Milliseconds 50
+        }
     }
 
     # Another process can take the lock right now, so the last holder released it.

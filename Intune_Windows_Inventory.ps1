@@ -212,6 +212,10 @@ $CollectUWPInventory = $false # Set to true to collect UWP (modern app) inventor
 $CollectAppMetering = $false # Set to true to collect App Usage (software metering): which installed apps are used, from SRUM. Windows 11 25H2 and later. Store app usage follows $CollectUWPInventory.
 $MinFocusSecondsForUse = 1 # App Usage: seconds of focus that count as a use.
 $AppUsageCustomerMappingsPath = 'C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json' # App Usage: your own mapping rules, if you deliver this file. Your rules win over ours.
+# BEGIN APPUSAGE MODULE SETTINGS
+# App Usage module settings. This script doesn't hold the App Usage code: it loads the PowerStacks.Intune.AppUsage module from C:\Program Files\WindowsPowerShell\Modules, and only a version signed by the signer below.
+$AppUsageModuleSigner = '<stamped by the build>' # App Usage module: who must have signed it. PowerStacks by default. Change it only if you sign the module yourself: your certificate's thumbprint.
+# END APPUSAGE MODULE SETTINGS
 
 #Warranty keys
 $WarrantyDellClientID = "<ENTER YOUR DELL WARRANTY CLIENT ID HERE>"
@@ -1936,6 +1940,29 @@ function Start-PowerShellSysNative
 # App Usage (software metering). Function definitions and $script: constants only, so tests can load
 # this region without running the inventory. Keep this region ASCII.
 
+# BEGIN APPUSAGE CORE
+function Write-AULog
+{
+    <#
+.SYNOPSIS
+    Writes one App Usage line to the script log: "App Usage: <Message>", with the component AppUsage.
+.DESCRIPTION
+    Standard users can read the log, so a message never names a user, a SID, or a profile path
+    (D18): text that might, such as an exception message, goes through Get-AUSafeLogText first.
+.PARAMETER Message
+    The text after "App Usage: ".
+.PARAMETER Type
+    1 for information (the default), 2 for a warning, 3 for an error.
+#>
+    param (
+        [string]$Message,
+        [int]$Type = 1
+    )
+
+    Write-CMTraceLog -Message "App Usage: $Message" -Component 'AppUsage' -Type $Type
+}#endfunction
+# END APPUSAGE CORE
+
 function Get-AUUserType
 {
     <#
@@ -2000,6 +2027,11 @@ function ConvertFrom-AUExeInfo
     PE header TimeDateStamp in UTC, and the PE optional-header CheckSum. It returns Kind Win32, the
     lowercase ExeName, LinkTimeUtc (Utc kind), and CheckSum ([uint32]). A link time or CheckSum
     that doesn't parse is $null; the value is still Win32.
+    A packaged value (a process in a Store or MSIX package) is
+    <package>!<AppId>!<exe>!<yyyy/MM/dd:HH:mm:ss>!<hex>!<tail>, read by its ! segments and never
+    split as a path (D53): ExeName is the lowercase exe segment, and LinkTimeUtc and CheckSum parse
+    as for Win32. The tail is ignored. It's Kind Package when its first segment is a package full
+    name or family name, otherwise Kind Other.
     A package full name, or a package family name with an optional !AppId, is Kind Package, with
     ExeName, LinkTimeUtc, and CheckSum all $null.
     Anything else (a path, a plain name, or an empty value) is Kind Other, with ExeName the
@@ -2020,32 +2052,46 @@ function ConvertFrom-AUExeInfo
     if ([string]::IsNullOrWhiteSpace($ExeInfo)) { return $Result }
     $Value = $ExeInfo.Trim()
 
-    $Win32 = [regex]::Match($Value, '^!!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!')
-    if ($Win32.Success)
+    # Package full name: Name_Version_Architecture_ResourceId_PublisherId. Package family name:
+    # Name_PublisherId. The publisher ID is 13 base32 characters. Either may carry an !AppId.
+    $PackageFullName = '^[A-Za-z0-9.\-]+_\d+\.\d+\.\d+\.\d+_(x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-~]*_[a-hj-km-np-tv-z0-9]{13}'
+    $PackageFamilyName = '^[A-Za-z0-9.\-]+_[a-hj-km-np-tv-z0-9]{13}'
+
+    $Build = [regex]::Match($Value, '^!!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!')
+    if ($Build.Success) { $Result.Kind = 'Win32' }
+    else
     {
-        $Result.Kind = 'Win32'
-        $Result.ExeName = $Win32.Groups['Name'].Value.Trim().ToLowerInvariant()
+        # A process in a Store or MSIX package (D53): package!AppId!exe!link time!CheckSum!tail. Its
+        # date holds a /, so it's never split as a path; the tail is ignored. Kind Package needs a
+        # package name in the first segment; otherwise it's Other, still read by its segments.
+        $Build = [regex]::Match($Value, '^(?<Package>[^!]+)!(?<AppId>[^!]*)!(?<Name>[^!]+)!(?<Time>[^!]*)!(?<Sum>[^!]*)!(?<Tail>[^!]*)$')
+        if ($Build.Success)
+        {
+            $Package = $Build.Groups['Package'].Value
+            if ($Package -match ($PackageFullName + '$') -or $Package -match ($PackageFamilyName + '$')) { $Result.Kind = 'Package' }
+        }
+    }
+    if ($Build.Success)
+    {
+        $Result.ExeName = $Build.Groups['Name'].Value.Trim().ToLowerInvariant()
 
         $LinkTime = [datetime]::MinValue
         $Styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
-        if ([datetime]::TryParseExact($Win32.Groups['Time'].Value, 'yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, $Styles, [ref]$LinkTime))
+        if ([datetime]::TryParseExact($Build.Groups['Time'].Value, 'yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, $Styles, [ref]$LinkTime))
         {
             $Result.LinkTimeUtc = [datetime]::SpecifyKind($LinkTime, [DateTimeKind]::Utc)
         }
 
         $Sum = [uint32]0
-        if ([uint32]::TryParse($Win32.Groups['Sum'].Value, [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$Sum))
+        if ([uint32]::TryParse($Build.Groups['Sum'].Value, [Globalization.NumberStyles]::AllowHexSpecifier, [Globalization.CultureInfo]::InvariantCulture, [ref]$Sum))
         {
             $Result.CheckSum = $Sum
         }
         return $Result
     }
 
-    # Package full name: Name_Version_Architecture_ResourceId_PublisherId. Package family name:
-    # Name_PublisherId. The publisher ID is 13 base32 characters. Either may carry an !AppId.
-    $PackageFullName = '^[A-Za-z0-9.\-]+_\d+\.\d+\.\d+\.\d+_(x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-~]*_[a-hj-km-np-tv-z0-9]{13}(![A-Za-z0-9.\-_]+)?$'
-    $PackageFamilyName = '^[A-Za-z0-9.\-]+_[a-hj-km-np-tv-z0-9]{13}(![A-Za-z0-9.\-_]+)?$'
-    if ($Value -match $PackageFullName -or $Value -match $PackageFamilyName)
+    $AppIdSuffix = '(![A-Za-z0-9.\-_]+)?$'
+    if ($Value -match ($PackageFullName + $AppIdSuffix) -or $Value -match ($PackageFamilyName + $AppIdSuffix))
     {
         $Result.Kind = 'Package'
         return $Result
@@ -2054,26 +2100,6 @@ function ConvertFrom-AUExeInfo
     $Leaf = ($Value -split '[\\/]')[-1].Trim()
     if ($Leaf) { $Result.ExeName = $Leaf.ToLowerInvariant() }
     return $Result
-}#endfunction
-
-function ConvertFrom-AUFileTime
-{
-    <#
-.SYNOPSIS
-    Converts a Windows FILETIME (100-ns intervals since 1601-01-01 UTC) to a Utc-kind date.
-.DESCRIPTION
-    Returns $null for 0 (SRUM's unset value), a negative value, or a value past the last
-    representable date. It never throws.
-.PARAMETER FileTime
-    The FILETIME as a 64-bit integer.
-#>
-    param (
-        [long]$FileTime
-    )
-
-    if ($FileTime -le 0) { return $null }
-    try { return [datetime]::FromFileTimeUtc($FileTime) }
-    catch { return $null }
 }#endfunction
 
 function ConvertFrom-AUOleDate
@@ -2098,6 +2124,7 @@ function ConvertFrom-AUOleDate
 }#endfunction
 
 # The one UTC date format (AppLastUsedDate and every other App Usage date).
+# BEGIN APPUSAGE CORE
 $script:AUUtcDateFormat = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff'Z'"
 
 function Format-AUDate
@@ -2117,6 +2144,7 @@ function Format-AUDate
     if ($Utc.Kind -ne [DateTimeKind]::Utc) { throw "Format-AUDate needs a Utc date; got Kind $($Utc.Kind)." }
     return $Utc.ToString($script:AUUtcDateFormat, [Globalization.CultureInfo]::InvariantCulture)
 }#endfunction
+# END APPUSAGE CORE
 
 # Mapping rules (D3, D38, D41, D45). The rule IDs a D47 candidate step records; no file may define them.
 $script:AUReservedRuleIds = @('ps-resolve-path', 'ps-resolve-msi', 'ps-resolve-publisher', 'ps-resolve-product', 'ps-resolve-version', 'ps-resolve-arch', 'ps-resolve-scope')
@@ -2190,11 +2218,13 @@ function Test-AUMappings
 .DESCRIPTION
     Kind PowerStacks needs a powerStacks section (with a version) and no customer section; Kind
     Customer needs a customer section and no powerStacks section; Kind Merged needs both. Each
-    section holds identityRules (identity, ownership, arpCompare) and classificationRules
-    (classification, ignore). Customer rule IDs start with c-, PowerStacks rule IDs with ps-, and
-    ps-resolve-* IDs are reserved (F11). IDs are unique across the sections, ignoring case. Unknown
-    keys are rejected, so a misspelled condition can't silently widen a rule. Patterns must be valid
-    -like wildcards. It never throws.
+    section holds identityRules (identity, ownership, arpCompare), classificationRules
+    (classification, ignore), and componentRules (component, with a target like an identity rule's;
+    Ruling 15). Customer rule IDs start with c-, PowerStacks rule IDs with ps-, and ps-resolve-* IDs
+    are reserved (F11). IDs are unique across the sections, ignoring case. Unknown keys are
+    rejected, so a misspelled condition can't silently widen a rule. Patterns must be valid -like
+    wildcards. Only an identity rule may have backgroundUse, and it must be true or false (D53 d).
+    It never throws.
 .PARAMETER Mappings
     The object ConvertFrom-Json returned for the file (or the Merged object from Get-AUMappings).
 .PARAMETER Kind
@@ -2232,6 +2262,9 @@ function Test-AUMappings
         $SeenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         $IdentityTypes = @('identity', 'ownership', 'arpCompare')
         $ClassificationTypes = @('classification', 'ignore')
+        $ComponentTypes = @('component')
+        # The family each type belongs in, for the wrong-family error.
+        $TypeFamilies = @{ identityRules = $IdentityTypes; classificationRules = $ClassificationTypes; componentRules = $ComponentTypes }
         $ClassificationKeys = @('locationClass', 'companyName', 'fileDescription', 'exeName')
 
         foreach ($Section in $Sections)
@@ -2244,7 +2277,7 @@ function Test-AUMappings
                 $Errors.Add("The '$SectionName' section is missing or isn't an object.")
                 continue
             }
-            $AllowedSectionKeys = @('identityRules', 'classificationRules')
+            $AllowedSectionKeys = @('identityRules', 'classificationRules', 'componentRules')
             if ($SectionName -eq 'powerStacks')
             {
                 $AllowedSectionKeys += 'version'
@@ -2259,7 +2292,7 @@ function Test-AUMappings
                 if ($Property.Name -notin $AllowedSectionKeys) { $Errors.Add("Unknown key '$($Property.Name)' in the '$SectionName' section.") }
             }
 
-            foreach ($Family in @('identityRules', 'classificationRules'))
+            foreach ($Family in @('identityRules', 'classificationRules', 'componentRules'))
             {
                 $ListProperty = $Body.PSObject.Properties[$Family]
                 if ($null -eq $ListProperty) { continue }
@@ -2268,8 +2301,7 @@ function Test-AUMappings
                     $Errors.Add("$SectionName.$Family must be an array.")
                     continue
                 }
-                $FamilyTypes = if ($Family -eq 'identityRules') { $IdentityTypes } else { $ClassificationTypes }
-                $OtherFamily = if ($Family -eq 'identityRules') { 'classificationRules' } else { 'identityRules' }
+                $FamilyTypes = $TypeFamilies[$Family]
                 $Index = -1
                 foreach ($Rule in $ListProperty.Value)
                 {
@@ -2300,13 +2332,16 @@ function Test-AUMappings
 
                     # The rule type, in its own family (D24).
                     $Type = $R['type']
-                    if ($Type -isnot [string] -or $Type -cnotin ($IdentityTypes + $ClassificationTypes))
+                    if ($Type -isnot [string] -or $Type -cnotin ($IdentityTypes + $ClassificationTypes + $ComponentTypes))
                     {
-                        $Errors.Add("${Where}: unknown type '$Type'; use identity, ownership, arpCompare, classification, or ignore.")
+                        $Errors.Add("${Where}: unknown type '$Type'; use identity, ownership, arpCompare, classification, ignore, or component.")
                         continue
                     }
                     if ($Type -cnotin $FamilyTypes)
                     {
+                        $OtherFamily = 'componentRules'
+                        if ($Type -cin $IdentityTypes) { $OtherFamily = 'identityRules' }
+                        elseif ($Type -cin $ClassificationTypes) { $OtherFamily = 'classificationRules' }
                         $Errors.Add("${Where}: a '$Type' rule belongs in $OtherFamily, not $Family.")
                         continue
                     }
@@ -2314,10 +2349,11 @@ function Test-AUMappings
                     $Allowed = @('id', 'type', 'description')
                     switch -CaseSensitive ($Type)
                     {
-                        'identity' { $Allowed += @('when', 'target') }
+                        'identity' { $Allowed += @('when', 'target', 'backgroundUse') }
                         'ownership' { $Allowed += 'source' }
                         'classification' { $Allowed += @('when', 'role') }
                         'ignore' { $Allowed += 'when' }
+                        'component' { $Allowed += 'target' }
                     }
                     foreach ($Name in $R.Keys)
                     {
@@ -2374,6 +2410,8 @@ function Test-AUMappings
                         {
                             & $CheckPatterns $R['when'] 'when' @('exeName', 'publisher') @('productName', 'fileDescription', 'versionMin', 'versionMax') @('publisher')
                             & $CheckPatterns $R['target'] 'target' @('displayName', 'publisher') @() @('publisher')
+                            # Only an identity rule names an exe, so only it can say the exe works in the background (Ruling 13).
+                            if ($R.ContainsKey('backgroundUse') -and $R['backgroundUse'] -isnot [bool]) { $Errors.Add("${Where}: backgroundUse must be true or false.") }
                             $When = $R['when']
                             if ($When -is [System.Management.Automation.PSCustomObject])
                             {
@@ -2390,7 +2428,7 @@ function Test-AUMappings
                         }
                         'ownership'
                         {
-                            if ($R['source'] -cnotin @('msi', 'store')) { $Errors.Add("${Where}: source must be msi or store; got '$($R['source'])'.") }
+                            if ($R['source'] -cnotin @('msi', 'store', 'folder')) { $Errors.Add("${Where}: source must be msi, store, or folder; got '$($R['source'])'.") }
                         }
                         { $_ -in @('classification', 'ignore') }
                         {
@@ -2400,6 +2438,11 @@ function Test-AUMappings
                             {
                                 $Errors.Add("${Where}: 'when' needs at least one of $($ClassificationKeys -join ', ').")
                             }
+                        }
+                        'component'
+                        {
+                            # The same target as an identity rule's: both keys required, publisher may be '' (Ruling 15).
+                            & $CheckPatterns $R['target'] 'target' @('displayName', 'publisher') @() @('publisher')
                         }
                         'classification'
                         {
@@ -2577,8 +2620,9 @@ function Get-AUMappings
     embedded, from powerstacks-mappings.json in BesideDir (D41). The customer's rules come only from
     CustomerPath, used when the file is at most 1 MB and valid, whoever owns it (D45); it's read as
     data, never run, and never written. Returns Source (Embedded, Beside, None), CustomerSource
-    (File, Absent, Invalid, TooLarge), Mappings (schemaVersion, powerStacks, customer; a section
-    that isn't used has empty rule arrays), Errors, PowerStacksVersion, CustomerHash (SHA-256 hex,
+    (File, Absent, Invalid, TooLarge), Mappings (schemaVersion, powerStacks, customer; each section
+    holds identityRules, classificationRules, and componentRules, and a section that isn't used has
+    empty rule arrays), Errors, PowerStacksVersion, CustomerHash (SHA-256 hex,
     blank unless CustomerSource is File), CustomerDetail (UnsafePath or ReparsePoint when the customer
     file is refused before it's read, so CustomerSource is Invalid; else ''), and RuleIds (every rule
     ID in use plus the reserved ps-resolve-* IDs, case-insensitive). It never throws.
@@ -2602,8 +2646,8 @@ function Get-AUMappings
     $CustomerSource = 'Absent'
     $CustomerHash = ''
     $CustomerDetail = ''
-    $Ours = [pscustomobject]@{ version = ''; identityRules = @(); classificationRules = @() }
-    $Theirs = [pscustomobject]@{ identityRules = @(); classificationRules = @() }
+    $Ours = [pscustomobject]@{ version = ''; identityRules = @(); classificationRules = @(); componentRules = @() }
+    $Theirs = [pscustomobject]@{ identityRules = @(); classificationRules = @(); componentRules = @() }
 
     try
     {
@@ -2643,6 +2687,7 @@ function Get-AUMappings
                         version             = $Parsed.powerStacks.version
                         identityRules       = @($Parsed.powerStacks.identityRules | Where-Object { $null -ne $_ })
                         classificationRules = @($Parsed.powerStacks.classificationRules | Where-Object { $null -ne $_ })
+                        componentRules      = @($Parsed.powerStacks.componentRules | Where-Object { $null -ne $_ })
                     }
                 }
             }
@@ -2676,12 +2721,13 @@ function Get-AUMappings
                     $Theirs = [pscustomobject]@{
                         identityRules       = @($File.Data.customer.identityRules | Where-Object { $null -ne $_ })
                         classificationRules = @($File.Data.customer.classificationRules | Where-Object { $null -ne $_ })
+                        componentRules      = @($File.Data.customer.componentRules | Where-Object { $null -ne $_ })
                     }
                 }
             }
         }
 
-        foreach ($Rule in @($Ours.identityRules) + @($Ours.classificationRules) + @($Theirs.identityRules) + @($Theirs.classificationRules))
+        foreach ($Rule in @($Ours.identityRules) + @($Ours.classificationRules) + @($Ours.componentRules) + @($Theirs.identityRules) + @($Theirs.classificationRules) + @($Theirs.componentRules))
         {
             [void]$RuleIds.Add($Rule.id)
         }
@@ -2711,6 +2757,8 @@ function Get-AUMappings
 $script:AUResolveSteps = @('path', 'msi', 'publisher', 'product', 'version', 'arch', 'scope')
 $script:AULegalSuffixes = @('inc', 'incorporated', 'corp', 'corporation', 'co', 'company', 'llc', 'llp', 'lp', 'ltd', 'limited', 'gmbh', 'ag', 'sa', 'sarl', 'srl', 'bv', 'nv', 'plc', 'pty', 'oy', 'ab', 'as', 'kk')
 $script:AUArchTokens = @('x64', 'x86', 'x86_64', 'amd64', 'arm64', '64-bit', '32-bit', '64bit', '32bit', 'win64', 'win32')
+# Words too common in app and product names to tie an unmapped exe to an app (publisher guard, D53 c).
+$script:AUGenericWords = @('app', 'apps', 'application', 'applications', 'client', 'desktop', 'edition', 'for', 'the', 'and', 'with', 'from', 'bit', 'setup', 'installer', 'install', 'update', 'updater', 'updates', 'helper', 'service', 'services', 'tool', 'tools', 'utility', 'utilities', 'manager', 'management', 'driver', 'drivers', 'runtime', 'software', 'suite', 'package', 'pack', 'version', 'user', 'machine', 'wide', 'plugin', 'addin', 'add', 'component', 'components', 'core', 'common', 'files', 'shared', 'platform', 'framework', 'module', 'support', 'windows', 'microsoft', 'system', 'systems', 'operating', 'pro', 'professional', 'standard', 'enterprise', 'home', 'free', 'online', 'web', 'cloud', 'server', 'studio', 'sdk', 'kit', 'english', 'preview', 'beta')
 # Normalized app names and publishers, so arpCompare doesn't repeat the work for every exe in a run.
 # Constrained Language Mode refuses this type; App Usage skips in that mode (D37), and the check keeps
 # the region loading there without an error record.
@@ -2889,6 +2937,41 @@ function Get-AUNormalizedText
     return $Value
 }#endfunction
 
+function Get-AUDistinctiveWords
+{
+    <#
+.SYNOPSIS
+    Returns the words of a name that can tie an executable to an app (publisher guard, D53 c).
+.DESCRIPTION
+    The words of the normalized name (Get-AUNormalizedText -Kind Name, so versions and architecture
+    tokens are already gone) that have 3 or more characters, aren't all digits, aren't in
+    $script:AUGenericWords, and aren't words of the normalized publisher. Distinct and sorted
+    ordinally. Blank text gives an empty array.
+.PARAMETER Text
+    The app's DisplayName, or an executable's ProductName or FileDescription.
+.PARAMETER Publisher
+    The publisher whose words are left out.
+#>
+    param (
+        [AllowNull()][string]$Text,
+        [AllowNull()][string]$Publisher
+    )
+
+    $Name = Get-AUNormalizedText $Text -Kind Name
+    if (-not $Name) { return [string[]]@() }
+    $PublisherWords = @((Get-AUNormalizedText $Publisher -Kind Publisher) -split ' ')
+    $Words = [Collections.Generic.List[string]]::new()
+    foreach ($Word in ($Name -split ' '))
+    {
+        if ($Word.Length -lt 3 -or $Word -match '^\p{Nd}+$') { continue }
+        if ($Word -cin $script:AUGenericWords -or $Word -cin $PublisherWords -or $Words.Contains($Word)) { continue }
+        $Words.Add($Word)
+    }
+    $Sorted = $Words.ToArray()
+    [Array]::Sort($Sorted, [StringComparer]::Ordinal)
+    return $Sorted
+}#endfunction
+
 function ConvertTo-AUVersionParts
 {
     <#
@@ -3037,7 +3120,10 @@ function Get-AUIdentityRuleHit
     identity: matches on its when conditions alone, whether or not the app is installed; the
     candidates are the installed apps its target matches (none is fine). ownership msi: the build's
     MsiProductCode (verified builds only) equals an installed app's ProductCode. ownership store: the
-    PackageFamily equals an installed app's. arpCompare: the evidence publisher and ProductName or
+    PackageFamily equals an installed app's. ownership folder (D53 b; verified builds with a rooted
+    RunPath only): the apps whose own install folder (Get-AUOwnInstallFolder) is the deepest folder
+    of the run path that is any app's; several go through the D47 steps in Resolve-AUIdentity.
+    arpCompare: the evidence publisher and ProductName or
     FileDescription equal an installed app's Publisher and DisplayName after normalizing. The
     ownership and arpCompare rules match only when at least one installed app does.
 .PARAMETER Rule
@@ -3098,6 +3184,23 @@ function Get-AUIdentityRuleHit
                 $Family = ([string]$Facts.PackageFamily).Trim()
                 if (-not $Family) { return $null }
                 foreach ($App in (Get-AUIndexedApps $AppIndex $AppIndex.ByFamily $Family)) { $Candidates.Add($App) }
+            }
+            elseif ($Rule.source -ceq 'folder')
+            {
+                # D53 b needs a verified run path (Ruling 10). Each folder of the run path, deepest
+                # first, is one ByOwnFolder lookup; the first folder that is an app's own wins.
+                if ($Evidence.Kind -ne 'Verified') { return $null }
+                $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
+                if ($RunPath.StartsWith('\\?\')) { $RunPath = $RunPath.Substring(4) }
+                if ($RunPath -notmatch '^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)\\[^\\]') { return $null }
+                $Folders = $AppIndex.ByOwnFolder
+                $Positions = $null
+                for ($At = $RunPath.LastIndexOf('\'); $At -gt 0; $At = $RunPath.LastIndexOf('\', $At - 1))
+                {
+                    if (-not $Folders.TryGetValue($RunPath.Substring(0, $At + 1), [ref]$Positions)) { continue }
+                    foreach ($Position in $Positions) { $Candidates.Add($AppIndex.Apps[$Position]) }
+                    break
+                }
             }
         }
         'arpCompare'
@@ -3204,11 +3307,17 @@ function Get-AUOwnInstallFolder
     Returns an installed app's InstallLocation as a folder ending with \, or $null when it's blank,
     not rooted, or a broad root.
 .DESCRIPTION
-    For Get-AUAppUsage's install-folder check, which must not take a shared folder for the app's
-    own: only InstallLocation counts (a DisplayIcon or UninstallString folder can be a shared
-    updater's, such as Click-to-Run's), and a broad root never does: a drive root, Program Files,
-    Program Files (x86), ProgramData, Windows, Users, a user profile root (Users\<name>), and a
-    user's AppData\Local\Programs, on any drive. Compared ignoring case, with trailing \ trimmed.
+    For Get-AUAppUsage's install-folder check and the ps-own-folder rule (New-AUAppIndex
+    ByOwnFolder), which must not take a shared folder for the app's own: only InstallLocation counts
+    (a DisplayIcon or UninstallString folder can be a shared updater's, such as Click-to-Run's), and
+    a shared location never does (Ruling 9): a drive root, Program Files, Program Files (x86), their
+    Common Files and WindowsApps, the Autodesk, Dell, and Adobe vendor folders in either (D53 b
+    clarified), ProgramData, Windows and any folder under it, Users, a user profile root
+    (Users\<name>, Public included), and a user's AppData, AppData\Local, AppData\Local\Programs,
+    AppData\Roaming, and AppData\LocalLow, on any drive. Compared ignoring case, with trailing \
+    trimmed. A folder that holds another app's own folder is a vendor root, left out of ps-own-folder
+    mapping only (New-AUAppIndex VendorRoots); the install-folder check still uses it, so an app
+    installed in a vendor folder is Ambiguous, never a false NotUsed (D30).
 .PARAMETER App
     The installed-app entry.
 #>
@@ -3222,8 +3331,8 @@ function Get-AUOwnInstallFolder
     return $Folder + '\'
 }#endfunction
 
-# Folders that hold many apps, never one app's install folder (Get-AUOwnInstallFolder). -match ignores case.
-$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Program Files|Program Files \(x86\)|ProgramData|Windows|Users(\\[^\\]+(\\AppData\\Local\\Programs)?)?)$'
+# Folders that hold many apps, never one app's install folder (Get-AUOwnInstallFolder, Ruling 9). -match ignores case.
+$script:AUBroadInstallRoot = '^[A-Za-z]:\\(Windows(\\.*)?|Program Files|Program Files \(x86\)|Program Files( \(x86\))?\\(Common Files|WindowsApps|Autodesk|Dell|Adobe)|ProgramData|Users(\\[^\\]+(\\AppData(\\(Local(\\Programs)?|Roaming|LocalLow))?)?)?)$'
 
 function Select-AUCandidate
 {
@@ -3364,14 +3473,24 @@ function Resolve-AUIdentity
     leaves one records MatchRuleId ps-resolve-<step> for a PowerStacks match. A customer match keeps
     the customer rule's ID and logs the step, so its stored target goes when the customer deletes the
     rule (D38, D41; ps-resolve-* IDs always exist, F11). When candidates with two or more DisplayNames
-    survive, the exe stays unresolved: MatchSection None, with CandidateTargets (F26). An identity
+    survive, the exe stays unresolved: MatchSection None, with CandidateTargets (F26). A tie from an
+    ownership folder rule doesn't end the search (D53 b): the later rules still get the exe, the
+    first that maps it wins, and only when none does is the exe unresolved, with the folder tie's
+    apps (and a later rule's tied apps) in CandidateTargets; while the folder tie is pending, a
+    later identity rule with no installed candidate is no hit. A component (AppIndex Components) is
+    dropped from a rule's candidates when another candidate is left (D53 e clarified). A hit whose
+    candidates are all components waits like a folder tie: the later rules still get the exe, and
+    the first such hit is used only when none of them maps it or ties, and a customer one is used
+    before any PowerStacks rule runs (D38). Otherwise an identity
     rule with no installed candidate still matches: TargetPattern is set and ResolvedAppName is $null.
     Verified facts come first; an unverified build may match on the current file's CompanyName and
     ProductName (EvidenceUsed CurrentFileAtPath), never on a version condition (D30).
     Returns TargetPattern, TargetPublisher (wildcard patterns; escaped DisplayName and Publisher for
     ownership and arpCompare matches), ResolvedAppName, ProductCode, PackageFamily, MatchSection
     (Customer, PowerStacks, or None), MatchRuleId, RuleType, InstalledStateDependent (ownership and
-    arpCompare), EvidenceUsed (Verified, CurrentFileAtPath, or None), and CandidateTargets.
+    arpCompare), EvidenceUsed (Verified, CurrentFileAtPath, or None), CandidateTargets, and
+    BackgroundUse ($true only when the winning rule is an identity rule with backgroundUse true, kept
+    through a ps-resolve-* rename; D53 d).
 .PARAMETER Facts
     The executable facts (Task 14 shape).
 .PARAMETER Mappings
@@ -3400,6 +3519,7 @@ function Resolve-AUIdentity
         InstalledStateDependent = $false
         EvidenceUsed            = 'None'
         CandidateTargets        = $null
+        BackgroundUse           = $false
     }
     # A $null entry never matches: it has no DisplayName, ProductCode, PackageFamily, or Publisher.
     $Apps = @($InstalledApps)
@@ -3414,6 +3534,19 @@ function Resolve-AUIdentity
     $Hit = $null
     $Rule = $null
     $Section = $null
+    $Candidates = $null
+    $RuleId = $null
+    # A folder tie the D47 steps can't separate doesn't end the search (D53 b): the later rules still
+    # get the exe, and the tie's apps are reported only when none of them maps it.
+    $FolderTie = $null
+    $FolderTieRule = $null
+    $Tie = $null
+    $TieRule = $null
+    # The first hit whose candidates are all components (D53 e clarified) waits the same way: it's
+    # used only when no later rule maps the exe, so python.exe that the Installer gives a Python
+    # sub-package still reaches the rule that finds Python itself.
+    $Components = $AppIndex.Components
+    $Pending = $null
     foreach ($Pair in @(@('Customer', $Mappings.Mappings.customer), @('PowerStacks', $Mappings.Mappings.powerStacks)))
     {
         foreach ($Candidate in @($Pair[1].identityRules))
@@ -3429,45 +3562,103 @@ function Resolve-AUIdentity
                 # Get-AUIdentityRuleHit's own first checks, inline for the same reason.
                 if ($Candidate.source -ceq 'msi' -and ($Evidence.Kind -ne 'Verified' -or -not ([string]$Facts.MsiProductCode).Trim())) { continue }
                 if ($Candidate.source -ceq 'store' -and -not ([string]$Facts.PackageFamily).Trim()) { continue }
+                if ($Candidate.source -ceq 'folder' -and ($Evidence.Kind -ne 'Verified' -or $AppIndex.ByOwnFolder.Count -eq 0 -or -not ([string]$Facts.RunPath).Trim())) { continue }
             }
-            $Hit = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
-            if ($Hit) { $Rule = $Candidate; $Section = $Pair[0]; break }
+            $Found = Get-AUIdentityRuleHit $Candidate $Facts $Evidence $Apps $AppIndex
+            if (-not $Found) { continue }
+            # While a folder tie or a component hit is pending, a rule whose target isn't installed is no
+            # hit: the search goes on, so the pending apps stay candidates unless a later rule maps the exe.
+            if (($null -ne $FolderTie -or $null -ne $Pending) -and @($Found.Candidates).Count -eq 0) { continue }
+
+            $Left = @($Found.Candidates)
+            # A component is never the app a rule means while another candidate is left.
+            $OnlyComponents = $false
+            if ($null -ne $Components -and $Components.Count -gt 0 -and $Left.Count -gt 0)
+            {
+                $Kept = [System.Collections.Generic.List[object]]::new()
+                foreach ($App in $Left) { if (-not $Components.ContainsKey(([string]$App.DisplayName).Trim())) { $Kept.Add($App) } }
+                if ($Kept.Count -gt 0) { $Left = $Kept.ToArray() }
+                else { $OnlyComponents = $true }
+            }
+            $LeftId = [string]$Candidate.id
+            if ($Left.Count -gt 1)
+            {
+                $Narrowed = Select-AUCandidate $Facts $Evidence $Left
+                $Left = @($Narrowed.Candidates)
+                if ($Narrowed.Step)
+                {
+                    # A customer match keeps the customer rule's ID, so the stored target goes when the rule
+                    # does (D38, D41); ps-resolve-* IDs always exist (F11) and are only for PowerStacks matches.
+                    if ($Pair[0] -eq 'Customer') { Write-AULog "resolved $LeftId by $($Narrowed.Step)." }
+                    else { $LeftId = 'ps-resolve-' + $Narrowed.Step }
+                }
+                $Names = [System.Collections.Generic.List[string]]::new()
+                $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($App in $Left) { if ($Seen.Add(([string]$App.DisplayName).Trim())) { $Names.Add(([string]$App.DisplayName).Trim()) } }
+                if ($Names.Count -gt 1)
+                {
+                    if ($OnlyComponents)
+                    {
+                        if ($null -eq $Pending) { $Pending = @{ Tie = $Names; Rule = $Candidate } }
+                        continue
+                    }
+                    if ($Candidate.type -ceq 'ownership' -and $Candidate.source -ceq 'folder')
+                    {
+                        if ($null -eq $FolderTie) { $FolderTie = $Names; $FolderTieRule = $Candidate }
+                        continue
+                    }
+                    $Tie = $Names
+                    $TieRule = $Candidate
+                    break
+                }
+            }
+            if ($OnlyComponents)
+            {
+                if ($null -eq $Pending) { $Pending = @{ Found = $Found; Rule = $Candidate; Section = $Pair[0]; Candidates = $Left; RuleId = $LeftId } }
+                continue
+            }
+            $Hit = $Found; $Rule = $Candidate; $Section = $Pair[0]; $Candidates = $Left; $RuleId = $LeftId
+            break
         }
-        if ($Hit) { break }
+        # No later rule mapped the exe, so the component hit stands, as it did before components were
+        # told apart. A customer one stands before any PowerStacks rule runs (D38).
+        if (-not $Hit -and $null -ne $Pending)
+        {
+            if ($Pending.ContainsKey('Tie')) { $Tie = $Pending.Tie; $TieRule = $Pending.Rule }
+            else
+            {
+                $Hit = $Pending.Found; $Rule = $Pending.Rule; $Section = $Pending.Section; $Candidates = $Pending.Candidates; $RuleId = $Pending.RuleId
+                $Tie = $null; $TieRule = $null
+            }
+        }
+        if ($Hit -or $Tie) { break }
     }
-    if (-not $Hit) { return $Result }
+
+    if (-not $Hit)
+    {
+        if ($null -eq $Tie -and $null -eq $FolderTie) { return $Result }
+        # Unresolved: the folder tie's apps first, then those of a later rule's tie, so no app either
+        # rule could mean reads NotUsed because of this exe (D30).
+        $All = [System.Collections.Generic.List[string]]::new()
+        $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($List in @($FolderTie, $Tie)) { foreach ($Name in $List) { if ($null -ne $Name -and $Seen.Add($Name)) { $All.Add($Name) } } }
+        $TieFrom = $TieRule
+        if ($null -ne $FolderTieRule) { $TieFrom = $FolderTieRule }
+        # The package identity, and the Installer owner and run path of a verified build, are verified evidence.
+        $Result.EvidenceUsed = $Evidence.Kind
+        if ([string]$TieFrom.type -ceq 'ownership') { $Result.EvidenceUsed = 'Verified' }
+        $Result.CandidateTargets = $All.ToArray()
+        $Exe = $Facts.ExeName
+        if (-not $Exe) { $Exe = $Facts.PackageFamily }
+        Write-AULog "rule $($TieFrom.id) left $($All.Count) candidate apps for $Exe after the D47 steps; identity unresolved."
+        return $Result
+    }
 
     $RuleType = [string]$Rule.type
-    # The package identity and the Installer owner of a verified build are both verified evidence.
+    # The package identity, and the Installer owner and run path of a verified build, are verified evidence.
     $EvidenceUsed = $Evidence.Kind
     if ($RuleType -ceq 'ownership') { $EvidenceUsed = 'Verified' }
     $Result.EvidenceUsed = $EvidenceUsed
-
-    $RuleId = [string]$Rule.id
-    $Candidates = @($Hit.Candidates)
-    if ($Candidates.Count -gt 1)
-    {
-        $Narrowed = Select-AUCandidate $Facts $Evidence $Candidates
-        $Candidates = @($Narrowed.Candidates)
-        if ($Narrowed.Step)
-        {
-            # A customer match keeps the customer rule's ID, so the stored target goes when the rule
-            # does (D38, D41); ps-resolve-* IDs always exist (F11) and are only for PowerStacks matches.
-            if ($Section -eq 'Customer') { Write-CMTraceLog -Message "App Usage: resolved $RuleId by $($Narrowed.Step)." -Component 'AppUsage' }
-            else { $RuleId = 'ps-resolve-' + $Narrowed.Step }
-        }
-        $Names = [System.Collections.Generic.List[string]]::new()
-        $Seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($App in $Candidates) { if ($Seen.Add(([string]$App.DisplayName).Trim())) { $Names.Add(([string]$App.DisplayName).Trim()) } }
-        if ($Names.Count -gt 1)
-        {
-            $Result.CandidateTargets = $Names.ToArray()
-            $Exe = $Facts.ExeName
-            if (-not $Exe) { $Exe = $Facts.PackageFamily }
-            Write-CMTraceLog -Message "App Usage: rule $($Rule.id) left $($Names.Count) candidate apps for $Exe after the D47 steps; identity unresolved." -Component 'AppUsage'
-            return $Result
-        }
-    }
 
     $Chosen = $null
     if ($Candidates.Count -gt 0) { $Chosen = $Candidates[0] }
@@ -3479,6 +3670,8 @@ function Resolve-AUIdentity
     {
         $Result.TargetPattern = $Hit.TargetPattern
         $Result.TargetPublisher = $Hit.TargetPublisher
+        # Taken from the rule, not its ID, so a ps-resolve-* rename keeps it (Ruling 13).
+        $Result.BackgroundUse = ($Rule.backgroundUse -is [bool] -and $Rule.backgroundUse)
     }
     else
     {
@@ -3742,7 +3935,9 @@ function Resolve-AUTarget
     current-file evidence, and keeps that EvidenceUsed. When this run's match names the same app as the stored
     target but resolved to no installed app, the stored ResolvedAppName (the last concrete
     DisplayName), ProductCode, and PackageFamily fill the blanks. A None result keeps the identity's
-    CandidateTargets. Returns Resolve-AUIdentity's fields plus RetainedFrom ($null unless Retained).
+    CandidateTargets. BackgroundUse comes from whichever target wins, this run's identity or the
+    stored target; a stored target without the field reads $false (D53 d). Returns
+    Resolve-AUIdentity's fields plus RetainedFrom ($null unless Retained).
 .PARAMETER Identity
     The Resolve-AUIdentity result.
 .PARAMETER StoredTarget
@@ -3778,6 +3973,7 @@ function Resolve-AUTarget
                 InstalledStateDependent = $false
                 EvidenceUsed            = 'None'
                 CandidateTargets        = $null
+                BackgroundUse           = $false
                 RetainedFrom            = $null
             }
         }
@@ -3793,6 +3989,7 @@ function Resolve-AUTarget
             InstalledStateDependent = $Identity.InstalledStateDependent
             EvidenceUsed            = $Identity.EvidenceUsed
             CandidateTargets        = $Identity.CandidateTargets
+            BackgroundUse           = ($Identity.BackgroundUse -eq $true)
             RetainedFrom            = $null
         }
         if ($IdentitySection -ne 'None' -and $StoredSection -eq $IdentitySection -and [string]::IsNullOrWhiteSpace([string]$Result.ResolvedAppName) -and (Test-AUSameTarget $Result $StoredTarget))
@@ -3820,6 +4017,7 @@ function Resolve-AUTarget
             InstalledStateDependent = ($RuleType -cin @('ownership', 'arpCompare'))
             EvidenceUsed            = $Evidence
             CandidateTargets        = $null
+            BackgroundUse           = ($StoredTarget.BackgroundUse -eq $true)
             RetainedFrom            = $StoredSection
         }
     }
@@ -3841,7 +4039,7 @@ function Resolve-AUTarget
         }
         if (-not $Same)
         {
-            Write-CMTraceLog -Message "App Usage: kept stored target $($StoredTarget.MatchRuleId) ($($StoredTarget.TargetPattern)) over $($Identity.EvidenceUsed) match $($Identity.MatchRuleId) ($($Identity.TargetPattern))." -Component 'AppUsage'
+            Write-AULog "kept stored target $($StoredTarget.MatchRuleId) ($($StoredTarget.TargetPattern)) over $($Identity.EvidenceUsed) match $($Identity.MatchRuleId) ($($Identity.TargetPattern))."
         }
         return (& $FromStored)
     }
@@ -3859,7 +4057,7 @@ function ConvertTo-AUStoredTarget
     and a Retained target, stored with its original section. Not written back: an unverified
     PowerStacks identity match (D30), and None. Section is Customer or PowerStacks, never Retained.
     Returns Section, MatchRuleId, RuleType, TargetPattern, TargetPublisher, ResolvedAppName,
-    ProductCode, PackageFamily, and EvidenceUsed.
+    ProductCode, PackageFamily, EvidenceUsed, and BackgroundUse (D53 d).
 .PARAMETER Target
     The Resolve-AUTarget result.
 #>
@@ -3893,6 +4091,7 @@ function ConvertTo-AUStoredTarget
         ProductCode     = $Target.ProductCode
         PackageFamily   = $Target.PackageFamily
         EvidenceUsed    = $Target.EvidenceUsed
+        BackgroundUse   = ($Target.BackgroundUse -eq $true)
     }
 }#endfunction
 
@@ -4051,13 +4250,13 @@ function Get-AUInstallStatus
 {
     <#
 .SYNOPSIS
-    Returns an executable entry's install status: Installed, NotInstalled, Unknown, or Unmatched (D7, D17).
+    Returns an executable entry's install status: Installed, NotInstalled, Unknown, or Unmapped (D7, D17).
 .DESCRIPTION
-    Unmatched only when there's no target (MatchSection None). The target's scope is Machine plus the
+    Unmapped only when there's no target (MatchSection None). The target's scope is Machine plus the
     entry's user (F30). Installed when an installed app in that scope matches the target: its
     DisplayName and Publisher match TargetPattern and TargetPublisher, or its ProductCode or
     PackageFamily equals the target's, so an updated app still counts. An ownership or arpCompare
-    target holds the exact DisplayName it was matched to, so for those an app also counts when its
+    target holds the exact DisplayName it was mapped to, so for those an app also counts when its
     normalized DisplayName and Publisher (Get-AUNormalizedText, the arpCompare comparison) equal the
     target's ResolvedAppName and publisher: an update that renames the entry, Contoso Alpha 1.0 to
     Contoso Alpha 1.1, still counts. An app with no scope counts as in scope. Otherwise NotInstalled
@@ -4086,7 +4285,7 @@ function Get-AUInstallStatus
         [pscustomobject]$AppIndex
     )
 
-    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmatched' }
+    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmapped' }
     $Sid = ([string]$UserSid).Trim()
     $Keys = Get-AUTargetKeys $Target
     if ($null -eq $AppIndex) { $AppIndex = New-AUAppIndex $InstalledApps }
@@ -4124,7 +4323,8 @@ function Test-AUMainExe
 .DESCRIPTION
     True when the target came from an identity rule: the rule's exeName named this executable, and a
     retained target keeps its rule type. True for a Package-kind entry (a Store or MSIX package: no
-    ExeName, a PackageFamily), whose package identity is the app. Otherwise true when the build is
+    RunPath, a PackageFamily), whose package identity is the app, whatever exe in the package ran
+    (D53). Otherwise true when the build is
     verified and its run path equals the DisplayIcon file of an installed app that is the target app
     (Test-AUTargetApp, the same test as Get-AUInstallStatus). The paths are compared ignoring case,
     quotes, and the icon index.
@@ -4146,9 +4346,9 @@ function Test-AUMainExe
     )
 
     if ($Target.RuleType -ceq 'identity') { return $true }
-    # A Package-kind entry (Store or MSIX) has no exe name, only its package identity, which is the
-    # app itself, so it is its own main executable.
-    if ([string]::IsNullOrWhiteSpace([string]$Facts.ExeName) -and -not [string]::IsNullOrWhiteSpace([string]$Facts.PackageFamily)) { return $true }
+    # A Package-kind entry (Store or MSIX) has no run path, only its package identity, which is the
+    # app itself, so every exe in the package is a main executable (D53).
+    if ([string]::IsNullOrWhiteSpace([string]$Facts.RunPath) -and -not [string]::IsNullOrWhiteSpace([string]$Facts.PackageFamily)) { return $true }
     if ($Facts.FactsVerified -ne $true) { return $false }
     $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
     if ($RunPath.StartsWith('\\?\')) { $RunPath = $RunPath.Substring(4) }
@@ -4171,14 +4371,14 @@ function Get-AURole
 {
     <#
 .SYNOPSIS
-    Returns an executable's role: Installer, the classification role, Service, CLI, App, Helper, or Unmatched.
+    Returns an executable's role: Installer, the classification role, Service, CLI, App, Helper, or Unmapped.
 .DESCRIPTION
     The first that applies, in order: Installer when it ran from a Temp, Download, or ManagementCache
     location; the classification rule's role; Service for a service binary; CLI for the console
-    subsystem; App for a matched executable that is its target's main executable (Test-AUMainExe,
-    F19; a matched Store or MSIX package always is); Helper for any other matched executable; else Unmatched. Matched means the target's
+    subsystem; App for a mapped executable that is its target's main executable (Test-AUMainExe,
+    F19; a mapped Store or MSIX package always is); Helper for any other mapped executable; else Unmapped. Mapped means the target's
     MatchSection is Customer, PowerStacks, or Retained, so a retained target is still App or Helper
-    (D17, F20). A matched executable whose subsystem isn't known (a Store package, or a file that's
+    (D17, F20). A mapped executable whose subsystem isn't known (a Store package, or a file that's
     gone) is treated as GUI, so it stays App or Helper. There's no System role, and the user type
     isn't an input (D32, F21).
 .PARAMETER Facts
@@ -4204,7 +4404,7 @@ function Get-AURole
     if ($null -ne $Classification -and -not [string]::IsNullOrWhiteSpace([string]$Classification.RuleRole)) { return [string]$Classification.RuleRole }
     if ($Facts.IsServiceBinary -eq $true) { return 'Service' }
     if ([string]::Equals([string]$Facts.Subsystem, 'Console', [StringComparison]::OrdinalIgnoreCase)) { return 'CLI' }
-    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmatched' }
+    if ($null -eq $Target -or $Target.MatchSection -cnotin @('Customer', 'PowerStacks', 'Retained')) { return 'Unmapped' }
     if (Test-AUMainExe $Facts $Target $InstalledApps $AppIndex) { return 'App' }
     return 'Helper'
 }#endfunction
@@ -4249,7 +4449,9 @@ function Get-AUDerivedUse
     Derives an entry's credited use from its stored dates.
 .DESCRIPTION
     LastUsedTime is the entry's LastInteractiveRunTime when the role is CLI (a command-line tool's
-    focus goes to the terminal, so any interactive run counts), otherwise its LastFocusOrInputTime.
+    focus goes to the terminal, so any interactive run counts) or BackgroundUse is set (the exe's
+    mapping rule says it works in the background, as OneDrive does, D53 d), otherwise its
+    LastFocusOrInputTime.
     It's $null when the entry's current user type isn't interactive, so a corrected user type
     re-evaluates history (F6). Derived when results are produced, not when records are merged, so a
     role change re-evaluates history too (D13). The role is compared with -ceq because Get-AURole
@@ -4261,13 +4463,16 @@ function Get-AUDerivedUse
     The entry's role, from Get-AURole.
 .PARAMETER UserType
     The entry's current user type, from Get-AUUserType.
+.PARAMETER BackgroundUse
+    Set by the caller only when the entry's target is mapped and has BackgroundUse (Ruling 13).
 .OUTPUTS
     An object with LastUsedTime, LastRanTime, and HasCreditedUse.
 #>
     param (
         [pscustomobject]$Entry,
         [string]$Role,
-        [string]$UserType
+        [string]$UserType,
+        [bool]$BackgroundUse = $false
     )
 
     $LastUsedTime = $null
@@ -4277,7 +4482,7 @@ function Get-AUDerivedUse
         $LastRanTime = $Entry.LastRanTime
         if (Test-AUInteractiveUserType $UserType)
         {
-            if ($Role -ceq 'CLI') { $LastUsedTime = $Entry.LastInteractiveRunTime }
+            if ($Role -ceq 'CLI' -or $BackgroundUse) { $LastUsedTime = $Entry.LastInteractiveRunTime }
             else { $LastUsedTime = $Entry.LastFocusOrInputTime }
         }
     }
@@ -4292,12 +4497,16 @@ function Get-AUDerivedUse
 # Ledger (D13, D23, F6 to F10). C:\Windows\AppUsage_<Serial>.json keeps each user's usage of each exe
 # build across runs, keyed UserSid|ExeInfo, because SRUM keeps only about 30 to 60 days. In memory,
 # every date is a Utc DateTime or $null. The caller holds the run lock around read, merge, and write.
-$script:AULedgerSchemaVersion = 1
+# Schema version 3 names a SRUM epoch once in each entry, with the focus seconds and the input seconds
+# of its counted records. Version 1 repeated the epoch in every counted record, with an end time
+# nothing read; version 2 kept no input seconds. A file of any other version is moved aside like an
+# unreadable one, and the ledger is rebuilt from SRUM.
+$script:AULedgerSchemaVersion = 3
 $script:AULedgerDateFormat = "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffffK"
 $script:AULedgerLastTimeFields = @('LastFocusOrInputTime', 'LastInteractiveRunTime', 'LastRanTime')
 # The ledger holds every user's activity, so only SYSTEM and Administrators may open it (D18).
 $script:AULedgerAclSids = @('S-1-5-18', 'S-1-5-32-544')
-$script:AUStoredTargetFields = @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed')
+$script:AUStoredTargetFields = @('Section', 'MatchRuleId', 'RuleType', 'TargetPattern', 'TargetPublisher', 'ResolvedAppName', 'ProductCode', 'PackageFamily', 'EvidenceUsed', 'BackgroundUse')
 
 function New-AULedger
 {
@@ -4323,15 +4532,21 @@ function New-AULedgerEntry
 .SYNOPSIS
     Returns a new ledger entry for one user and exe build, with nothing counted yet.
 .DESCRIPTION
-    ExeName comes from ConvertFrom-AUExeInfo, so a Store or MSIX package entry has ExeName $null.
-    Counted is keyed <epoch>|<AutoIncId> and holds @{ F = focus; I = input; T = end time }.
+    ExeName comes from ConvertFrom-AUExeInfo: a process in a Store or MSIX package has its exe
+    name, and only a bare package name (no exe segment) has ExeName $null.
+    Counted holds one table for each SRUM epoch that has counted records: AutoIncId to the focus
+    seconds counted for that record (a Dictionary[long,double]). An epoch's table is removed with its
+    last record, so Counted.Count is 0 exactly when nothing is counted.
+    CountedInput holds the same records' input seconds, in tables of the same shape: the two always
+    have the same epochs and the same AutoIncIds. Nothing in the run reads the input seconds yet; they
+    are kept because the archived total can't be rebuilt once SRUM has dropped the records.
     FocusTotal is recalculated (Update-AULedgerEntryTotal); it isn't stored in the file.
 .PARAMETER UserSid
     The user SID.
 .PARAMETER ExeInfo
     The SRUM ExeInfo value.
 .PARAMETER ExeName
-    The exe name, when the caller already has it (a ledger record); ExeInfo isn't parsed then.
+    The exe name, when the caller already has it (a Win32 ledger record); ExeInfo isn't parsed then.
 #>
     param (
         [string]$UserSid,
@@ -4345,7 +4560,8 @@ function New-AULedgerEntry
         ExeInfo                = $ExeInfo
         ExeName                = $ExeName
         FirstSeen              = $null
-        Counted                = @{}
+        Counted                = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        CountedInput           = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         ArchivedFocus          = [double]0
         ArchivedInput          = [double]0
         LastFocusOrInputTime   = $null
@@ -4371,7 +4587,7 @@ function Update-AULedgerEntryTotal
     )
 
     $Total = [double]$Entry.ArchivedFocus
-    foreach ($Record in $Entry.Counted.Values) { $Total += [double]$Record.F }
+    foreach ($Table in $Entry.Counted.Values) { foreach ($Focus in $Table.Values) { $Total += $Focus } }
     $Entry.FocusTotal = $Total
 }#endfunction
 
@@ -4462,8 +4678,13 @@ function ConvertFrom-AULedgerRecord
 .SYNOPSIS
     Rebuilds a ledger entry from its JSON record. Throws when the record is malformed.
 .DESCRIPTION
-    Counted is rebuilt from its array into a hashtable, and every date into a Utc date. The stored
-    target keeps Task 7's shape (ConvertTo-AUStoredTarget). FocusTotal is recalculated.
+    Counted and CountedInput are rebuilt from the groups into one table each for each epoch, and
+    every date into a Utc date. A group is malformed when it has no epoch, repeats an epoch or an ID,
+    has an ID that isn't a whole number, or doesn't have one focus value and one input value for each
+    ID. The stored target keeps Task 7's shape
+    (ConvertTo-AUStoredTarget). FocusTotal is recalculated. A Win32 record (ExeInfo starting !!)
+    keeps its stored ExeName; any other record's ExeName is parsed from its ExeInfo again, so a fix
+    to that parsing reaches entries already in the ledger (D13, D53).
 .PARAMETER Record
     One element of the file's Entries array.
 #>
@@ -4475,7 +4696,8 @@ function ConvertFrom-AULedgerRecord
     $ExeInfo = ([string]$Record.ExeInfo).Trim()
     if (-not $ExeInfo) { throw 'A ledger entry has no ExeInfo.' }
     $UserSid = ([string]$Record.UserSid).Trim()
-    $Entry = New-AULedgerEntry $UserSid $ExeInfo -ExeName $(if ([string]::IsNullOrWhiteSpace([string]$Record.ExeName)) { $null } else { [string]$Record.ExeName })
+    if ($ExeInfo.StartsWith('!!')) { $Entry = New-AULedgerEntry $UserSid $ExeInfo -ExeName $(if ([string]::IsNullOrWhiteSpace([string]$Record.ExeName)) { $null } else { [string]$Record.ExeName }) }
+    else { $Entry = New-AULedgerEntry $UserSid $ExeInfo }
     # ConvertFrom-AULedgerDate runs for every date: a ledger date parses here directly (the same
     # format and kind check), and anything else goes to the function, which decides it (Task 21).
     $Invariant = [Globalization.CultureInfo]::InvariantCulture
@@ -4490,16 +4712,30 @@ function ConvertFrom-AULedgerRecord
     }
     $Entry.ArchivedFocus = [double]$Record.ArchivedFocus
     $Entry.ArchivedInput = [double]$Record.ArchivedInput
-    foreach ($Item in @($Record.Counted))
+    foreach ($Group in @($Record.Counted))
     {
-        if ($null -eq $Item) { continue }
-        $Key = ([string]$Item.K).Trim()
-        if (-not $Key) { throw "A counted record of $ExeInfo has no key." }
-        if ($Entry.Counted.ContainsKey($Key)) { throw "Counted record $Key of $ExeInfo appears twice." }
-        $Value = $Item.T
-        if ($Value -is [string] -and [datetime]::TryParseExact($Value, $script:AULedgerDateFormat, $Invariant, $Roundtrip, [ref]$Date) -and $Date.Kind -eq [DateTimeKind]::Utc) { $Time = $Date }
-        else { $Time = ConvertFrom-AULedgerDate $Value }
-        $Entry.Counted[$Key] = @{ F = [double]$Item.F; I = [double]$Item.I; T = $Time }
+        if ($null -eq $Group) { continue }
+        $Epoch = ([string]$Group.Epoch).Trim()
+        if (-not $Epoch) { throw "A counted group of $ExeInfo has no epoch." }
+        if ($Entry.Counted.ContainsKey($Epoch)) { throw "Epoch $Epoch of $ExeInfo appears twice." }
+        $Ids = @($Group.Ids)
+        $Focus = @($Group.Focus)
+        $InputSeconds = @($Group.Input)
+        if ($Ids.Count -ne $Focus.Count) { throw "Epoch $Epoch of $ExeInfo has $($Ids.Count) IDs and $($Focus.Count) focus values." }
+        if ($Ids.Count -ne $InputSeconds.Count) { throw "Epoch $Epoch of $ExeInfo has $($Ids.Count) IDs and $($InputSeconds.Count) input values." }
+        if ($Ids.Count -eq 0) { continue }
+        $Table = [Collections.Generic.Dictionary[long,double]]::new($Ids.Count)
+        $InputTable = [Collections.Generic.Dictionary[long,double]]::new($Ids.Count)
+        for ($Index = 0; $Index -lt $Ids.Count; $Index++)
+        {
+            $Id = $Ids[$Index]
+            if ($Id -isnot [int] -and $Id -isnot [long]) { throw "A counted ID of $ExeInfo isn't a whole number." }
+            # Add throws when the ID is already in the table.
+            $Table.Add($Id, [double]$Focus[$Index])
+            $InputTable.Add($Id, [double]$InputSeconds[$Index])
+        }
+        $Entry.Counted[$Epoch] = $Table
+        $Entry.CountedInput[$Epoch] = $InputTable
     }
     $Entry.Facts = $Record.Facts
     $Entry.FactsVerified = ($Record.FactsVerified -eq $true)
@@ -4507,10 +4743,74 @@ function ConvertFrom-AULedgerRecord
     {
         $Target = [ordered]@{}
         foreach ($Name in $script:AUStoredTargetFields) { $Target[$Name] = $Record.StoredTarget.$Name }
+        # A stored target without BackgroundUse reads $false.
+        $Target['BackgroundUse'] = ($Target['BackgroundUse'] -eq $true)
         $Entry.StoredTarget = [pscustomobject]$Target
     }
     Update-AULedgerEntryTotal $Entry
     return $Entry
+}#endfunction
+
+function ConvertFrom-AULedgerRecordV1
+{
+    <#
+.SYNOPSIS
+    Returns a schema version 1 ledger record in this schema's shape, so its history is carried over.
+.DESCRIPTION
+    Version 1 kept Counted as an array of { K, F, I, T }, where K is <epoch>|<AutoIncId>. Each
+    record goes into its epoch's group with its focus and input seconds; its end time (T) isn't
+    kept in this schema. Version 1 took any ID text, and this schema tracks whole numbers only (a
+    SRUM row with any other ID is skipped), so a record whose key isn't <epoch>|<whole number> can
+    never be read again: its focus and input go into the archived totals, and the entry's total is
+    unchanged. Every other field is passed on as it is, for ConvertFrom-AULedgerRecord to check.
+    Throws when a counted record has no key, or its focus or input isn't a number; a record that
+    appears twice is caught by ConvertFrom-AULedgerRecord.
+.PARAMETER Record
+    One element of a version 1 file's Entries array.
+#>
+    param (
+        [object]$Record
+    )
+
+    if ($null -eq $Record -or $Record -isnot [pscustomobject]) { throw 'A ledger entry is not an object.' }
+    $Invariant = [Globalization.CultureInfo]::InvariantCulture
+    $Groups = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ArchivedFocus = [double]$Record.ArchivedFocus
+    $ArchivedInput = [double]$Record.ArchivedInput
+    foreach ($Item in @($Record.Counted))
+    {
+        if ($null -eq $Item) { continue }
+        $Key = ([string]$Item.K).Trim()
+        if (-not $Key) { throw 'A counted record has no key.' }
+        $Focus = [double]$Item.F
+        $InputSeconds = [double]$Item.I
+        $Cut = $Key.LastIndexOf('|')
+        $Epoch = ''
+        if ($Cut -gt 0) { $Epoch = $Key.Substring(0, $Cut).Trim() }
+        $Id = [long]0
+        if (-not $Epoch -or -not [long]::TryParse($Key.Substring($Cut + 1), [Globalization.NumberStyles]::Integer, $Invariant, [ref]$Id))
+        {
+            $ArchivedFocus += $Focus
+            $ArchivedInput += $InputSeconds
+            continue
+        }
+        $Group = $null
+        if (-not $Groups.TryGetValue($Epoch, [ref]$Group))
+        {
+            $Group = @{ Epoch = $Epoch; Ids = [Collections.Generic.List[object]]::new(); Focus = [Collections.Generic.List[object]]::new(); Input = [Collections.Generic.List[object]]::new() }
+            $Groups[$Epoch] = $Group
+        }
+        $Group.Ids.Add($Id)
+        $Group.Focus.Add($Focus)
+        $Group.Input.Add($InputSeconds)
+    }
+
+    $Result = [ordered]@{}
+    foreach ($Property in $Record.PSObject.Properties) { $Result[$Property.Name] = $Property.Value }
+    $Result['Counted'] = @(foreach ($Group in $Groups.Values) { [pscustomobject]@{ Epoch = $Group.Epoch; Ids = $Group.Ids.ToArray(); Focus = $Group.Focus.ToArray(); Input = $Group.Input.ToArray() } })
+    $Result['ArchivedFocus'] = $ArchivedFocus
+    $Result['ArchivedInput'] = $ArchivedInput
+    return [pscustomobject]$Result
 }#endfunction
 
 function ConvertTo-AULedgerRecord
@@ -4519,8 +4819,9 @@ function ConvertTo-AULedgerRecord
 .SYNOPSIS
     Returns the JSON record for a ledger entry: its stored fields only, dates as Format-AUDate text.
 .DESCRIPTION
-    Counted becomes an array of { K, F, I, T }, because ConvertFrom-Json in Windows PowerShell 5.1
-    rejects object keys that differ only in case. Fields recalculated each run (FocusTotal and the
+    Counted becomes an array with one group for each epoch, in epoch order: { Epoch, Ids, Focus,
+    Input }, where Ids are the AutoIncIds in order, Focus their focus seconds, and Input their input
+    seconds, as three arrays of the same length. Fields recalculated each run (FocusTotal and the
     run's target, role, and status) aren't written (D13).
 .PARAMETER Entry
     The ledger entry.
@@ -4529,20 +4830,32 @@ function ConvertTo-AULedgerRecord
         [pscustomobject]$Entry
     )
 
-    $Keys = [string[]]@($Entry.Counted.Keys)
-    [Array]::Sort($Keys, [StringComparer]::Ordinal)
+    $Epochs = [string[]]@($Entry.Counted.Keys)
+    [Array]::Sort($Epochs, [StringComparer]::Ordinal)
     $Counted = [Collections.Generic.List[object]]::new()
+    foreach ($Epoch in $Epochs)
+    {
+        $Table = $Entry.Counted[$Epoch]
+        if ($Table.Count -eq 0) { continue }
+        # [long[]]::new, not New-Object: New-Object wraps the array in a PSObject, and ConvertTo-Json
+        # in Windows PowerShell 5.1 then writes { "value": [...], "Count": n } in place of the array.
+        $Ids = [long[]]::new($Table.Count)
+        $Focus = [double[]]::new($Table.Count)
+        $Table.Keys.CopyTo($Ids, 0)
+        $Table.Values.CopyTo($Focus, 0)
+        [Array]::Sort($Ids, $Focus)
+        # The input table has the same IDs, so its values sorted by its own IDs line up with $Ids.
+        $InputTable = $Entry.CountedInput[$Epoch]
+        $InputIds = [long[]]::new($InputTable.Count)
+        $InputSeconds = [double[]]::new($InputTable.Count)
+        $InputTable.Keys.CopyTo($InputIds, 0)
+        $InputTable.Values.CopyTo($InputSeconds, 0)
+        [Array]::Sort($InputIds, $InputSeconds)
+        $Counted.Add([ordered]@{ Epoch = $Epoch; Ids = $Ids; Focus = $Focus; Input = $InputSeconds })
+    }
     # Format-AULedgerDate runs for every date: a Utc date is formatted here directly (Format-AUDate's
     # format), and anything else goes to the function, which decides it (Task 21).
     $Invariant = [Globalization.CultureInfo]::InvariantCulture
-    foreach ($Key in $Keys)
-    {
-        $Record = $Entry.Counted[$Key]
-        $Time = $Record.T
-        if ($Time -is [datetime] -and $Time.Kind -eq [DateTimeKind]::Utc) { $Time = $Time.ToString($script:AUUtcDateFormat, $Invariant) }
-        else { $Time = Format-AULedgerDate $Time }
-        $Counted.Add([ordered]@{ K = $Key; F = [double]$Record.F; I = [double]$Record.I; T = $Time })
-    }
     $StoredTarget = $null
     if ($null -ne $Entry.StoredTarget)
     {
@@ -4648,14 +4961,14 @@ function Move-AUUnreadableLedger
             $Number++
         }
         [IO.File]::Move($Path, $Aside)
-        Write-CMTraceLog -Message "App Usage: moved the unreadable ledger aside to $Aside." -Component 'AppUsage' -Type 2
+        Write-AULog "moved the unreadable ledger aside to $Aside." -Type 2
         try { Set-AUProtectedAcl -Path $Aside }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Aside`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't restrict access to $Aside`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         return $Aside
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't move the unreadable ledger $Path aside, so it won't be written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't move the unreadable ledger $Path aside, so it won't be written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $null
     }
 }#endfunction
@@ -4666,8 +4979,11 @@ function Read-AULedger
 .SYNOPSIS
     Reads the ledger file into Entries (keyed UserSid|ExeInfo, ignoring case), WatchingSince, and Status.
 .DESCRIPTION
-    A missing file gives an empty ledger. A file that can't be read or parsed, or isn't a ledger of
-    this schema, is moved aside (Move-AUUnreadableLedger) and never overwritten; the ledger starts
+    A missing file gives an empty ledger. A ledger of schema version 1 is read too
+    (ConvertFrom-AULedgerRecordV1): its history is carried over with no status token, and the file
+    stays as it is until Write-AULedger replaces it at the end of the run. A file that can't be read
+    or parsed, or isn't a ledger of this schema or of version 1, is moved aside
+    (Move-AUUnreadableLedger) and never overwritten; the ledger starts
     empty, so it's rebuilt from SRUM, and Status holds LedgerReset. If the file can't be moved aside,
     Writable is false and Write-AULedger leaves it alone. The log line names only the reason, the
     exception type, and counts, never the file's text (D18). Dates come back as Utc dates. Never throws.
@@ -4696,7 +5012,11 @@ function Read-AULedger
         $Reason = "it isn't a ledger"
         if ($null -eq $Data -or $Data -isnot [pscustomobject] -or $null -eq $Data.PSObject.Properties['Entries']) { throw 'The file is not a ledger.' }
         $Reason = "its schema version isn't $($script:AULedgerSchemaVersion)"
-        if ($Data.SchemaVersion -ne $script:AULedgerSchemaVersion) { throw 'The ledger schema version is different.' }
+        # Version 1 is the one earlier schema that devices in use have. Version 2 kept no input
+        # seconds and ran on one test device only, so it isn't read.
+        $Version = $Data.SchemaVersion
+        $FromVersion1 = (($Version -is [int] -or $Version -is [long]) -and $Version -eq 1)
+        if (-not $FromVersion1 -and $Version -ne $script:AULedgerSchemaVersion) { throw 'The ledger schema version is different.' }
         $Reason = "its WatchingSince date isn't valid"
         $Ledger.WatchingSince = ConvertFrom-AULedgerDate $Data.WatchingSince
         $Records = @($Data.Entries)
@@ -4706,19 +5026,21 @@ function Read-AULedger
             $Number++
             if ($null -eq $Record) { continue }
             $Reason = "entry $Number of $Total isn't valid"
+            if ($FromVersion1) { $Record = ConvertFrom-AULedgerRecordV1 $Record }
             $Entry = ConvertFrom-AULedgerRecord $Record
             $Key = "$($Entry.UserSid)|$($Entry.ExeInfo)"
             $Reason = "entry $Number of $Total repeats an earlier one"
             if ($Ledger.Entries.ContainsKey($Key)) { throw 'A ledger entry appears twice.' }
             $Ledger.Entries[$Key] = $Entry
         }
+        if ($FromVersion1) { Write-AULog "the ledger $Path is schema version 1; the history of its $($Ledger.Entries.Count) entries is carried into schema version $($script:AULedgerSchemaVersion), which replaces the file when the ledger is written." }
         return $Ledger
     }
     catch
     {
         $Type = 'error'
         try { $Type = $_.Exception.GetType().Name } catch { }
-        Write-CMTraceLog -Message "App Usage: the ledger $Path is unreadable ($Reason; $Type; $Characters characters), so it's rebuilt from SRUM." -Component 'AppUsage' -Type 3
+        Write-AULog "the ledger $Path is unreadable ($Reason; $Type; $Characters characters), so it's rebuilt from SRUM." -Type 3
         $Ledger = New-AULedger
         $Ledger.Status = [string[]]@('LedgerReset')
         if ($null -eq (Move-AUUnreadableLedger $Path)) { $Ledger.Writable = $false }
@@ -4752,7 +5074,7 @@ function Write-AULedger
 
     if ($Ledger.Writable -eq $false)
     {
-        Write-CMTraceLog -Message "App Usage: the ledger $Path wasn't written, because the unreadable file there couldn't be moved aside." -Component 'AppUsage' -Type 2
+        Write-AULog "the ledger $Path wasn't written, because the unreadable file there couldn't be moved aside." -Type 2
         return
     }
 
@@ -4776,7 +5098,7 @@ function Write-AULedger
         try
         {
             try { Set-AUProtectedAcl -Stream $Stream }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Temp`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't restrict access to $Temp`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
             $Stream.Write($Bytes, 0, $Bytes.Length)
             $Stream.Flush($true)
         }
@@ -4785,7 +5107,7 @@ function Write-AULedger
         if ([IO.File]::Exists($Path))
         {
             try { Set-AUProtectedAcl -Path $Path }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't restrict access to $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't restrict access to $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
         Move-AUFileAtomic -Source $Temp -Target $Path
     }
@@ -4793,7 +5115,7 @@ function Write-AULedger
     {
         $Failure = $_
         try { if ([IO.File]::Exists($Temp)) { [IO.File]::Delete($Temp) } } catch { }
-        Write-CMTraceLog -Message "App Usage: couldn't write the ledger $Path; the file is unchanged: $(Get-AUSafeLogText $Failure.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't write the ledger $Path; the file is unchanged: $(Get-AUSafeLogText $Failure.Exception.Message)" -Type 3
         throw $Failure
     }
 }#endfunction
@@ -4804,22 +5126,23 @@ function Merge-AUSrumRecords
 .SYNOPSIS
     Folds one run's SRUM AppTimelineProvider rows into the ledger, by record key, not by time (D23).
 .DESCRIPTION
-    Each row is keyed <Epoch>|<AutoIncId> inside its entry (UserSid|ExeInfo). A key seen again replaces
-    its counted values, so a duplicate adds nothing and an update adds only the difference. A new key
-    counts, however old its end time. A counted key missing from this run's rows has aged out only
-    when SRUM can no longer hold it: a key from an earlier epoch, or a key of this epoch whose
-    AutoIncId is below the lowest AutoIncId in this run's rows (SRUM ages rows out from the low end,
-    and new IDs only grow). Its values move into ArchivedFocus and ArchivedInput, and it leaves
-    Counted. A missing key of this epoch at or above that lowest ID stays counted, untouched, because
-    a lossy repair or a cut-short read can drop rows that a later clean read brings back, and an
-    archived key would then count twice. FocusTotal (ArchivedFocus plus the counted focus) is
-    unchanged by archiving.
+    A row's record key is the epoch and its AutoIncId, inside its entry (UserSid|ExeInfo). A key seen
+    again replaces its counted focus and input, so a duplicate adds nothing and an update adds only
+    the difference. A new key counts, however old its end time. A counted key missing from this run's
+    rows has aged out only when SRUM can no longer hold it: a key from an earlier epoch, or a key of
+    this epoch whose AutoIncId is below the lowest AutoIncId in this run's rows (SRUM ages rows out
+    from the low end, and new IDs only grow). Its focus moves into ArchivedFocus and its input into
+    ArchivedInput, and it leaves Counted and CountedInput. A missing key of this epoch at or above
+    that lowest ID stays counted, untouched, because a lossy repair or a cut-short read can drop rows
+    that a later clean read brings back, and an archived key would then count twice. FocusTotal
+    (ArchivedFocus plus the counted focus) is unchanged by archiving.
     The last-time fields only move forward: LastRanTime for any user, LastInteractiveRunTime when
     Test-AUInteractiveUserType passes, and LastFocusOrInputTime when Test-AUFocusRecord does (F5, F6).
     FirstSeen is set once, to the earliest end time of the merge that first saw the entry, and
     WatchingSince on the first merge only, to the earliest end time in its rows (F9). With no rows or
     no epoch nothing changes, so a failed SRUM read never archives counted keys (F10; the caller also
-    merges only after a successful, non-empty read). Rows without ExeInfo or AutoIncId are skipped.
+    merges only after a successful, non-empty read). Rows without ExeInfo, or whose AutoIncId isn't a
+    number, are skipped.
 .PARAMETER Ledger
     The ledger from Read-AULedger.
 .PARAMETER Rows
@@ -4853,12 +5176,11 @@ function Merge-AUSrumRecords
     $Epoch = ([string]$Epoch).Trim()
     if (-not $Epoch)
     {
-        Write-CMTraceLog -Message 'App Usage: no SRUM epoch, so the ledger is unchanged.' -Component 'AppUsage' -Type 2
+        Write-AULog 'no SRUM epoch, so the ledger is unchanged.' -Type 2
         return
     }
 
     $Entries = $Ledger.Entries
-    $Present = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $OpenFirstSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $Interactive = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $Earliest = $null
@@ -4871,13 +5193,14 @@ function Merge-AUSrumRecords
     {
         if ($null -eq $Row) { continue }
         $ExeInfo = ([string]$Row.ExeInfo).Trim()
+        # A blank AutoIncId isn't an ID ('' -as [long] would be 0), and neither is text that isn't a number.
         $Id = ([string]$Row.AutoIncId).Trim()
-        if (-not $ExeInfo -or -not $Id) { $Skipped++; continue }
+        $Number = $null
+        if ($Id) { $Number = $Id -as [long] }
+        if (-not $ExeInfo -or $null -eq $Number) { $Skipped++; continue }
         $UserSid = ([string]$Row.UserSid).Trim()
         $Key = "$UserSid|$ExeInfo"
-        $RecordKey = "$Epoch|$Id"
-        $Number = $Id -as [long]
-        if ($null -ne $Number -and ($null -eq $LowestId -or $Number -lt $LowestId)) { $LowestId = $Number }
+        if ($null -eq $LowestId -or $Number -lt $LowestId) { $LowestId = $Number }
         # SRUM times are UTC: an Unspecified date is marked Utc, and a Local one is converted.
         $Time = $Row.EndTimeUtc
         if ($Time -isnot [datetime]) { $Time = $null }
@@ -4895,13 +5218,17 @@ function Merge-AUSrumRecords
             $Entry = New-AULedgerEntry $UserSid $ExeInfo
             $Entries[$Key] = $Entry
         }
-        if (-not $Present.ContainsKey($Key))
+        # An entry with no FirstSeen yet takes it from this merge's rows, the earliest of them.
+        if ($null -eq $Entry.FirstSeen) { [void]$OpenFirstSeen.Add($Key) }
+        $Table = $Entry.Counted[$Epoch]
+        if ($null -eq $Table)
         {
-            $Present[$Key] = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            if ($null -eq $Entry.FirstSeen) { [void]$OpenFirstSeen.Add($Key) }
+            $Table = [Collections.Generic.Dictionary[long,double]]::new()
+            $Entry.Counted[$Epoch] = $Table
+            $Entry.CountedInput[$Epoch] = [Collections.Generic.Dictionary[long,double]]::new()
         }
-        [void]$Present[$Key].Add($RecordKey)
-        $Entry.Counted[$RecordKey] = @{ F = $Focus; I = $InputSeconds; T = $Time }
+        $Table[$Number] = $Focus
+        $Entry.CountedInput[$Epoch][$Number] = $InputSeconds
         $Merged++
 
         if ($null -eq $Time) { continue }
@@ -4942,37 +5269,48 @@ function Merge-AUSrumRecords
     # out, and those keys would count again when SRUM is read next time (F10).
     if ($Merged -eq 0)
     {
-        Write-CMTraceLog -Message "App Usage: no usable SRUM rows to merge ($Skipped skipped); the ledger is unchanged." -Component 'AppUsage' -Type 2
+        Write-AULog "no usable SRUM rows to merge ($Skipped skipped); the ledger is unchanged." -Type 2
         return
     }
 
-    if ($null -ne $LowestAutoIncId -and ($null -eq $LowestId -or $LowestAutoIncId -lt $LowestId)) { $LowestId = [long]$LowestAutoIncId }
+    # $LowestId is the lowest ID SRUM still holds: every merged row has an ID, and the caller's
+    # value can only lower it. So no record merged above is below it, and the test below archives
+    # only records this read no longer has.
+    if ($null -ne $LowestAutoIncId -and $LowestAutoIncId -lt $LowestId) { $LowestId = [long]$LowestAutoIncId }
     $Archived = 0
-    $EpochPrefix = "$Epoch|"
     foreach ($Key in @($Entries.Keys))
     {
         $Entry = $Entries[$Key]
-        $Seen = $Present[$Key]
-        foreach ($RecordKey in @($Entry.Counted.Keys))
+        if (-not $NoArchive)
         {
-            if ($NoArchive -or ($null -ne $Seen -and $Seen.Contains($RecordKey))) { continue }
-            if ($RecordKey.StartsWith($EpochPrefix, [StringComparison]::OrdinalIgnoreCase))
+            foreach ($CountedEpoch in @($Entry.Counted.Keys))
             {
-                # This epoch: only a key below the lowest ID SRUM still holds has aged out.
-                $Number = $RecordKey.Substring($EpochPrefix.Length) -as [long]
-                if ($null -eq $Number -or $null -eq $LowestId -or $Number -ge $LowestId) { continue }
+                $Table = $Entry.Counted[$CountedEpoch]
+                $InputTable = $Entry.CountedInput[$CountedEpoch]
+                $ThisEpoch = [string]::Equals($CountedEpoch, $Epoch, [StringComparison]::OrdinalIgnoreCase)
+                foreach ($Id in @($Table.Keys))
+                {
+                    # An earlier epoch's records are gone from SRUM. Of this epoch's, only a record
+                    # below the lowest ID SRUM still holds has aged out.
+                    if ($ThisEpoch -and $Id -ge $LowestId) { continue }
+                    $Entry.ArchivedFocus = [double]$Entry.ArchivedFocus + $Table[$Id]
+                    $Entry.ArchivedInput = [double]$Entry.ArchivedInput + $InputTable[$Id]
+                    [void]$Table.Remove($Id)
+                    [void]$InputTable.Remove($Id)
+                    $Archived++
+                }
+                if ($Table.Count -eq 0)
+                {
+                    $Entry.Counted.Remove($CountedEpoch)
+                    $Entry.CountedInput.Remove($CountedEpoch)
+                }
             }
-            $Record = $Entry.Counted[$RecordKey]
-            $Entry.ArchivedFocus = [double]$Entry.ArchivedFocus + [double]$Record.F
-            $Entry.ArchivedInput = [double]$Entry.ArchivedInput + [double]$Record.I
-            $Entry.Counted.Remove($RecordKey)
-            $Archived++
         }
         Update-AULedgerEntryTotal $Entry
     }
 
     if ($null -eq $Ledger.WatchingSince -and $null -ne $Earliest) { $Ledger.WatchingSince = $Earliest }
-    Write-CMTraceLog -Message "App Usage: merged $Merged SRUM rows ($Skipped skipped) into $($Entries.Count) ledger entries; $Archived aged-out records archived." -Component 'AppUsage'
+    Write-AULog "merged $Merged SRUM rows ($Skipped skipped) into $($Entries.Count) ledger entries; $Archived aged-out records archived."
 }#endfunction
 
 function Get-AUFoldIdentity
@@ -5014,11 +5352,11 @@ function Invoke-AULedgerFold
     Folds aged-out builds into a build of the same app, so the ledger doesn't grow with every update.
 .DESCRIPTION
     Builds fold only with the same user SID, the same exe name, and the same known identity
-    (Get-AUFoldIdentity): never unrelated apps that share an exe name (D23). Package entries have no
-    exe name and never fold. Only a build whose SRUM rows have all aged out (an empty Counted) is
-    folded away (F9). It folds into the group's survivor: a build that still has counted rows if there
+    (Get-AUFoldIdentity): never unrelated apps that share an exe name (D23). An entry with no exe
+    name (a bare package name) never folds. Only a build whose SRUM rows have all aged out (an empty
+    Counted) is folded away (F9). It folds into the group's survivor: a build that still has counted rows if there
     is one, then the one that ran last. The survivor keeps the earliest FirstSeen, the latest of each
-    last-time field, and the summed archived totals.
+    last-time field, and the summed archived focus and input.
 .PARAMETER Ledger
     The ledger.
 #>
@@ -5073,7 +5411,7 @@ function Invoke-AULedgerFold
         }
         Update-AULedgerEntryTotal $Kept
     }
-    if ($Folded -gt 0) { Write-CMTraceLog -Message "App Usage: folded $Folded aged-out builds into newer builds of the same app." -Component 'AppUsage' }
+    if ($Folded -gt 0) { Write-AULog "folded $Folded aged-out builds into newer builds of the same app." }
 }#endfunction
 
 # Device-level aggregation (D19, D30, D31, D32). Users are combined: the per-app fields and the
@@ -5088,6 +5426,7 @@ $script:AUExeFactFields = @('RunPath', 'LocationClass', 'FileDescription', 'File
 $script:AUPathFactFields = @('RunPath', 'LocationClass', 'Subsystem')
 $script:AUWildcardChars = [char[]]@('*', '?', '[', ']', '`')
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUOutputDate
 {
     <#
@@ -5110,10 +5449,11 @@ function ConvertTo-AUOutputDate
     try { return (Format-AUDate $Value) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: left a date out of the output: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "left a date out of the output: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $null
     }
 }#endfunction
+# END APPUSAGE CORE
 
 function Test-AUEntryMatched
 {
@@ -5134,10 +5474,17 @@ function Get-AUExeKey
 {
     <#
 .SYNOPSIS
-    Returns the lowercase name an entry's executable is known by: its ExeName, or for a Store or
-    MSIX package (no ExeName) its ExeInfo, the package identity.
+    Returns the lowercase name an entry's executable is known by: its ExeName; for a process in a
+    Store or MSIX package (facts with a PackageFamily and no RunPath, as Test-AUMainExe tells them),
+    <PackageFamily>!<ExeName>; for a bare package name (no ExeName) its ExeInfo, the package
+    identity.
+.DESCRIPTION
+    A package's processes include shared host executables, such as RuntimeBroker.exe, dllhost.exe,
+    and msedgewebview2.exe, that also run as unmatched Win32 builds all the time. Keyed with their
+    family, they match only the same package's processes, so an unmatched Win32 run never makes a
+    Store app Ambiguous (D30, D53). Get-AUAppUsage computes the same key inline.
 .PARAMETER Entry
-    The entry.
+    The entry, with its Facts.
 #>
     param (
         [pscustomobject]$Entry
@@ -5145,7 +5492,67 @@ function Get-AUExeKey
 
     $Name = ([string]$Entry.ExeName).Trim()
     if (-not $Name) { $Name = ([string]$Entry.ExeInfo).Trim() }
+    elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath))
+    {
+        $Name = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Name
+    }
     return $Name.ToLowerInvariant()
+}#endfunction
+
+function Get-AUComponentApps
+{
+    <#
+.SYNOPSIS
+    Returns the installed apps that component rules mark: trimmed DisplayName (ignoring case) to the rule ID (D53 e).
+.DESCRIPTION
+    A component rule's target matches an app as an identity rule's does: Test-AUTextPattern on the
+    DisplayName and the Publisher, so a "" publisher matches only a blank Publisher. The customer
+    section's rules are tried first, then ours, each in file order, and the first that matches
+    gives the ID (D38). An app with no DisplayName is never a component. Built once per run.
+.PARAMETER Apps
+    The installed-app entries (Task 13 shape).
+.PARAMETER Mappings
+    The whole Get-AUMappings result (F18).
+#>
+    param (
+        [object[]]$Apps,
+        [pscustomobject]$Mappings
+    )
+
+    $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    # Each rule's ID and two patterns, read once. A rule with a pattern missing can't match (Test-AUTextPattern).
+    $Rules = [Collections.Generic.List[object]]::new()
+    if ($null -ne $Mappings -and $null -ne $Mappings.Mappings)
+    {
+        foreach ($Section in @($Mappings.Mappings.customer, $Mappings.Mappings.powerStacks))
+        {
+            if ($null -eq $Section) { continue }
+            foreach ($Rule in @($Section.componentRules))
+            {
+                if ($null -eq $Rule -or $Rule.type -cne 'component' -or $null -eq $Rule.target) { continue }
+                if ($null -eq $Rule.target.displayName -or $null -eq $Rule.target.publisher) { continue }
+                $Rules.Add([pscustomobject]@{ Id = [string]$Rule.id; DisplayName = [string]$Rule.target.displayName; Publisher = [string]$Rule.target.publisher })
+            }
+        }
+    }
+    if ($Rules.Count -eq 0) { return $Result }
+    foreach ($App in @($Apps))
+    {
+        if ($null -eq $App) { continue }
+        $Name = ([string]$App.DisplayName).Trim()
+        if (-not $Name -or $Result.ContainsKey($Name)) { continue }
+        $Publisher = ([string]$App.Publisher).Trim()
+        # Test-AUTextPattern's test, inline: this runs for every app and rule.
+        foreach ($Rule in $Rules)
+        {
+            if ($Name -like $Rule.DisplayName -and $Publisher -like $Rule.Publisher)
+            {
+                $Result[$Name] = $Rule.Id
+                break
+            }
+        }
+    }
+    return $Result
 }#endfunction
 
 function New-AUAppIndex
@@ -5161,16 +5568,25 @@ function New-AUAppIndex
     ByPublisher (trimmed DisplayName and Publisher, lowercased invariant), ByNameKey and
     ByPublisherKey (Get-AUNormalizedText of the DisplayName and Publisher, exact), and ByIconFile
     (the DisplayIcon file, Get-AUCommandFile, trimmed with / as \ and no \\?\ prefix, ignoring
-    case; Test-AUMainExe). A DisplayName or Publisher with a character outside ASCII goes in
+    case; Test-AUMainExe), and ByOwnFolder (Get-AUOwnInstallFolder, ending with \, ignoring case;
+    the ps-own-folder rule). A DisplayName or Publisher with a character outside ASCII goes in
     OtherNames or OtherPublishers instead, because -like may match it to an ASCII pattern in ways
     invariant lowercasing doesn't (the Kelvin sign and k). Candidates caches
     Get-AUTargetAppCandidates. The index only narrows the apps to check; Test-AUTargetApp still
-    decides.
+    decides. An app in ComponentApps never enters ByOwnFolder, so a component that shares its main
+    app's folder can't tie with it (Ruling 16). VendorRoots (ignoring case) holds each own folder
+    that holds another app's own folder below it, one with a different trimmed DisplayName that
+    isn't a component: a vendor folder, never one app's own for mapping (D53 b clarified), so it's
+    left out of ByOwnFolder. Get-AUAppUsage's install-folder check doesn't use it (D30). Components (ComponentApps, or
+    $null) lets Resolve-AUIdentity tell components from the other candidates (D53 e clarified).
 .PARAMETER Apps
     The installed-app entries (Task 13 shape).
+.PARAMETER ComponentApps
+    The Get-AUComponentApps result, or $null.
 #>
     param (
-        [object[]]$Apps
+        [object[]]$Apps,
+        [hashtable]$ComponentApps = $null
     )
 
     $NewMap = {
@@ -5188,6 +5604,9 @@ function New-AUAppIndex
         ByNameKey       = & $NewMap ([StringComparer]::Ordinal)
         ByPublisherKey  = & $NewMap ([StringComparer]::Ordinal)
         ByIconFile      = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
+        ByOwnFolder     = & $NewMap ([StringComparer]::OrdinalIgnoreCase)
+        VendorRoots     = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Components      = $ComponentApps
         OtherNames      = [Collections.Generic.List[int]]::new()
         OtherPublishers = [Collections.Generic.List[int]]::new()
         Candidates      = [Collections.Generic.Dictionary[string,object[]]]::new([StringComparer]::Ordinal)
@@ -5234,7 +5653,27 @@ function New-AUAppIndex
             if ($IconFile.StartsWith('\\?\')) { $IconFile = $IconFile.Substring(4) }
             if ($IconFile) { & $Add $Index.ByIconFile $IconFile $Position }
         }
+        $OwnFolder = Get-AUOwnInstallFolder $App
+        if ($OwnFolder -and -not ($null -ne $ComponentApps -and $Name -and $ComponentApps.ContainsKey($Name))) { & $Add $Index.ByOwnFolder $OwnFolder $Position }
     }
+    # Vendor roots: each own folder's parent folders, one lookup each. Components never entered
+    # ByOwnFolder, so they never make a vendor root.
+    foreach ($Folder in @($Index.ByOwnFolder.Keys))
+    {
+        for ($At = $Folder.LastIndexOf('\', $Folder.Length - 2); $At -gt 0; $At = $Folder.LastIndexOf('\', $At - 1))
+        {
+            $Parent = $Folder.Substring(0, $At + 1)
+            $Outer = $null
+            if ($Index.VendorRoots.Contains($Parent) -or -not $Index.ByOwnFolder.TryGetValue($Parent, [ref]$Outer)) { continue }
+            $OuterNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($Position in $Outer) { [void]$OuterNames.Add(([string]$List[$Position].DisplayName).Trim()) }
+            foreach ($Position in $Index.ByOwnFolder[$Folder])
+            {
+                if (-not $OuterNames.Contains(([string]$List[$Position].DisplayName).Trim())) { [void]$Index.VendorRoots.Add($Parent); break }
+            }
+        }
+    }
+    foreach ($Root in $Index.VendorRoots) { [void]$Index.ByOwnFolder.Remove($Root) }
     $Index.Apps = $List.ToArray()
     return $Index
 }#endfunction
@@ -5377,11 +5816,12 @@ function Get-AUKnownExes
     An app's executables are known from three sources: the .exe files Windows Installer lists as
     components of the app's ProductCode; the exeName of each identity rule (customer and PowerStacks)
     whose target matches the app, as written in the rule, wildcards included; and the executables of
-    entries matched to the app (Get-AUTargetAppNames). A Store or MSIX package entry is known by its
-    ExeInfo. Ignored entries don't count (F22): an exe an ignored entry names is left out of the first
-    two sources as well (a rule's wildcard exeName it matches too), unless an entry that isn't ignored
-    is matched to the app. An unresolved entry belongs to no app. An app with no known executable is
-    absent, so Get-AUAppUsage reports it NotCovered.
+    entries matched to the app (Get-AUTargetAppNames). A process in a Store or MSIX package is known
+    by <PackageFamily>!<exe name>, and a bare package name by its ExeInfo (Get-AUExeKey). Ignored
+    entries don't count (F22): an exe an ignored entry names is left out of the first two sources
+    as well (a rule's wildcard exeName it matches too), unless an entry that isn't ignored is
+    matched to the app. An unresolved entry belongs to no app. An app with no known executable is
+    absent, so Get-AUAppUsage reports it NoExeMapped.
     Every value is a -like pattern: a rule's exeName as written (the validator checked it), and every
     other name escaped with ConvertTo-AUWildcardLiteral, because a file name may hold `, [, or ] and
     must match only itself.
@@ -5393,12 +5833,15 @@ function Get-AUKnownExes
     The whole Get-AUMappings result (F18), or $null.
 .PARAMETER Entries
     The entries, with this run's Target and Classification.
+.PARAMETER AppIndex
+    New-AUAppIndex of Apps, built once per run; built here when it isn't given.
 #>
     param (
         [object[]]$Apps,
         [hashtable]$MsiFileMap,
         [pscustomobject]$Mappings,
-        [object[]]$Entries
+        [object[]]$Entries,
+        [pscustomobject]$AppIndex = $null
     )
 
     $Known = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5414,7 +5857,8 @@ function Get-AUKnownExes
         if (-not $IsPattern) { $Exe = ConvertTo-AUWildcardLiteral $Exe }
         [void]$Set.Add($Exe)
     }
-    $Index = New-AUAppIndex $Apps
+    $Index = $AppIndex
+    if ($null -eq $Index) { $Index = New-AUAppIndex $Apps }
     $AppsByName = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($App in $Index.Apps)
     {
@@ -5476,8 +5920,8 @@ function Get-AUKnownExes
     }
 
     # An exe an ignore rule matched isn't app use, so it isn't a known exe of any app from Windows
-    # Installer or a rule either (F22): an app whose only known exe is ignored is NotCovered, not NotUsed.
-    # A rule's wildcard exeName that an ignored exe matches goes too, which errs toward NotCovered.
+    # Installer or a rule either (F22): an app whose only known exe is ignored is NoExeMapped, not NotUsed.
+    # A rule's wildcard exeName that an ignored exe matches goes too, which errs toward NoExeMapped.
     $Ignored = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Entry in @($Entries))
     {
@@ -5527,22 +5971,28 @@ function Get-AUAppUsage
     One value per de-duplicated inventory entry (its AppName), combined across every user on the
     device (D19). Each value holds AppLastUsedDate (the latest credited use by any user),
     AppUsageStatus, AppLastRanDate (the latest run of any kind), AppInFocusSeconds (total focus, whole
-    seconds, interactive users only), AppUsersWithUse (how many users had credited use), AppMatchedExeCount (how many of the
-    app's executables were seen), and AppRunsAsService (a matched executable is a service binary or
+    seconds, interactive users only), AppUsersWithUse (how many users had credited use), AppMappedExeCount (how many of the
+    app's executables were seen), and AppRunsAsService (a mapped executable is a service binary or
     has the Service role). Dates are UTC text from Format-AUDate. No user identity (D31).
     An entry belongs to the apps Get-AUTargetAppNames gives for its target. Use comes only from
     Get-AUDerivedUse (F5), so SYSTEM and service accounts never give credited use. Ignored entries
     are left out (F22).
-    AppUsageStatus, first that applies (D32): Used (a matched exe has credited use since
-    WatchingSince), RanNotUsed (a matched exe ran since then), Ambiguous (an unresolved exe with this
+    AppUsageStatus, first that applies (D32): Used (a mapped exe has credited use since
+    WatchingSince), RanNotUsed (a mapped exe ran since then), Ambiguous (an unresolved exe with this
     app among its CandidateTargets ran since then, or, for an app that would otherwise be NotUsed, an
-    unmatched exe ran since then whose name is one of the app's known or matched exes, a wildcard known
-    exe compared with -like (D30), or an unmatched exe with credited use since then whose RunPath is
-    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root), as for a
-    sibling under a target pattern that matches several apps), NotUsed
-    (the app has known exes, or matched exes, and none ran, matched or not), NotCovered (none known).
-    An exe matched to a target that no installed app is counts as unmatched here, so a rule whose
-    target isn't installed never makes another app NotUsed. An exe matched to another installed app
+    unmapped exe ran since then whose name is one of the app's known or mapped exes, a wildcard known
+    exe compared with -like (D30), or an unmapped exe with credited use since then whose RunPath is
+    inside the app's own InstallLocation (Get-AUOwnInstallFolder, never a broad root; a vendor root
+    still counts here), as for a
+    sibling under a target pattern that matches several apps, or an unmapped exe with credited use
+    since then, not ignored and not of the Windows role, whose normalized company is the app's
+    normalized publisher and whose ProductName or FileDescription shares a word with the app's
+    DisplayName (Get-AUDistinctiveWords; the publisher guard, D53 c), such as a renamed exe),
+    Component (a component rule marks the app, ComponentApps; decided before NotUsed and its
+    guards, Ruling 16), NotUsed (the app has known exes, or mapped exes, and none ran, mapped or
+    not), NoExeMapped (none known).
+    An exe mapped to a target that no installed app is counts as unmapped here, so a rule whose
+    target isn't installed never makes another app NotUsed. An exe mapped to another installed app
     never makes this app Ambiguous. It's blank ($null) unless CollectionOk is true,
     WatchingSince is known, and every scope holding the app in Apps (a blank Scope is Machine) is Read
     in ScopeRead, so missing coverage is never NotUsed. When CollectionOk is false, every field is
@@ -5561,6 +6011,10 @@ function Get-AUAppUsage
     The installed-app entries (Task 13 shape), with their internal Scope.
 .PARAMETER CollectionOk
     True when App Usage collected usage successfully this run.
+.PARAMETER ComponentApps
+    The Get-AUComponentApps result (trimmed DisplayName to rule ID), or $null for none.
+.PARAMETER AppIndex
+    New-AUAppIndex of Apps, built once per run; built here when it isn't given.
 #>
     param (
         [object[]]$Entries,
@@ -5569,7 +6023,9 @@ function Get-AUAppUsage
         [Nullable[datetime]]$WatchingSince,
         [hashtable]$ScopeRead,
         [object[]]$Apps,
-        [bool]$CollectionOk
+        [bool]$CollectionOk,
+        [hashtable]$ComponentApps = $null,
+        [pscustomobject]$AppIndex = $null
     )
 
     $Result = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5587,12 +6043,13 @@ function Get-AUAppUsage
     {
         foreach ($Name in @($Result.Keys))
         {
-            $Result[$Name] = [pscustomobject][ordered]@{ AppLastUsedDate = $null; AppUsageStatus = $null; AppLastRanDate = $null; AppInFocusSeconds = $null; AppUsersWithUse = $null; AppMatchedExeCount = $null; AppRunsAsService = $null }
+            $Result[$Name] = [pscustomobject][ordered]@{ AppLastUsedDate = $null; AppUsageStatus = $null; AppLastRanDate = $null; AppInFocusSeconds = $null; AppUsersWithUse = $null; AppMappedExeCount = $null; AppRunsAsService = $null }
         }
         return $Result
     }
 
-    $Index = New-AUAppIndex $Apps
+    $Index = $AppIndex
+    if ($null -eq $Index) { $Index = New-AUAppIndex $Apps }
     $States = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($Trimmed in $Inventory.Values)
     {
@@ -5610,7 +6067,8 @@ function Get-AUAppUsage
         }
     }
 
-    # Exe names (ExeName, or ExeInfo for a package) of unmatched entries that ran since WatchingSince.
+    # Exe keys (as Get-AUExeKey: ExeName, PackageFamily!ExeName for a process in a package, or ExeInfo
+    # for a bare package name) of unmatched entries that ran since WatchingSince.
     # An app whose known exe ran unmatched (an unverified build, say) is Ambiguous, never NotUsed (D30).
     # An entry matched to a target that isn't installed counts as unmatched here.
     $UnmatchedRan = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5620,12 +6078,28 @@ function Get-AUAppUsage
     # pattern knows the rule's exe, not its own unmatched one. Background, SYSTEM, and service runs
     # don't count, so an updater or helper in the app's folder never hides a correct NotUsed.
     $UnmatchedFolders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Publisher guard (D53 c): for those same entries with credited use, unless their role is Windows,
+    # the distinctive words of their ProductName and FileDescription (Get-AUIdentityEvidence, so
+    # current-file evidence counts too), by normalized publisher. Built once here, so each installed
+    # entry needs one lookup.
+    $UnmatchedWords = [Collections.Generic.Dictionary[string,Collections.Generic.HashSet[string]]]::new([StringComparer]::Ordinal)
     $AddUnmatched = {
-        param ([string]$Exe, $Facts, [bool]$Used)
+        param ([string]$Exe, $Facts, [bool]$Used, [string]$Role)
         if ($Exe) { [void]$UnmatchedRan.Add($Exe) }
         if (-not $Used -or $null -eq $Facts) { return }
         $RunPath = ([string]$Facts.RunPath).Trim().Replace('/', '\')
         for ($At = $RunPath.IndexOf('\'); $At -ge 0; $At = $RunPath.IndexOf('\', $At + 1)) { [void]$UnmatchedFolders.Add($RunPath.Substring(0, $At + 1)) }
+        if ($Role -ceq 'Windows') { return }
+        $Evidence = Get-AUIdentityEvidence $Facts
+        $Company = Get-AUNormalizedText $Evidence.Publisher -Kind Publisher
+        if (-not $Company) { return }
+        $Words = $null
+        if (-not $UnmatchedWords.TryGetValue($Company, [ref]$Words))
+        {
+            $Words = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $UnmatchedWords[$Company] = $Words
+        }
+        foreach ($Word in @(Get-AUDistinctiveWords $Evidence.ProductName $Evidence.Publisher) + @(Get-AUDistinctiveWords $Evidence.FileDescription $Evidence.Publisher)) { [void]$Words.Add($Word) }
     }
 
     # Inline per-entry work: this loop runs once per ledger entry, thousands of times.
@@ -5633,20 +6107,24 @@ function Get-AUAppUsage
     {
         if ($null -eq $Entry) { continue }
         if ($null -ne $Entry.Classification -and $Entry.Classification.Ignored -eq $true) { continue }
-        $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType)
+        $Target = $Entry.Target
+        # A background-use rule counts only while the exe is mapped (Ruling 13).
+        $Background = ($null -ne $Target -and [string]$Target.MatchSection -cin $script:AUMatchedSections -and $Target.BackgroundUse -eq $true)
+        $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType) -BackgroundUse $Background
         $LastRan = $Use.LastRanTime
         $LastUsed = $Use.LastUsedTime
         $RanSince = ($null -ne $LastRan -and ($null -eq $WatchingSince -or $LastRan -ge $WatchingSince))
         $UsedSince = ($null -ne $LastUsed -and ($null -eq $WatchingSince -or $LastUsed -ge $WatchingSince))
-        $Target = $Entry.Target
 
         if ($null -eq $Target -or [string]$Target.MatchSection -cnotin $script:AUMatchedSections)
         {
             # Unresolved (D30, D47): each surviving candidate that is installed may be Ambiguous.
             if (-not $RanSince) { continue }
+            # Get-AUExeKey, inline.
             $Exe = ([string]$Entry.ExeName).Trim()
             if (-not $Exe) { $Exe = ([string]$Entry.ExeInfo).Trim() }
-            & $AddUnmatched $Exe $Entry.Facts $UsedSince
+            elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath)) { $Exe = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Exe }
+            & $AddUnmatched $Exe $Entry.Facts $UsedSince ([string]$Entry.Role)
             if ($null -eq $Target) { continue }
             $Candidates = [Collections.Generic.List[string]]::new()
             foreach ($Candidate in @($Target.CandidateTargets)) { if (-not [string]::IsNullOrWhiteSpace([string]$Candidate)) { $Candidates.Add(([string]$Candidate).Trim()) } }
@@ -5655,8 +6133,10 @@ function Get-AUAppUsage
             continue
         }
 
+        # Get-AUExeKey, inline.
         $Exe = ([string]$Entry.ExeName).Trim()
         if (-not $Exe) { $Exe = ([string]$Entry.ExeInfo).Trim() }
+        elseif ($null -ne $Entry.Facts -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Facts.PackageFamily) -and [string]::IsNullOrWhiteSpace([string]$Entry.Facts.RunPath)) { $Exe = ([string]$Entry.Facts.PackageFamily).Trim() + '!' + $Exe }
         $IsService = ([string]$Entry.Role -ceq 'Service' -or ($null -ne $Entry.Facts -and $Entry.Facts.IsServiceBinary -eq $true))
         # Focus counts only for interactive users, as credited use does.
         $Focus = [double]0
@@ -5665,7 +6145,7 @@ function Get-AUAppUsage
         $Names = @(Get-AUTargetAppNames $Target $Index)
         # A target that isn't installed (a rule whose app is absent, or an uninstalled retained target):
         # the exe may belong to an installed app that knows it, so it counts as unmatched (final review A2).
-        if ($Names.Count -eq 0 -and $RanSince) { & $AddUnmatched $Exe $Entry.Facts $UsedSince }
+        if ($Names.Count -eq 0 -and $RanSince) { & $AddUnmatched $Exe $Entry.Facts $UsedSince ([string]$Entry.Role) }
         foreach ($Name in $Names)
         {
             $State = $States[$Name]
@@ -5712,6 +6192,8 @@ function Get-AUAppUsage
             if ($State.Credited) { $Status = 'Used' }
             elseif ($State.Ran) { $Status = 'RanNotUsed' }
             elseif ($State.Ambiguous) { $Status = 'Ambiguous' }
+            # A component has nothing of its own to run, so it's never NotUsed and the guards never run for it (Ruling 16).
+            elseif ($null -ne $ComponentApps -and $ComponentApps.ContainsKey($Trimmed)) { $Status = 'Component' }
             elseif ($State.Exes.Count -gt 0 -or ($null -ne $KnownExes -and @($KnownExes).Count -gt 0))
             {
                 $Status = 'NotUsed'
@@ -5731,12 +6213,13 @@ function Get-AUAppUsage
                             if (-not $Hit -and $Pattern.IndexOfAny($script:AUWildcardChars) -ge 0)
                             {
                                 try { $Hit = (@($UnmatchedNames -like $Pattern).Count -gt 0) }
-                                catch { Write-CMTraceLog -Message "App Usage: known exe pattern '$Pattern' for $Trimmed isn't valid; compared exactly." -Component 'AppUsage' -Type 2 }
+                                catch { Write-AULog "known exe pattern '$Pattern' for $Trimmed isn't valid; compared exactly." -Type 2 }
                             }
                             if ($Hit) { $Status = 'Ambiguous'; break }
                         }
                     }
                     # An unmatched exe with credited use from inside the app's own install folder (final review A1).
+                    # A vendor root still counts here, so its app is never a false NotUsed (D30).
                     if ($Status -ceq 'NotUsed' -and $UnmatchedFolders.Count -gt 0 -and $null -ne $AppsByName[$Trimmed])
                     {
                         foreach ($App in $AppsByName[$Trimmed])
@@ -5746,8 +6229,20 @@ function Get-AUAppUsage
                         }
                     }
                 }
+                # Publisher guard (D53 c): an unmapped exe someone used, from the app's publisher and sharing a
+                # distinctive word with its DisplayName, may be the app under a new exe name.
+                if ($Status -ceq 'NotUsed' -and $UnmatchedWords.Count -gt 0 -and $null -ne $AppsByName[$Trimmed])
+                {
+                    foreach ($App in $AppsByName[$Trimmed])
+                    {
+                        $Words = $null
+                        if (-not $UnmatchedWords.TryGetValue((Get-AUNormalizedText ([string]$App.Publisher) -Kind Publisher), [ref]$Words)) { continue }
+                        foreach ($Word in @(Get-AUDistinctiveWords ([string]$App.DisplayName) ([string]$App.Publisher))) { if ($Words.Contains($Word)) { $Status = 'Ambiguous'; break } }
+                        if ($Status -ceq 'Ambiguous') { break }
+                    }
+                }
             }
-            else { $Status = 'NotCovered' }
+            else { $Status = 'NoExeMapped' }
         }
         $Result[$Name] = [pscustomobject][ordered]@{
             AppLastUsedDate    = ConvertTo-AUOutputDate $State.LastUsed
@@ -5755,7 +6250,7 @@ function Get-AUAppUsage
             AppLastRanDate     = ConvertTo-AUOutputDate $State.LastRan
             AppInFocusSeconds  = [long][Math]::Round($State.Focus)
             AppUsersWithUse    = $State.Users.Count
-            AppMatchedExeCount = $State.Exes.Count
+            AppMappedExeCount  = $State.Exes.Count
             AppRunsAsService   = $State.Service
         }
     }
@@ -5839,16 +6334,16 @@ function ConvertTo-AUExeUsage
 .SYNOPSIS
     Returns the per-executable output: one entry per exe build and target, users combined (D31).
 .DESCRIPTION
-    Every entry is kept: matched or unmatched, Retained, NotInstalled, and ignored (with the ignore
+    Every entry is kept: mapped or unmapped, Retained, NotInstalled, and ignored (with the ignore
     rule's ID in ClassificationRuleId, F22). Fields, in order: ExeInfo, ExeName, RunPath,
     LocationClass, FileDescription, FileProductName, FileCompanyName, FileVersion, ProductVersion
     (verified facts only; blank otherwise), FactsVerified, EvidenceCompanyName, EvidenceProductName,
     EvidenceSource (CurrentFileAtPath; present only for an unverified build with current-file
     evidence, D30), Subsystem, Role, ClassificationRuleId, ResolvedAppName, TargetPattern, Publisher
-    (the target's publisher pattern), ProductCode (or the package family), MatchSection, MatchRuleId,
+    (the target's publisher pattern), ProductCode (or the package family), MappingSection, MappingRuleId,
     InstallStatus, FirstSeen, LastUsedTime, LastRanTime, InFocusSeconds, UsersWithUse,
     RanAsSystemOnly, and last CandidateTargets (only when two or more candidates survived D47, F26).
-    Across users (F25), InstallStatus is Unmatched when there's no target, else Installed if any
+    Across users (F25), InstallStatus is Unmapped when there's no target, else Installed if any
     user's is, else Unknown if any is (or is missing), else NotInstalled. FirstSeen is the earliest,
     LastUsedTime (Get-AUDerivedUse, F5) and LastRanTime the latest, InFocusSeconds the interactive
     users' total in whole seconds, UsersWithUse the users (non-blank SIDs) with credited use, and
@@ -5888,7 +6383,7 @@ function ConvertTo-AUExeUsage
             if (-not $RuleId) { $RuleId = $null }
         }
 
-        $Status = 'Unmatched'
+        $Status = 'Unmapped'
         $Candidates = $null
         if ($Group.Matched)
         {
@@ -5915,7 +6410,10 @@ function ConvertTo-AUExeUsage
         $OtherRun = $false
         foreach ($Entry in $Group.Entries)
         {
-            $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType)
+            $EntryTarget = $Entry.Target
+            # A background-use rule counts only while the exe is mapped (Ruling 13).
+            $Background = ($null -ne $EntryTarget -and [string]$EntryTarget.MatchSection -cin $script:AUMatchedSections -and $EntryTarget.BackgroundUse -eq $true)
+            $Use = Get-AUDerivedUse $Entry ([string]$Entry.Role) ([string]$Entry.UserType) -BackgroundUse $Background
             if ($null -ne $Entry.FirstSeen -and ($null -eq $FirstSeen -or $Entry.FirstSeen -lt $FirstSeen)) { $FirstSeen = $Entry.FirstSeen }
             if ($null -ne $Use.LastUsedTime -and ($null -eq $LastUsed -or $Use.LastUsedTime -gt $LastUsed)) { $LastUsed = $Use.LastUsedTime }
             if ($null -ne $Use.LastRanTime -and ($null -eq $LastRan -or $Use.LastRanTime -gt $LastRan)) { $LastRan = $Use.LastRanTime }
@@ -5949,8 +6447,8 @@ function ConvertTo-AUExeUsage
             TargetPattern        = $(if ($Matched -and $null -ne $Target.TargetPattern) { [string]$Target.TargetPattern } else { $null })
             Publisher            = $(if ($Matched -and $null -ne $Target.TargetPublisher) { [string]$Target.TargetPublisher } else { $null })
             ProductCode          = $(if ($Matched -and $Target.ProductCode) { [string]$Target.ProductCode } elseif ($Matched -and $Target.PackageFamily) { [string]$Target.PackageFamily } else { $null })
-            MatchSection         = $(if ($Matched) { [string]$Target.MatchSection } else { 'None' })
-            MatchRuleId          = $(if ($Matched -and $Target.MatchRuleId) { [string]$Target.MatchRuleId } else { $null })
+            MappingSection       = $(if ($Matched) { [string]$Target.MatchSection } else { 'None' })
+            MappingRuleId        = $(if ($Matched -and $Target.MatchRuleId) { [string]$Target.MatchRuleId } else { $null })
             InstallStatus        = $Status
         }
         $Out['FirstSeen'] = ConvertTo-AUOutputDate $FirstSeen
@@ -5972,7 +6470,7 @@ function Get-AUUnmatchedExeCount
     Returns UnmatchedExeCount_d: how many per-executable entries have no target, leaving out ignored ones (F22).
 .DESCRIPTION
     Counts at the ConvertTo-AUExeUsage grain (exe build and target, users combined), so it equals the
-    number of Unmatched entries in that output whose representative isn't ignored.
+    number of Unmapped entries in that output whose representative isn't ignored.
 .PARAMETER Entries
     The entries, with this run's Target and Classification.
 #>
@@ -5991,6 +6489,7 @@ function Get-AUUnmatchedExeCount
     return $Count
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUChunks
 {
     <#
@@ -6039,6 +6538,7 @@ function ConvertTo-AUChunks
     }
     return , $Pieces.ToArray()
 }#endfunction
+# END APPUSAGE CORE
 
 $script:AULockName = 'Global\PowerStacksAppUsage'
 # The outbox lock: the App Inventory sends with metering on hold it, not the run lock, so a send that
@@ -6051,6 +6551,7 @@ $script:AULockAclSids = @('S-1-5-18', 'S-1-5-32-544')
 # Usage log lines name no other user (D18): no SIDs, no profile paths, and no paths under a profile.
 # They log counts and exe names; text that could hold a user's path or SID, such as an exception
 # message, goes through Get-AUSafeLogText.
+# BEGIN APPUSAGE CORE
 $script:AUSidPattern = 'S-1-\d+(-\d+){3,}'
 $script:AUProfileFolderPattern = '(?i)\\Users\\[^\\''"]+?(?=\\|''|"|:\s|$)'
 
@@ -6079,6 +6580,7 @@ function Get-AUSafeLogText
     }
     catch { return '<text withheld>' }
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUFileLeaf
 {
@@ -6190,7 +6692,7 @@ function Invoke-AUWithLock
                 if (-not (Test-AUExceptionType $_.Exception ([Threading.AbandonedMutexException]))) { throw }
                 $Outcome.Acquired = $true
                 $Outcome.Abandoned = $true
-                Write-CMTraceLog -Message "App Usage: an earlier run ended without releasing lock $Name; this run took it over." -Component 'AppUsage' -Type 2
+                Write-AULog "an earlier run ended without releasing lock $Name; this run took it over." -Type 2
             }
         }
         catch
@@ -6198,24 +6700,24 @@ function Invoke-AUWithLock
             $Outcome.Acquired = $false
             if (Test-AUExceptionType $_.Exception ([UnauthorizedAccessException])) { $Reason = 'access was denied' }
             else { $Reason = 'it could not be opened or waited on' }
-            Write-CMTraceLog -Message "App Usage: skipped this run because $Reason on lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "skipped this run because $Reason on lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
             return $Outcome
         }
         if (-not $Outcome.Acquired)
         {
-            Write-CMTraceLog -Message "App Usage: skipped this run because another run held lock $Name for $TimeoutSeconds seconds." -Component 'AppUsage' -Type 2
+            Write-AULog "skipped this run because another run held lock $Name for $TimeoutSeconds seconds." -Type 2
             return $Outcome
         }
         try { $Outcome.Result = & $Body }
         catch
         {
             $Outcome.Error = $_.Exception.Message
-            Write-CMTraceLog -Message "App Usage: the work under lock $Name failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the work under lock $Name failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
         finally
         {
             try { $Mutex.ReleaseMutex() }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't release lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't release lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
         return $Outcome
     }
@@ -6224,7 +6726,7 @@ function Invoke-AUWithLock
         if ($null -ne $Mutex)
         {
             try { $Mutex.Dispose() }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't close lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't close lock ${Name}: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
     }
 }#endfunction
@@ -6473,7 +6975,7 @@ function Remove-AUShadowCopy
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't remove shadow copy $ShadowId`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't remove shadow copy $ShadowId`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -6573,7 +7075,7 @@ function Clear-AUStaleRuns
     {
         if (Test-AUReparsePoint -Path $Root)
         {
-            Write-CMTraceLog -Message "App Usage: $Root became a link, so no stale runs were checked." -Component 'AppUsage' -Type 3
+            Write-AULog "$Root became a link, so no stale runs were checked." -Type 3
             return
         }
         $Cutoff = [datetime]::UtcNow.AddHours(-$MaxAgeHours)
@@ -6584,7 +7086,7 @@ function Clear-AUStaleRuns
                 if ([string]::Equals($Folder.Name, $Except, [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not (Test-AUTrustedFolder -Path $Folder.FullName))
                 {
-                    Write-CMTraceLog -Message "App Usage: left $($Folder.FullName) alone, because it isn't a protected run folder." -Component 'AppUsage' -Type 2
+                    Write-AULog "left $($Folder.FullName) alone, because it isn't a protected run folder." -Type 2
                     continue
                 }
                 $CreatedUtc = $Folder.CreationTimeUtc
@@ -6595,26 +7097,26 @@ function Clear-AUStaleRuns
                     $Origin = Get-AUShadowOrigin -ShadowId $ShadowId -SinceUtc $CreatedUtc
                     if ($Origin -eq 'Unknown')
                     {
-                        Write-CMTraceLog -Message "App Usage: couldn't check shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Component 'AppUsage' -Type 2
+                        Write-AULog "couldn't check shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Type 2
                         continue
                     }
                     if ($Origin -eq 'Run')
                     {
                         if ((Remove-AUShadowCopy -ShadowId $ShadowId) -ne $true)
                         {
-                            Write-CMTraceLog -Message "App Usage: couldn't remove shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Component 'AppUsage' -Type 2
+                            Write-AULog "couldn't remove shadow copy $ShadowId, so the stale run folder $($Folder.FullName) and its marker stay for the next run." -Type 2
                             continue
                         }
                     }
-                    else { Write-CMTraceLog -Message "App Usage: left shadow copy $ShadowId alone; it isn't one that $($Folder.FullName) made." -Component 'AppUsage' -Type 2 }
+                    else { Write-AULog "left shadow copy $ShadowId alone; it isn't one that $($Folder.FullName) made." -Type 2 }
                 }
                 Remove-AUFolderTree -Path $Folder.FullName
-                Write-CMTraceLog -Message "App Usage: removed the stale run folder $($Folder.FullName), created $($CreatedUtc.ToString('o'))." -Component 'AppUsage' -Type 2
+                Write-AULog "removed the stale run folder $($Folder.FullName), created $($CreatedUtc.ToString('o'))." -Type 2
             }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the stale run folder $($Folder.FullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+            catch { Write-AULog "couldn't remove the stale run folder $($Folder.FullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't check $Root for stale run folders: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't check $Root for stale run folders: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
 }#endfunction
 
 function New-AUWorkDir
@@ -6735,9 +7237,9 @@ function Mount-AUShadow
     {
         $Result = Invoke-AUProcess -FilePath $script:AUCmdPath -Arguments "/d /c mklink /d `"$LinkPath`" `"$ShadowRoot\`"" -WorkingDirectory ([IO.Path]::GetDirectoryName($LinkPath)) -TimeoutSeconds $script:AUToolTimeoutSeconds
         if ($Result.ExitCode -eq 0 -and [IO.Directory]::Exists($LinkPath)) { return $true }
-        Write-CMTraceLog -Message "App Usage: couldn't link $LinkPath to the shadow copy (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(([string]$Result.Output).Trim())" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't link $LinkPath to the shadow copy (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(([string]$Result.Output).Trim())" -Type 3
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't link $LinkPath to the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't link $LinkPath to the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $false
 }#endfunction
 
@@ -6775,7 +7277,7 @@ function Copy-AUShadowFile
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list $(Get-AUSafeLogText $Source) in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't list $(Get-AUSafeLogText $Source) in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $false
     }
     $AllCopied = ($Pairs.Count -gt 0)
@@ -6785,7 +7287,7 @@ function Copy-AUShadowFile
         catch
         {
             $AllCopied = $false
-            Write-CMTraceLog -Message "App Usage: couldn't copy $(Get-AUSafeLogText $Pair[0]) from the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "couldn't copy $(Get-AUSafeLogText $Pair[0]) from the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         }
     }
     return $AllCopied
@@ -6827,9 +7329,9 @@ function Get-AUMachineDomainSid
             $Sid = [string]$Account.SID
             if ($Sid -match '^S-1-5-21-\d+-\d+-\d+-\d+$') { return (New-Object Security.Principal.SecurityIdentifier $Sid).AccountDomainSid.Value }
         }
-        Write-CMTraceLog -Message 'App Usage: no local account SID found, so the machine domain SID is blank.' -Component 'AppUsage' -Type 2
+        Write-AULog 'no local account SID found, so the machine domain SID is blank.' -Type 2
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the machine domain SID: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't read the machine domain SID: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     return ''
 }#endfunction
 
@@ -6858,7 +7360,7 @@ function Get-AUProfileList
             [pscustomobject]@{ Sid = $Sid; ProfilePath = [Environment]::ExpandEnvironmentVariables($ProfilePath) }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read ProfileList: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't read ProfileList: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     finally { if ($null -ne $Key) { $Key.Close() } }
 }#endfunction
 
@@ -6940,7 +7442,7 @@ function Get-AUCopyBytes
             foreach ($File in [IO.Directory]::GetFiles($SruFolder)) { $Total += (New-Object IO.FileInfo $File).Length }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't size the SRUM folder in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't size the SRUM folder in the shadow copy: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     foreach ($Folder in @($HiveFolders))
     {
         if (-not $Folder) { continue }
@@ -7031,7 +7533,7 @@ function Remove-AUUnrecordedShadow
     try { $Now = @(Get-AUShadowList) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the shadow copies after the request failed, so one it may have made can't be found: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't list the shadow copies after the request failed, so one it may have made can't be found: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $null
     }
     $New = @($Now | Where-Object { $null -ne $_ -and $KnownIds -notcontains $_.ID -and $null -ne $_.InstallDateUtc -and $_.InstallDateUtc -ge $SinceUtc })
@@ -7042,7 +7544,7 @@ function Remove-AUUnrecordedShadow
     foreach ($Shadow in $New)
     {
         try { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Shadow.ID }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         if (Remove-AUShadowCopy -ShadowId $Shadow.ID) { $Removed++ }
         elseif ($null -eq $Kept) { $Kept = $Shadow.ID }
     }
@@ -7051,8 +7553,8 @@ function Remove-AUUnrecordedShadow
         if ($null -ne $Kept) { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Kept }
         elseif ([IO.File]::Exists($Marker)) { [IO.File]::Delete($Marker) }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't update the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
-    Write-CMTraceLog -Message "App Usage: the shadow copy request failed; removed $Removed of $($New.Count) new shadow copies it made." -Component 'AppUsage' -Type 2
+    catch { Write-AULog "couldn't update the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
+    Write-AULog "the shadow copy request failed; removed $Removed of $($New.Count) new shadow copies it made." -Type 2
     return $Kept
 }#endfunction
 
@@ -7129,7 +7631,7 @@ function New-AUSnapshot
             $Snapshot.ShadowId = [string]$Created.ShadowID
             # A run killed from here on leaves this marker, so a later run deletes the shadow copy.
             try { Write-AUShadowMarker -Folder $WorkDir -ShadowId $Snapshot.ShadowId }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't write the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
             $Shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Filter "ID='$($Snapshot.ShadowId)'" -OperationTimeoutSec $script:AUCimTimeoutSeconds -ErrorAction Stop
             if (-not $Shadow -or -not $Shadow.DeviceObject) { throw "shadow copy $($Snapshot.ShadowId) has no device path." }
             $Snapshot.ShadowRoot = ([string]$Shadow.DeviceObject).TrimEnd('\')
@@ -7137,7 +7639,7 @@ function New-AUSnapshot
         catch
         {
             $Snapshot.Status = 'ShadowCopyFailed'
-            Write-CMTraceLog -Message "App Usage: couldn't take a shadow copy of $($env:SystemDrive): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't take a shadow copy of $($env:SystemDrive): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             return $Snapshot
         }
 
@@ -7169,7 +7671,7 @@ function New-AUSnapshot
                 $Snapshot.Status = 'LowDiskSpace'
                 $FreeText = 'an unknown amount of'
                 if ($null -ne $Free) { $FreeText = "$([Math]::Round([long]$Free / 1MB)) MB" }
-                Write-CMTraceLog -Message "App Usage: skipped this run, because the work folder's drive has $FreeText free space, and the copies ($([Math]::Round($Needed / 1MB)) MB) need $([Math]::Round($Floor / 1MB)) MB free." -Component 'AppUsage' -Type 3
+                Write-AULog "skipped this run, because the work folder's drive has $FreeText free space, and the copies ($([Math]::Round($Needed / 1MB)) MB) need $([Math]::Round($Floor / 1MB)) MB free." -Type 3
                 return $Snapshot
             }
 
@@ -7179,7 +7681,7 @@ function New-AUSnapshot
             else
             {
                 $Snapshot.Status = 'SrumReadFailed:CopyFailed'
-                Write-CMTraceLog -Message 'App Usage: SRUDB.dat did not copy from the shadow copy.' -Component 'AppUsage' -Type 3
+                Write-AULog 'SRUDB.dat did not copy from the shadow copy.' -Type 3
             }
 
             $OffDrive = 0
@@ -7203,22 +7705,22 @@ function New-AUSnapshot
                     $Snapshot.HiveCopies[$UserProfile.Sid] = $Hive
                 }
             }
-            if ($OffDrive -gt 0) { Write-CMTraceLog -Message "App Usage: $OffDrive signed-out profiles aren't on $($env:SystemDrive), so their hives can't be copied." -Component 'AppUsage' -Type 2 }
+            if ($OffDrive -gt 0) { Write-AULog "$OffDrive signed-out profiles aren't on $($env:SystemDrive), so their hives can't be copied." -Type 2 }
         }
         finally
         {
             # The link only, never its target. Remove-AUSnapshot removes it too if this fails.
             try { if ([IO.Directory]::Exists($Mount)) { [IO.Directory]::Delete($Mount) } }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the shadow link in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't remove the shadow link in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         $CopiedCount = @($Snapshot.HiveCopies.Values | Where-Object { $_ }).Count
-        Write-CMTraceLog -Message "App Usage: shadow copy $($Snapshot.ShadowId) taken; SRUM copy $($Snapshot.Status); $CopiedCount of $($SignedOut.Count) signed-out hives copied." -Component 'AppUsage'
+        Write-AULog "shadow copy $($Snapshot.ShadowId) taken; SRUM copy $($Snapshot.Status); $CopiedCount of $($SignedOut.Count) signed-out hives copied."
     }
     catch
     {
         if ($null -eq $Snapshot.ShadowRoot) { $Snapshot.Status = 'ShadowCopyFailed' }
         elseif ($null -eq $Snapshot.SrumDbPath) { $Snapshot.Status = 'SrumReadFailed:CopyFailed' }
-        Write-CMTraceLog -Message "App Usage: the snapshot failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the snapshot failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally
     {
@@ -7228,7 +7730,7 @@ function New-AUSnapshot
         {
             $Snapshot.ShadowId = $null
             try { [IO.File]::Delete([IO.Path]::Combine($WorkDir, $script:AUShadowMarker)) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't remove the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't remove the shadow marker in $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
     }
     return $Snapshot
@@ -7259,7 +7761,7 @@ function Remove-AUSnapshot
 
     if ($null -eq $Snapshot) { return }
     try { $ShadowId = [string]$Snapshot.ShadowId; $WorkDir = [string]$Snapshot.WorkDir }
-    catch { Write-CMTraceLog -Message "App Usage: the snapshot to remove isn't readable: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3; return }
+    catch { Write-AULog "the snapshot to remove isn't readable: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3; return }
     try
     {
         [GC]::Collect()
@@ -7286,10 +7788,10 @@ function Remove-AUSnapshot
         }
         if (-not $Inside -or $IsLink)
         {
-            Write-CMTraceLog -Message "App Usage: left $WorkDir alone, because it isn't a run folder directly inside $Root (or it's a link)." -Component 'AppUsage' -Type 3
+            Write-AULog "left $WorkDir alone, because it isn't a run folder directly inside $Root (or it's a link)." -Type 3
             return
         }
-        if (-not $Released) { Write-CMTraceLog -Message "App Usage: kept $WorkDir and its marker, so a later run removes shadow copy $ShadowId." -Component 'AppUsage' -Type 2 }
+        if (-not $Released) { Write-AULog "kept $WorkDir and its marker, so a later run removes shadow copy $ShadowId." -Type 2 }
         for ($Attempt = 1; $Attempt -le 3; $Attempt++)
         {
             try
@@ -7310,7 +7812,7 @@ function Remove-AUSnapshot
             }
             catch
             {
-                if ($Attempt -eq 3) { Write-CMTraceLog -Message "App Usage: couldn't remove the work folder $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+                if ($Attempt -eq 3) { Write-AULog "couldn't remove the work folder $WorkDir`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
                 else { Start-Sleep -Milliseconds 500 }
             }
         }
@@ -7333,7 +7835,7 @@ function Initialize-AUEsent
 
     if (-not [IO.File]::Exists($Path))
     {
-        Write-CMTraceLog -Message "App Usage: ManagedEsent isn't at $Path." -Component 'AppUsage' -Type 3
+        Write-AULog "ManagedEsent isn't at $Path." -Type 3
         return $false
     }
     try
@@ -7343,7 +7845,7 @@ function Initialize-AUEsent
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't load ManagedEsent from $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't load ManagedEsent from $Path`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -7370,78 +7872,6 @@ function Get-AUEseHeader
     return $Header
 }#endfunction
 
-function Add-AUIdMapEntry
-{
-    <#
-.SYNOPSIS
-    Adds one SruDbIdMapTable row to the id map: Apps, Sids, and KnownIds.
-.DESCRIPTION
-    IdType 3 is a binary user SID; 0 to 2 are UTF-16 app identifiers. An entry with an empty blob is
-    still known: the kernel's System and IsrDpc rows use one for "no user". A SID blob that doesn't
-    parse is removed from KnownIds and counted in BadSids, so its rows count as unresolved and the
-    read as incomplete (Task 15 then archives nothing).
-.PARAMETER IdMap
-    A hashtable with Apps, Sids, and KnownIds (hashtables keyed by IdIndex) and BadSids (a count).
-.PARAMETER IdType
-    The row's IdType.
-.PARAMETER IdIndex
-    The row's IdIndex; a null one is skipped.
-.PARAMETER Blob
-    The row's IdBlob.
-#>
-    param (
-        [hashtable]$IdMap,
-        $IdType,
-        $IdIndex,
-        [byte[]]$Blob
-    )
-
-    if ($null -eq $IdIndex) { return }
-    $Index = [int]$IdIndex
-    $IdMap.KnownIds[$Index] = $true
-    if ($null -eq $Blob -or $Blob.Length -eq 0) { return }
-    if ($IdType -eq 3)
-    {
-        try { $IdMap.Sids[$Index] = (New-Object Security.Principal.SecurityIdentifier($Blob, 0)).Value }
-        catch
-        {
-            $IdMap.KnownIds.Remove($Index)
-            $IdMap.BadSids++
-        }
-        return
-    }
-    $Text = [Text.Encoding]::Unicode.GetString($Blob).TrimEnd([char]0)
-    if ($Text) { $IdMap.Apps[$Index] = $Text }
-}#endfunction
-
-function Test-AUTimelineRowResolved
-{
-    <#
-.SYNOPSIS
-    Returns true when a timeline row has an AutoIncId and its AppId and UserId are known in the id map.
-.DESCRIPTION
-    A row that fails this can't be keyed reliably in the ledger, so the read counts as incomplete
-    and Task 15 merges with -NoArchive.
-.PARAMETER AppId
-    The row's AppId.
-.PARAMETER UserId
-    The row's UserId.
-.PARAMETER AutoIncId
-    The row's AutoIncId.
-.PARAMETER KnownIds
-    The id map's KnownIds.
-#>
-    param (
-        $AppId,
-        $UserId,
-        $AutoIncId,
-        [hashtable]$KnownIds
-    )
-
-    if ($null -eq $AutoIncId -or $null -eq $AppId -or $null -eq $UserId) { return $false }
-    return ($KnownIds.ContainsKey([int]$AppId) -and $KnownIds.ContainsKey([int]$UserId))
-}#endfunction
-
 function Read-AUSrumTables
 {
     <#
@@ -7452,15 +7882,23 @@ function Read-AUSrumTables
     temp paths in the copy's folder, so ESE writes nothing in the working directory (F28). Returns
     Timeline, Resource, Complete, and Failure ($null, or the reason the read stopped: OpenFailed,
     IdMapFailed, NoTimeline, or TimelineFailed).
+    The id map (SruDbIdMapTable) gives each id its value: IdType 3 is a binary user SID, and 0 to 2
+    are UTF-16 app identifiers. An id with an empty value is still known: the kernel's System and
+    IsrDpc rows use one for "no user". A user id whose SID doesn't parse isn't known, and is counted
+    in the log.
     Timeline holds every row, unfiltered by time, because the ledger archives a missing key only by
-    its AutoIncId (Task 9). A row whose AppId or UserId is null or isn't in the id map is still
-    returned, with a $null ExeInfo or UserSid, and makes Complete false, as does a row with no
-    AutoIncId or a user id whose SID doesn't parse (Test-AUTimelineRowResolved, Add-AUIdMapEntry).
-    An id map entry with an empty value (the kernel's System and IsrDpc rows have no user) is known,
-    so its $null UserSid doesn't. EndTimeUtc is the EndTime FILETIME, or the row's TimeStamp when EndTime is unset. Focus
-    and input are seconds, with null read as 0.
-    Resource holds one row per user and kernel path (identifiers containing a backslash), with the
-    newest TimeStamp. A resource read failure is logged and leaves Resource empty; usage still counts.
+    its AutoIncId (Task 9). A row with no AutoIncId, or whose AppId or UserId is null or isn't a
+    known id, can't be keyed reliably in the ledger: it's still returned, with a $null ExeInfo or
+    UserSid, and makes Complete false, so Task 15 merges with -NoArchive. A known id with an empty
+    value gives a $null UserSid without that. EndTimeUtc is the EndTime FILETIME (Utc kind), or the
+    row's TimeStamp when EndTime is unset (0), negative, or past the last date a DateTime holds.
+    Focus and input are seconds, with null read as 0.
+    Resource holds one row per user and kernel path (identifiers containing a backslash): UserSid,
+    ExeName, and KernelPath. A resource read failure is logged and leaves Resource empty; usage
+    still counts.
+    The three loops call none of this script's functions for a row, apart from the rare TimeStamp
+    fallback: the tables hold hundreds of thousands of rows, and one function call costs more than
+    everything else done for a row.
 .PARAMETER DbPath
     The clean database copy.
 #>
@@ -7503,28 +7941,47 @@ function Read-AUSrumTables
         $Tables = @($Api::GetTableNames($Session, $DbId))
 
         $Stage = 'IdMapFailed'
-        $IdMap = @{ Apps = @{}; Sids = @{}; KnownIds = @{}; BadSids = 0 }
-        $Apps = $IdMap.Apps
-        $Sids = $IdMap.Sids
-        $KnownIds = $IdMap.KnownIds
+        $Apps = @{}
+        $Sids = @{}
+        $KnownIds = @{}
+        $BadSids = 0
         $Table = New-Object Microsoft.Isam.Esent.Interop.Table($Session, $DbId, 'SruDbIdMapTable', [Microsoft.Isam.Esent.Interop.OpenTableGrbit]::ReadOnly)
         try
         {
             $Columns = @{}
             foreach ($Column in $Api::GetTableColumns($Session, $Table.JetTableid)) { $Columns[$Column.Name] = $Column.Columnid }
-            if ($Api::TryMoveFirst($Session, $Table.JetTableid))
+            $Tid = $Table.JetTableid
+            $TypeColumn = $Columns['IdType']
+            $IndexColumn = $Columns['IdIndex']
+            $BlobColumn = $Columns['IdBlob']
+            if ($Api::TryMoveFirst($Session, $Tid))
             {
                 do
                 {
-                    $IdType = $Api::RetrieveColumnAsByte($Session, $Table.JetTableid, $Columns['IdType'])
-                    $IdIndex = $Api::RetrieveColumnAsInt32($Session, $Table.JetTableid, $Columns['IdIndex'])
-                    $Blob = $Api::RetrieveColumn($Session, $Table.JetTableid, $Columns['IdBlob'])
-                    Add-AUIdMapEntry -IdMap $IdMap -IdType $IdType -IdIndex $IdIndex -Blob $Blob
-                } while ($Api::TryMoveNext($Session, $Table.JetTableid))
+                    $IdType = $Api::RetrieveColumnAsByte($Session, $Tid, $TypeColumn)
+                    $IdIndex = $Api::RetrieveColumnAsInt32($Session, $Tid, $IndexColumn)
+                    $Blob = $Api::RetrieveColumn($Session, $Tid, $BlobColumn)
+                    if ($null -eq $IdIndex) { continue }
+                    $Index = [int]$IdIndex
+                    $KnownIds[$Index] = $true
+                    if ($null -eq $Blob -or $Blob.Length -eq 0) { continue }
+                    if ($IdType -eq 3)
+                    {
+                        try { $Sids[$Index] = (New-Object Security.Principal.SecurityIdentifier($Blob, 0)).Value }
+                        catch
+                        {
+                            $KnownIds.Remove($Index)
+                            $BadSids++
+                        }
+                        continue
+                    }
+                    $Text = [Text.Encoding]::Unicode.GetString($Blob).TrimEnd([char]0)
+                    if ($Text) { $Apps[$Index] = $Text }
+                } while ($Api::TryMoveNext($Session, $Tid))
             }
         }
         finally { $Table.Dispose() }
-        if ($IdMap.BadSids -gt 0) { Write-CMTraceLog -Message "App Usage: $($IdMap.BadSids) SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Component 'AppUsage' -Type 2 }
+        if ($BadSids -gt 0) { Write-AULog "$BadSids SRUM user ids hold a SID that doesn't parse, so their rows count as unresolved." -Type 2 }
 
         $Stage = 'NoTimeline'
         if ($Tables -notcontains $script:AUTimelineTable) { throw "table $($script:AUTimelineTable) isn't in the database." }
@@ -7541,23 +7998,33 @@ function Read-AUSrumTables
                 if (-not $Columns.ContainsKey($Required)) { throw "column $Required isn't in the timeline table." }
             }
             $Tid = $Table.JetTableid
+            $AppColumn = $Columns['AppId']
+            $UserColumn = $Columns['UserId']
+            $FocusColumn = $Columns[$script:AUFocusColumn]
+            $InputColumn = $Columns[$script:AUInputColumn]
+            $EndColumn = $Columns['EndTime']
+            $AutoIncColumn = $Columns['AutoIncId']
             if ($Api::TryMoveFirst($Session, $Tid))
             {
                 do
                 {
-                    $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AppId'])
-                    $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['UserId'])
-                    $Focus = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns[$script:AUFocusColumn])
-                    $InputSeconds = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns[$script:AUInputColumn])
-                    $EndTime = $Api::RetrieveColumnAsInt64($Session, $Tid, $Columns['EndTime'])
-                    $AutoIncId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AutoIncId'])
+                    $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AppColumn)
+                    $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $UserColumn)
+                    $Focus = $Api::RetrieveColumnAsInt32($Session, $Tid, $FocusColumn)
+                    $InputSeconds = $Api::RetrieveColumnAsInt32($Session, $Tid, $InputColumn)
+                    $EndTime = $Api::RetrieveColumnAsInt64($Session, $Tid, $EndColumn)
+                    $AutoIncId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AutoIncColumn)
                     $ExeInfo = $null
                     if ($null -ne $AppId) { $ExeInfo = $Apps[[int]$AppId] }
                     $UserSid = $null
                     if ($null -ne $UserId) { $UserSid = $Sids[[int]$UserId] }
-                    if (-not (Test-AUTimelineRowResolved -AppId $AppId -UserId $UserId -AutoIncId $AutoIncId -KnownIds $KnownIds)) { $Unresolved++ }
+                    if ($null -eq $AutoIncId -or $null -eq $AppId -or $null -eq $UserId -or -not $KnownIds.ContainsKey([int]$AppId) -or -not $KnownIds.ContainsKey([int]$UserId)) { $Unresolved++ }
                     $EndTimeUtc = $null
-                    if ($null -ne $EndTime) { $EndTimeUtc = ConvertFrom-AUFileTime -FileTime $EndTime }
+                    if ($null -ne $EndTime -and $EndTime -gt 0)
+                    {
+                        try { $EndTimeUtc = [datetime]::FromFileTimeUtc($EndTime) }
+                        catch { $EndTimeUtc = $null }
+                    }
                     if ($null -eq $EndTimeUtc)
                     {
                         $Stamp = $Api::RetrieveColumnAsDouble($Session, $Tid, $Columns['TimeStamp'])
@@ -7579,58 +8046,57 @@ function Read-AUSrumTables
         finally { $Table.Dispose() }
         $Result.Timeline = $Timeline.ToArray()
         $Result.Complete = ($Unresolved -eq 0)
-        if ($Unresolved -gt 0) { Write-CMTraceLog -Message "App Usage: $Unresolved SRUM timeline rows have no AutoIncId, or an AppId or UserId that isn't resolved in the id map, so this read counts as incomplete." -Component 'AppUsage' -Type 2 }
+        if ($Unresolved -gt 0) { Write-AULog "$Unresolved SRUM timeline rows have no AutoIncId, or an AppId or UserId that isn't resolved in the id map, so this read counts as incomplete." -Type 2 }
 
         $Stage = $null
         try
         {
             if ($Tables -notcontains $script:AUResourceTable) { throw "table $($script:AUResourceTable) isn't in the database." }
-            $Newest = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+            $Paths = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+            # The table repeats a few thousand (AppId, UserId) pairs, so only the first row of each pair is looked up.
+            $Pairs = New-Object 'System.Collections.Generic.HashSet[string]'
             $Table = New-Object Microsoft.Isam.Esent.Interop.Table($Session, $DbId, $script:AUResourceTable, [Microsoft.Isam.Esent.Interop.OpenTableGrbit]::ReadOnly)
             try
             {
                 $Columns = @{}
                 foreach ($Column in $Api::GetTableColumns($Session, $Table.JetTableid)) { $Columns[$Column.Name] = $Column.Columnid }
                 $Tid = $Table.JetTableid
+                $AppColumn = $Columns['AppId']
+                $UserColumn = $Columns['UserId']
                 if ($Api::TryMoveFirst($Session, $Tid))
                 {
                     do
                     {
-                        $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['AppId'])
+                        $AppId = $Api::RetrieveColumnAsInt32($Session, $Tid, $AppColumn)
                         if ($null -eq $AppId) { continue }
+                        $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $UserColumn)
+                        if (-not $Pairs.Add("$AppId|$UserId")) { continue }
                         $KernelPath = $Apps[[int]$AppId]
                         if (-not $KernelPath -or $KernelPath.IndexOf('\') -lt 0) { continue }
-                        $UserId = $Api::RetrieveColumnAsInt32($Session, $Tid, $Columns['UserId'])
                         $UserSid = $null
                         if ($null -ne $UserId) { $UserSid = $Sids[[int]$UserId] }
-                        $Stamp = $Api::RetrieveColumnAsDouble($Session, $Tid, $Columns['TimeStamp'])
-                        $TimeStampUtc = $null
-                        if ($null -ne $Stamp) { $TimeStampUtc = ConvertFrom-AUOleDate -OleDate $Stamp }
                         $Key = "$UserSid|$KernelPath"
-                        $Known = $Newest[$Key]
-                        if ($null -eq $Known)
+                        if (-not $Paths.ContainsKey($Key))
                         {
-                            $Newest[$Key] = [pscustomobject]@{
-                                UserSid      = $UserSid
-                                ExeName      = $KernelPath.Split('\')[-1].ToLowerInvariant()
-                                KernelPath   = $KernelPath
-                                TimeStampUtc = $TimeStampUtc
+                            $Paths[$Key] = [pscustomobject]@{
+                                UserSid    = $UserSid
+                                ExeName    = $KernelPath.Split('\')[-1].ToLowerInvariant()
+                                KernelPath = $KernelPath
                             }
                         }
-                        elseif ($null -ne $TimeStampUtc -and ($null -eq $Known.TimeStampUtc -or $TimeStampUtc -gt $Known.TimeStampUtc)) { $Known.TimeStampUtc = $TimeStampUtc }
                     } while ($Api::TryMoveNext($Session, $Tid))
                 }
             }
             finally { $Table.Dispose() }
-            $Result.Resource = @($Newest.Values)
+            $Result.Resource = @($Paths.Values)
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't read the SRUM resource table, so no run paths this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+        catch { Write-AULog "couldn't read the SRUM resource table, so no run paths this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     }
     catch
     {
         $Result.Failure = $Stage
         $Result.Complete = $false
-        Write-CMTraceLog -Message "App Usage: the SRUM read stopped ($Stage): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the SRUM read stopped ($Stage): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally
     {
@@ -7639,26 +8105,26 @@ function Read-AUSrumTables
         if ($Opened)
         {
             try { [void]$Api::JetCloseDatabase($Session, $DbId, [Microsoft.Isam.Esent.Interop.CloseDatabaseGrbit]::None) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't close the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't close the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Attached)
         {
             try { [void]$Api::JetDetachDatabase($Session, $DbPath) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't detach the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't detach the SRUM database: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($InSession)
         {
             try { [void]$Api::JetEndSession($Session, [Microsoft.Isam.Esent.Interop.EndSessionGrbit]::None) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't end the ESE session: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't end the ESE session: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Created)
         {
             try { [void]$Api::JetTerm($Instance) }
             catch
             {
-                Write-CMTraceLog -Message "App Usage: couldn't stop the ESE instance, so stopping it abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+                Write-AULog "couldn't stop the ESE instance, so stopping it abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
                 try { [void]$Api::JetTerm2($Instance, [Microsoft.Isam.Esent.Interop.TermGrbit]::Abrupt) }
-                catch { Write-CMTraceLog -Message "App Usage: couldn't stop the ESE instance abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+                catch { Write-AULog "couldn't stop the ESE instance abruptly: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
             }
         }
     }
@@ -7674,7 +8140,7 @@ function Read-AUSrum
     Epoch is the database signature from esentutl /mh (the ledger's record-key epoch), read before
     any repair. Timeline is every AppTimelineProvider row, unfiltered by time: UserSid, ExeInfo,
     AutoIncId, EndTimeUtc (Utc or $null), FocusSeconds, and InputSeconds. Resource is UserSid,
-    ExeName, KernelPath, and TimeStampUtc (see Read-AUSrumTables).
+    ExeName, and KernelPath (see Read-AUSrumTables).
     A copy not in a clean shutdown state is recovered with esentutl /r (its copied logs), then, if
     still not clean, repaired with esentutl /p; both run on the copy only, with their log, system,
     and temp paths and their working directory in the copy's folder (F28). The live SRUDB.dat is
@@ -7710,18 +8176,18 @@ function Read-AUSrum
         $Read.Epoch = $Header.Signature
         if ($Header.State -ne 'Clean Shutdown')
         {
-            Write-CMTraceLog -Message "App Usage: the SRUM copy is '$($Header.State)'; recovering it with its copied logs." -Component 'AppUsage'
+            Write-AULog "the SRUM copy is '$($Header.State)'; recovering it with its copied logs."
             $Recovery = Invoke-AUProcess -FilePath $script:AUEsentutlPath -Arguments "/r SRU /l `"$Folder`" /s `"$Folder`" /d `"$Folder`" /o" -WorkingDirectory $Folder -TimeoutSeconds $script:AURepairTimeoutSeconds
             $Header = Get-AUEseHeader -DbPath $DbPath
             if ($Header.State -ne 'Clean Shutdown')
             {
-                Write-CMTraceLog -Message "App Usage: recovery left the SRUM copy '$($Header.State)' (exit $($Recovery.ExitCode)); repairing the copy." -Component 'AppUsage' -Type 2
+                Write-AULog "recovery left the SRUM copy '$($Header.State)' (exit $($Recovery.ExitCode)); repairing the copy." -Type 2
                 $Read.Repaired = $true
                 $Repair = Invoke-AUProcess -FilePath $script:AUEsentutlPath -Arguments "/p `"$DbPath`" /o /t `"$Folder\repair.edb`"" -WorkingDirectory $Folder -TimeoutSeconds $script:AURepairTimeoutSeconds
                 $Header = Get-AUEseHeader -DbPath $DbPath
                 if ($Header.State -ne 'Clean Shutdown') { $Reason = 'RepairFailed'; throw "repair left the copy '$($Header.State)' (exit $($Repair.ExitCode), timed out $($Repair.TimedOut))." }
             }
-            if ($Header.Signature -and $Header.Signature -ne $Read.Epoch) { Write-CMTraceLog -Message "App Usage: the SRUM signature changed during recovery; keeping the original, $($Read.Epoch)." -Component 'AppUsage' -Type 2 }
+            if ($Header.Signature -and $Header.Signature -ne $Read.Epoch) { Write-AULog "the SRUM signature changed during recovery; keeping the original, $($Read.Epoch)." -Type 2 }
         }
 
         $Tables = Read-AUSrumTables -DbPath $DbPath
@@ -7729,7 +8195,7 @@ function Read-AUSrum
         $Read.Timeline = @($Tables.Timeline)
         $Read.Resource = @($Tables.Resource)
         $Read.Complete = [bool]$Tables.Complete
-        Write-CMTraceLog -Message "App Usage: read $($Read.Timeline.Count) SRUM timeline rows and $($Read.Resource.Count) run paths (epoch $($Read.Epoch); repaired $($Read.Repaired); complete $($Read.Complete))." -Component 'AppUsage'
+        Write-AULog "read $($Read.Timeline.Count) SRUM timeline rows and $($Read.Resource.Count) run paths (epoch $($Read.Epoch); repaired $($Read.Repaired); complete $($Read.Complete))."
     }
     catch
     {
@@ -7737,7 +8203,7 @@ function Read-AUSrum
         $Read.Timeline = @()
         $Read.Resource = @()
         $Read.Complete = $false
-        Write-CMTraceLog -Message "App Usage: SRUM read failed ($Reason): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "SRUM read failed ($Reason): $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     return $Read
 }#endfunction
@@ -7775,7 +8241,7 @@ function Get-AUFixedDrives
             if ($Ready) { $Roots.Add($Drive.Name.Substring(0, 2).ToUpperInvariant()) }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the fixed drives: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't list the fixed drives: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     # Unrolled, so a pipeline gets one root at a time.
     return $Roots.ToArray()
 }#endfunction
@@ -8006,7 +8472,7 @@ function Get-AUProtectedRoots
             }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't find the system folders; every file gets the owner check: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't find the system folders; every file gets the owner check: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     return [pscustomobject]@{ Allowed = $Allowed.ToArray(); Excluded = $Excluded.ToArray() }
 }#endfunction
 
@@ -8155,10 +8621,13 @@ function Get-AUFileReadScript
 {
     <#
 .SYNOPSIS
-    Returns the script Read-AUFile runs in its runspace: the file-read functions and constants, then Read-AUFileFacts on $args.
+    Returns the script that defines the file-read functions and constants in Read-AUFile's runspace.
 .DESCRIPTION
     Built from this region's own function definitions, so the runspace runs the same code the tests
-    call directly. A separate function so tests can substitute a slow read.
+    call directly. Read-AUFile runs it once in each runspace, ahead of that runspace's first read,
+    and calls Read-AUFileFacts there for every read: parsing and defining the functions again for
+    every file cost many times what the read itself does. A separate function so tests can
+    substitute a slow read.
 #>
     $Builder = New-Object Text.StringBuilder
     [void]$Builder.AppendLine("`$script:AUFileShare = [IO.FileShare]$([int]$script:AUFileShare)")
@@ -8169,7 +8638,6 @@ function Get-AUFileReadScript
         $Body = (Get-Command -Name $Name -CommandType Function).ScriptBlock.ToString()
         [void]$Builder.AppendLine("function $Name {").AppendLine($Body).AppendLine('}')
     }
-    [void]$Builder.AppendLine('Read-AUFileFacts -Path $args[0] -WithVersion:$args[1] -WithOwner:$args[2]')
     return $Builder.ToString()
 }#endfunction
 
@@ -8184,7 +8652,10 @@ function New-AUReadBudget
     takes; once it's spent, the remaining files are skipped (unverified, no facts). Reads,
     TimedOut, and Skipped count what happened, and UntrustedOwner the files outside the protected
     roots that gave no facts because of their owner (Get-AUExeFacts). ProtectedRoots is read once
-    (Get-AUProtectedRoots). The runspace is created on the first read.
+    (Get-AUProtectedRoots). The runspace is created on the first read. Cache holds every successful
+    read by path and options (Read-AUFile), so a file that several entries name is read once a run.
+    FixedDrives is the Get-AUFixedDrives result, listed once a run by the first kernel path probed
+    (Get-AUKernelProbe).
 .PARAMETER TotalSeconds
     The run's total for timed reads.
 .PARAMETER FileTimeoutSeconds
@@ -8205,6 +8676,8 @@ function New-AUReadBudget
         Skipped        = 0
         UntrustedOwner = 0
         ProtectedRoots = (Get-AUProtectedRoots)
+        Cache          = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
+        FixedDrives    = $null
     }
 }#endfunction
 
@@ -8223,7 +8696,7 @@ function Close-AUReadBudget
     if ($null -eq $ReadBudget -or $null -eq $ReadBudget.Runspace) { return }
     $Runspace = $ReadBudget.Runspace
     $ReadBudget.Runspace = $null
-    try { $Runspace.Dispose() } catch { Write-CMTraceLog -Message "App Usage: couldn't close the file-read runspace: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    try { $Runspace.Dispose() } catch { Write-AULog "couldn't close the file-read runspace: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
 }#endfunction
 
 function Read-AUFile
@@ -8239,6 +8712,11 @@ function Read-AUFile
     the runspace to close, neither waited on, and the next read gets a new runspace. A timed-out
     read gives Status TimedOut, and a spent budget Status Skipped without reading. Either way the
     caller treats the file as unverified with no facts. Status Failed when the runspace fails.
+    A successful read is kept in the budget's Cache by path and options and returned for the rest
+    of the run without reading the file again: many entries name the same file (every earlier
+    build of an updated app, and every user of a shared one). A read that timed out, failed, or
+    was skipped isn't kept, so the next entry tries the file again. A new runspace's first read
+    also runs Get-AUFileReadScript there, inside the same timed wait.
     Never throws.
 .PARAMETER Path
     The drive-letter path.
@@ -8259,6 +8737,9 @@ function Read-AUFile
 
     $Own = $null
     if ($null -eq $ReadBudget) { $Own = New-AUReadBudget; $ReadBudget = $Own }
+    $CacheKey = "$Path|$([bool]$WithVersion)|$([bool]$WithOwner)"
+    $Result = $ReadBudget.Cache[$CacheKey]
+    if ($null -ne $Result) { return $Result }
     $Result = [pscustomobject]@{ Status = 'Failed'; Before = $null; Info = $null; After = $null; Error = $null; Owner = $null }
     $Shell = $null
     $Started = $false
@@ -8268,7 +8749,7 @@ function Read-AUFile
     {
         if ($ReadBudget.RemainingMs -le 0)
         {
-            if ($ReadBudget.Skipped -eq 0) { Write-CMTraceLog -Message 'App Usage: the file-read time budget is spent; the remaining files are now treated as unverified.' -Component 'AppUsage' -Type 2 }
+            if ($ReadBudget.Skipped -eq 0) { Write-AULog 'the file-read time budget is spent; the remaining files are now treated as unverified.' -Type 2 }
             $ReadBudget.Skipped++
             $Result.Status = 'Skipped'
             return $Result
@@ -8276,22 +8757,29 @@ function Read-AUFile
         $Wait = [int][Math]::Max(1, [Math]::Min([double]$ReadBudget.TimeoutMs, $ReadBudget.RemainingMs))
         $ReadBudget.Reads++
         if ($null -eq $ReadBudget.ScriptText) { $ReadBudget.ScriptText = Get-AUFileReadScript }
+        $Script = 'Read-AUFileFacts -Path $args[0] -WithVersion:$args[1] -WithOwner:$args[2]'
         if ($null -eq $ReadBudget.Runspace)
         {
             $Runspace = [runspacefactory]::CreateRunspace()
             $Runspace.Open()
             $ReadBudget.Runspace = $Runspace
+            # The functions are defined once in each runspace, ahead of its first read.
+            $Script = $ReadBudget.ScriptText + "`n" + $Script
         }
         $Shell = [PowerShell]::Create()
         $Shell.Runspace = $ReadBudget.Runspace
-        [void]$Shell.AddScript($ReadBudget.ScriptText).AddArgument($Path).AddArgument([bool]$WithVersion).AddArgument([bool]$WithOwner)
+        [void]$Shell.AddScript($Script).AddArgument($Path).AddArgument([bool]$WithVersion).AddArgument([bool]$WithOwner)
         $Async = $Shell.BeginInvoke()
         $Started = $true
         if ($Async.AsyncWaitHandle.WaitOne($Wait))
         {
             $Finished = $true
             $Output = @($Shell.EndInvoke($Async))
-            if ($Output.Count -gt 0 -and $null -ne $Output[-1] -and $Output[-1].Status -eq 'OK') { $Result = $Output[-1] }
+            if ($Output.Count -gt 0 -and $null -ne $Output[-1] -and $Output[-1].Status -eq 'OK')
+            {
+                $Result = $Output[-1]
+                $ReadBudget.Cache[$CacheKey] = $Result
+            }
             return $Result
         }
 
@@ -8299,7 +8787,7 @@ function Read-AUFile
         # released or the process exits. Each timeout costs the budget at least min(5 s, what's left),
         # so a run abandons at most about 24 runspaces (120 s / 5 s), plus one for a last short wait.
         $ReadBudget.TimedOut++
-        Write-CMTraceLog -Message "App Usage: reading $(Get-AUFileLeaf $Path) took longer than $Wait ms; it's treated as unverified." -Component 'AppUsage' -Type 2
+        Write-AULog "reading $(Get-AUFileLeaf $Path) took longer than $Wait ms; it's treated as unverified." -Type 2
         try { [void]$Shell.BeginStop($null, $null) } catch { }
         $Abandoned = $ReadBudget.Runspace
         $ReadBudget.Runspace = $null
@@ -8309,7 +8797,7 @@ function Read-AUFile
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read $(Get-AUFileLeaf $Path): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't read $(Get-AUFileLeaf $Path): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         # A runspace that failed isn't used again; the next read gets a new one. CloseAsync doesn't wait.
         $Broken = $ReadBudget.Runspace
         $ReadBudget.Runspace = $null
@@ -8337,7 +8825,8 @@ function Get-AUKernelProbe
     fixed drive is probed, so a wrong cache entry never hides a file. Returns $null for a refused
     path: not \Device\HarddiskVolumeN\, an empty, . or .. segment, a stream name, wildcards, or
     invalid characters; or a Package, Other, or fingerprint-less entry. The fingerprints are read
-    with Read-AUFile.
+    with Read-AUFile. With a read budget, the fixed drives are listed once for the run and kept in
+    it; with none, they're listed for this probe.
 .PARAMETER KernelPath
     The Resource row's KernelPath.
 .PARAMETER ExeInfo
@@ -8386,7 +8875,13 @@ function Get-AUKernelProbe
     if ($Cached) { & $Probe $Cached }
     if (-not $Cached -or -not @($Candidates | Where-Object { $_.Verified }).Count)
     {
-        foreach ($Root in @(Get-AUFixedDrives))
+        if ($null -eq $ReadBudget) { $Roots = @(Get-AUFixedDrives) }
+        else
+        {
+            if ($null -eq $ReadBudget.FixedDrives) { $ReadBudget.FixedDrives = @(Get-AUFixedDrives) }
+            $Roots = $ReadBudget.FixedDrives
+        }
+        foreach ($Root in $Roots)
         {
             if (-not $Root -or ($Cached -and [string]::Equals([string]$Root, $Cached, [StringComparison]::OrdinalIgnoreCase))) { continue }
             & $Probe ([string]$Root)
@@ -8421,48 +8916,11 @@ function Select-AUVerifiedPath
     if ($Verified.Count -eq 0) { return $null }
     if ($Verified.Count -gt 1)
     {
-        Write-CMTraceLog -Message "App Usage: $(Get-AUFileLeaf $KernelPath) verifies under $($Verified.Count) drives; the path stays untranslated." -Component 'AppUsage'
+        Write-AULog "$(Get-AUFileLeaf $KernelPath) verifies under $($Verified.Count) drives; the path stays untranslated."
         return $null
     }
     if ($null -ne $VolumeCache -and -not [string]::Equals([string]$Probe.CachedRoot, $Verified[0].Root, [StringComparison]::OrdinalIgnoreCase)) { $VolumeCache[$Probe.Volume] = $Verified[0].Root }
     return $Verified[0].Path
-}#endfunction
-
-function Resolve-AUKernelPath
-{
-    <#
-.SYNOPSIS
-    Translates a SRUM kernel path (\Device\HarddiskVolumeN\...) to the drive-letter path of the same build, or $null.
-.DESCRIPTION
-    Strips the volume prefix and tries the rest under each fixed drive (Get-AUKernelProbe). A
-    candidate counts only when its PE TimeDateStamp and CheckSum equal the ExeInfo fingerprint and
-    its file name is the ExeInfo exe name (D24). Exactly one verified candidate is returned, with
-    any 8.3 short names expanded; none, or two or more (ambiguous), gives $null. A verified path
-    caches the volume's drive: a cached volume tries that drive first, and every drive when nothing
-    there verifies. A Package or Other entry, or a Win32 entry without a fingerprint, is never
-    probed. Never throws.
-.PARAMETER KernelPath
-    The Resource row's KernelPath.
-.PARAMETER ExeInfo
-    The ConvertFrom-AUExeInfo result for the entry.
-.PARAMETER VolumeCache
-    The run's volume-to-drive map (lowercase volume name to drive root), or $null.
-.PARAMETER ReadBudget
-    The run's New-AUReadBudget result, or $null.
-#>
-    param (
-        [string]$KernelPath,
-        [pscustomobject]$ExeInfo,
-        [hashtable]$VolumeCache,
-        [pscustomobject]$ReadBudget
-    )
-
-    try { return (Select-AUVerifiedPath (Get-AUKernelProbe $KernelPath $ExeInfo $VolumeCache $ReadBudget) $KernelPath $VolumeCache) }
-    catch
-    {
-        Write-CMTraceLog -Message "App Usage: couldn't translate the path of $(Get-AUFileLeaf $KernelPath): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
-        return $null
-    }
 }#endfunction
 
 function Find-AUExePath
@@ -8520,16 +8978,16 @@ function Find-AUExePath
                 }
                 [void](Select-AUVerifiedPath $Probe $Kernel $VolumeCache)
             }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't translate the path of $(Get-AUFileLeaf $Kernel): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't translate the path of $(Get-AUFileLeaf $Kernel): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
         }
         if ($Verified.Count -eq 1) { return [pscustomobject]@{ Path = @($Verified)[0]; Verified = $true } }
         if ($Verified.Count -gt 1)
         {
-            Write-CMTraceLog -Message "App Usage: $($Verified.Count) paths verify for $($ExeInfo.ExeName); its path stays unknown (D24)." -Component 'AppUsage'
+            Write-AULog "$($Verified.Count) paths verify for $($ExeInfo.ExeName); its path stays unknown (D24)."
             return $null
         }
         if ($Existing.Count -eq 1) { return [pscustomobject]@{ Path = @($Existing)[0]; Verified = $false } }
-        if ($Existing.Count -gt 1) { Write-CMTraceLog -Message "App Usage: $($Existing.Count) paths exist for $($ExeInfo.ExeName) and none is this build; its path stays unknown." -Component 'AppUsage' }
+        if ($Existing.Count -gt 1) { Write-AULog "$($Existing.Count) paths exist for $($ExeInfo.ExeName) and none is this build; its path stays unknown." }
         return $null
     }
     finally { if ($null -ne $Own) { Close-AUReadBudget $Own } }
@@ -8655,10 +9113,10 @@ function Get-AUExeFacts
     {
         # Another user could have planted it: no facts and no evidence (I2).
         if ($null -ne $ReadBudget) { $ReadBudget.UntrustedOwner++ }
-        else { Write-CMTraceLog -Message "App Usage: an executable file outside the protected folders has an owner that isn't trusted for its entry, so it's treated as unverified." -Component 'AppUsage' -Type 2 }
+        else { Write-AULog "an executable file outside the protected folders has an owner that isn't trusted for its entry, so it's treated as unverified." -Type 2 }
         return $Facts
     }
-    if ($Read.Error) { Write-CMTraceLog -Message "App Usage: couldn't read the version info of $(Get-AUFileLeaf $RunPath): $(Get-AUSafeLogText $Read.Error)" -Component 'AppUsage' -Type 2 }
+    if ($Read.Error) { Write-AULog "couldn't read the version info of $(Get-AUFileLeaf $RunPath): $(Get-AUSafeLogText $Read.Error)" -Type 2 }
     $Info = $Read.Info
     if ($null -eq $Info) { return $Facts }
 
@@ -8765,7 +9223,7 @@ function Get-AUServiceBinaries
     try { $Services = @(Get-AUServiceRecords) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the services; no executable counts as a service binary: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't list the services; no executable counts as a service binary: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $Map
     }
 
@@ -8790,7 +9248,7 @@ function Get-AUServiceBinaries
         $Key = $File.ToLowerInvariant()
         if (-not $Map.ContainsKey($Key)) { $Map[$Key] = $Name }
     }
-    Write-CMTraceLog -Message "App Usage: $($Map.Count) service binaries from $($Order.Count) services ($Hosted hosted by svchost.exe)." -Component 'AppUsage'
+    Write-AULog "$($Map.Count) service binaries from $($Order.Count) services ($Hosted hosted by svchost.exe)."
     return $Map
 }#endfunction
 
@@ -8867,10 +9325,10 @@ function Get-AUUsers
                 })
         }
         $Counts = @($Users | Group-Object ProfileState | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
-        Write-CMTraceLog -Message "App Usage: $($Users.Count) profiles in ProfileList ($Counts)." -Component 'AppUsage'
+        Write-AULog "$($Users.Count) profiles in ProfileList ($Counts)."
         return $Users.ToArray()
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the users: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't list the users: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
 }#endfunction
 
 function Expand-AUEnvironmentText
@@ -9036,7 +9494,7 @@ function Dismount-AUHive
         catch { $Detail = $_.Exception.Message }
         if ($Attempt -lt 3) { Start-Sleep -Milliseconds 500 }
     }
-    Write-CMTraceLog -Message "App Usage: couldn't unload $(Get-AUSafeLogText "HKU\$MountName ($Detail)")." -Component 'AppUsage' -Type 3
+    Write-AULog "couldn't unload $(Get-AUSafeLogText "HKU\$MountName ($Detail)")." -Type 3
     return $false
 }#endfunction
 
@@ -9062,21 +9520,21 @@ function Mount-AUHive
     {
         if (-not $Path -or -not [IO.File]::Exists($Path))
         {
-            Write-CMTraceLog -Message "App Usage: the hive copy '$(Get-AUSafeLogText $Path)' isn't there, so $(Get-AUSafeLogText "HKU\$MountName") wasn't loaded." -Component 'AppUsage' -Type 2
+            Write-AULog "the hive copy '$(Get-AUSafeLogText $Path)' isn't there, so $(Get-AUSafeLogText "HKU\$MountName") wasn't loaded." -Type 2
             return $false
         }
         if (Test-AUHiveLoaded -Sid $MountName)
         {
-            Write-CMTraceLog -Message "App Usage: $(Get-AUSafeLogText "HKU\$MountName") was still loaded (an earlier run stopped), so it's unloaded first." -Component 'AppUsage' -Type 2
+            Write-AULog "$(Get-AUSafeLogText "HKU\$MountName") was still loaded (an earlier run stopped), so it's unloaded first." -Type 2
             [void](Dismount-AUHive -MountName $MountName)
         }
         $Result = Invoke-AUProcess -FilePath $script:AURegPath -Arguments "load `"HKU\$MountName`" `"$Path`"" -WorkingDirectory ([IO.Path]::GetDirectoryName($Path)) -TimeoutSeconds $script:AUToolTimeoutSeconds
         if ($Result.ExitCode -eq 0) { return $true }
-        Write-CMTraceLog -Message "App Usage: couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName") (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(Get-AUSafeLogText ([string]$Result.Output).Trim())" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName") (exit $($Result.ExitCode), timed out $($Result.TimedOut)): $(Get-AUSafeLogText ([string]$Result.Output).Trim())" -Type 3
         # A load that timed out may still finish.
         if ($Result.TimedOut) { [void](Dismount-AUHive -MountName $MountName) }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't load the hive copy '$(Get-AUSafeLogText $Path)' at $(Get-AUSafeLogText "HKU\$MountName")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $false
 }#endfunction
 
@@ -9160,7 +9618,7 @@ function Read-AUArpEntries
             catch
             {
                 $Complete = $false
-                Write-CMTraceLog -Message "App Usage: couldn't read an uninstall entry under $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+                Write-AULog "couldn't read an uninstall entry under $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
             }
             finally { if ($null -ne $Sub) { $Sub.Close() } }
         }
@@ -9168,7 +9626,7 @@ function Read-AUArpEntries
     catch
     {
         $Complete = $false
-        Write-CMTraceLog -Message "App Usage: couldn't read $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read $(Get-AUSafeLogText "$ShownBase\$SubPath")`: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     finally { if ($null -ne $Key) { $Key.Close() } }
     return $Complete
@@ -9261,8 +9719,10 @@ function Read-AUMsiFileMap
                             if ($ValueName -notmatch '^[0-9A-Fa-f]{32}$' -or $ValueName -match '^0{32}$') { continue }
                             $Path = [string]$Key.GetValue($ValueName)
                             # C?\ marks a component path the same way as C:\.
+                            # Nearly every component is something else, so the cheap test comes first.
+                            if (-not $Path.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { continue }
                             if ($Path -match '^[A-Za-z]\?\\') { $Path = $Path.Substring(0, 1) + ':' + $Path.Substring(2) }
-                            if ($Path -notmatch '^[A-Za-z]:\\' -or -not $Path.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                            if ($Path -notmatch '^[A-Za-z]:\\') { continue }
                             $File = $Path.ToLowerInvariant()
                             if ($null -ne $Prefix -and ($Prefix -eq '' -or -not $File.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)))
                             {
@@ -9288,12 +9748,12 @@ function Read-AUMsiFileMap
             }
             finally { $Components.Close() }
         }
-        Write-CMTraceLog -Message "App Usage: Windows Installer records $($Into.Count) executables; $($Shared.Count) shared by two products were left out, and $Ignored per-user records outside their own profile folder were ignored." -Component 'AppUsage'
+        Write-AULog "Windows Installer records $($Into.Count) executables; $($Shared.Count) shared by two products were left out, and $Ignored per-user records outside their own profile folder were ignored."
         return $true
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read Windows Installer UserData: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't read Windows Installer UserData: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return $false
     }
     finally { if ($null -ne $UserData) { $UserData.Close() } }
@@ -9354,7 +9814,7 @@ function Read-AUUserApps
                 $Base = Open-AURegistryBase -Hive Users -Name $Sid
                 if ($null -eq $Base)
                 {
-                    Write-CMTraceLog -Message "App Usage: a signed-in user's hive is no longer loaded, so that user's apps weren't read." -Component 'AppUsage' -Type 2
+                    Write-AULog "a signed-in user's hive is no longer loaded, so that user's apps weren't read." -Type 2
                     return $false
                 }
                 try { return [bool](& $ReadHive $Base) }
@@ -9377,7 +9837,7 @@ function Read-AUUserApps
                     if ($null -eq $Base)
                     {
                         $User.ProfileState = 'CopyFailed'
-                        Write-CMTraceLog -Message "App Usage: a hive copy isn't at its mount after loading it, so that user's apps weren't read." -Component 'AppUsage' -Type 3
+                        Write-AULog "a hive copy isn't at its mount after loading it, so that user's apps weren't read." -Type 3
                         return $false
                     }
                     return [bool](& $ReadHive $Base)
@@ -9394,7 +9854,7 @@ function Read-AUUserApps
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read a user's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read a user's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -9427,7 +9887,7 @@ function Initialize-AUAppxSupport
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't load System.EnterpriseServices for the 24H2 Get-AppxPackage fix: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't load System.EnterpriseServices for the 24H2 Get-AppxPackage fix: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         return
     }
     $Cache = [IO.Path]::Combine($env:SystemRoot, 'Microsoft.NET\assembly')
@@ -9440,9 +9900,9 @@ function Initialize-AUAppxSupport
             foreach ($Folder in @('GAC_MSIL', 'GAC_64', 'GAC_32')) { if ([IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::Combine($Cache, $Folder), $Name))) { $Present = $true } }
             if ($Present) { continue }
             $Publish.GacInstall([IO.Path]::Combine($env:SystemRoot, "System32\WindowsPowerShell\v1.0\$Dll"))
-            Write-CMTraceLog -Message "App Usage: installed $Dll in the global assembly cache (24H2 Get-AppxPackage fix)." -Component 'AppUsage'
+            Write-AULog "installed $Dll in the global assembly cache (24H2 Get-AppxPackage fix)."
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't install $Dll in the global assembly cache: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+        catch { Write-AULog "couldn't install $Dll in the global assembly cache: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     }
 }#endfunction
 
@@ -9497,7 +9957,7 @@ function Read-AUStoreApps
     try { $Packages = @(Get-AUAppxPackages) }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't read the Store and MSIX packages: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't read the Store and MSIX packages: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
     $Profiles = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
@@ -9521,7 +9981,7 @@ function Read-AUStoreApps
             if (-not $AnyInstalled) { continue }
             $Publisher = $null
             try { $Publisher = Get-AUAppxPublisher -PackageFullName ([string]$Package.PackageFullName) }
-            catch { Write-CMTraceLog -Message "App Usage: couldn't read the manifest of $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+            catch { Write-AULog "couldn't read the manifest of $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
             # Installed with no user SID shown: a blank Scope, which counts as present in every scope.
             if ($Sids.Count -eq 0) { $Sids.Add('') }
             foreach ($Sid in $Sids)
@@ -9552,7 +10012,7 @@ function Read-AUStoreApps
         catch
         {
             $Complete = $false
-            Write-CMTraceLog -Message "App Usage: couldn't read the package $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2
+            Write-AULog "couldn't read the package $($Package.PackageFullName): $(Get-AUSafeLogText $_.Exception.Message)" -Type 2
         }
     }
     return $Complete
@@ -9623,7 +10083,7 @@ function Get-AUInstalledApps
             foreach ($User in $UserList) { $ProfilePaths[[string]$User.Sid] = [string]$User.ProfilePath }
             $MsiRead = [bool](Read-AUMsiFileMap -Base $Machine -Into $MsiFileMap -ProfilePaths $ProfilePaths)
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't read the machine's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't read the machine's apps: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         finally { if ($null -ne $Machine) { $Machine.Close() } }
 
         # Only an actual read of SYSTEM's hive counts (ruling 4).
@@ -9644,7 +10104,7 @@ function Get-AUInstalledApps
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: app discovery failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "app discovery failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         foreach ($Name in @($ScopeRead.Keys)) { $ScopeRead[$Name] = 'Unread' }
     }
 
@@ -9654,7 +10114,7 @@ function Get-AUInstalledApps
     $Apps.AddRange($Store)
     $Read = @($UserList | Where-Object { $ScopeRead[[string]$_.Sid] -eq 'Read' }).Count
     $Unloaded = @($UserList | Where-Object { $null -ne $_.PSObject.Properties['HiveUnloadFailed'] -and $_.HiveUnloadFailed -eq $true }).Count
-    Write-CMTraceLog -Message "App Usage: found $($Apps.Count) installed apps ($($Store.Count) Store); machine $($ScopeRead['Machine']); $Read of $($UserList.Count) profiles read." -Component 'AppUsage'
+    Write-AULog "found $($Apps.Count) installed apps ($($Store.Count) Store); machine $($ScopeRead['Machine']); $Read of $($UserList.Count) profiles read."
     return [pscustomobject]@{
         Apps               = $Apps.ToArray()
         ScopeRead          = $ScopeRead
@@ -9721,6 +10181,7 @@ function ConvertTo-AUInventoryApps
     return ConvertTo-AUAppArray -Apps $Inventory
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function ConvertTo-AUAppArray
 {
     <#
@@ -9831,6 +10292,7 @@ function ConvertTo-AUAppArray
 # The one row-size limit (F48): Send-LogIngestionAPI's guard (0.9 * 1024 * 1024, rounded down) uses
 # this constant, so a row New-AURunRows builds never fails the guard.
 $script:AUMaxRowBytes = 943718
+# END APPUSAGE CORE
 # The table has 10 columns per blob, so a piece 11 would be dropped silently (F49).
 $script:AUMaxPiecesPerBlob = 10
 # The outbox keeps the rows of this many runs, the most recent ones (D44).
@@ -9853,6 +10315,7 @@ $script:AUOutboxTempMaxAgeHours = 24
 # SingleAttempt (the outbox drain) it makes one attempt with no backoff. Ok is whether the response
 # is the success status the summary line checks (204, or 200 for the classic API). Tests pass a mock.
 
+# BEGIN APPUSAGE CORE
 function Get-AUColumnName
 {
     <#
@@ -9874,6 +10337,7 @@ function Get-AUColumnName
     if ($LogAPIMode -eq 'LogIngestionAPI') { return "$($Name)_$Type" }
     return $Name
 }#endfunction
+# END APPUSAGE CORE
 
 function Get-AUFileNameSerial
 {
@@ -9966,6 +10430,10 @@ function New-AURunRows
     is at most MaxRowBytes. To rebuild a blob, take its pieces from every row ordered by RowIndex_d,
     then by column number. An empty blob has no pieces, so it has no columns, as in version 19;
     a run with no pieces at all is still one row.
+    Row 1 complete (D53 f): because InstalledApps fills first, row 1 has every InstalledApps piece
+    whenever they fit in it (at most 10, within MaxRowBytes), and later rows carry only ExeUsage
+    pieces. Only when InstalledApps alone doesn't fit does it continue into row 2. Send-AURunRows
+    sends row 1 last, so a report that takes a device's newest row normally gets the complete list.
     The same input gives byte-identical rows (F54). Returns an object[] of PSCustomObjects, even for
     one row: assign it directly, never wrap the call in @(). Throws when MainColumns isn't ordered,
     lacks the identity columns, or already has a run or piece column, when RunId isn't a GUID, or
@@ -10083,7 +10551,7 @@ function New-AURunRows
         $Rows[$i][$CountColumn] = $Rows.Count
         $Result[$i] = [pscustomobject]$Rows[$i]
     }
-    if ($Rows.Count -gt 1) { Write-CMTraceLog -Message "App Usage: the run's App Inventory data is split into $($Rows.Count) rows (RunId $RunIdText)." -Component 'AppUsage' }
+    if ($Rows.Count -gt 1) { Write-AULog "the run's App Inventory data is split into $($Rows.Count) rows (RunId $RunIdText)." }
     return , $Result
 }#endfunction
 
@@ -10112,7 +10580,7 @@ function Get-AUOutboxFiles
 {
     <#
 .SYNOPSIS
-    Lists the rows waiting in a trusted outbox, oldest run first, then by RowIndex_d (F53).
+    Lists the rows waiting in a trusted outbox, oldest run first, then within a run rows 2 to N, then row 1 (F53, D53 f).
 .DESCRIPTION
     Only regular files named <RunId>-<RowIndex>.json and owned by SYSTEM or Administrators are
     listed; anything else (a link, a folder, a file with another owner or name) is logged and left
@@ -10135,13 +10603,13 @@ function Get-AUOutboxFiles
         if ($Item.Name.EndsWith('.tmp', [StringComparison]::OrdinalIgnoreCase) -or $Item.Name.EndsWith('.sent', [StringComparison]::OrdinalIgnoreCase)) { continue }
         if (($Item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't a regular file, so it's left alone." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't a regular file, so it's left alone." -Type 2
             continue
         }
         $Match = [regex]::Match($Item.Name, $script:AUOutboxFilePattern)
         if (-not $Match.Success)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't a saved row, so it's left alone." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't a saved row, so it's left alone." -Type 2
             continue
         }
         $Trusted = $false
@@ -10149,7 +10617,7 @@ function Get-AUOutboxFiles
         catch { $Trusted = $false }
         if (-not $Trusted)
         {
-            Write-CMTraceLog -Message "App Usage: $($Item.FullName) in the outbox isn't owned by SYSTEM or Administrators, so it's never sent." -Component 'AppUsage' -Type 2
+            Write-AULog "$($Item.FullName) in the outbox isn't owned by SYSTEM or Administrators, so it's never sent." -Type 2
             continue
         }
         $Files.Add([pscustomobject]@{
@@ -10166,7 +10634,8 @@ function Get-AUOutboxFiles
     {
         if (-not $RunTimes.ContainsKey($File.RunId) -or $File.WriteTime -lt $RunTimes[$File.RunId]) { $RunTimes[$File.RunId] = $File.WriteTime }
     }
-    $Sorted = @($Files | Sort-Object -Property @{ Expression = { $RunTimes[$_.RunId] } }, @{ Expression = { $_.RunId } }, @{ Expression = { $_.RowIndex } })
+    # Within a run, row 1 sorts after every other row (D53 f), so it's replayed last.
+    $Sorted = @($Files | Sort-Object -Property @{ Expression = { $RunTimes[$_.RunId] } }, @{ Expression = { $_.RunId } }, @{ Expression = { if ($_.RowIndex -eq 1) { [int]::MaxValue } else { $_.RowIndex } } })
     return , $Sorted
 }#endfunction
 
@@ -10209,7 +10678,7 @@ function Remove-AUOutboxFile
     catch { $Message = $_.Exception.Message }
     if (-not $Sent)
     {
-        Write-CMTraceLog -Message "App Usage: couldn't delete $Path from the outbox: $Message" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't delete $Path from the outbox: $Message" -Type 3
         return $false
     }
     try
@@ -10217,12 +10686,12 @@ function Remove-AUOutboxFile
         $Target = "$Path.sent"
         if (Test-AUItemPresent -Path $Target) { $Target = "$Path.$([guid]::NewGuid().ToString('N')).sent" }
         [IO.File]::Move($Path, $Target)
-        Write-CMTraceLog -Message "App Usage: couldn't delete the sent row $Path from the outbox ($Message), so it's renamed to $Target and never sent again." -Component 'AppUsage' -Type 2
+        Write-AULog "couldn't delete the sent row $Path from the outbox ($Message), so it's renamed to $Target and never sent again." -Type 2
         return $true
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't delete or rename the sent row $Path in the outbox, so the next run sends it again: $Message; $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't delete or rename the sent row $Path in the outbox, so the next run sends it again: $Message; $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         return $false
     }
 }#endfunction
@@ -10271,7 +10740,7 @@ function Limit-AUOutboxRuns
         if ($Dropped.Contains($File.RunId)) { [void](Remove-AUOutboxFile -Path $File.Path) }
         else { $Kept.Add($File) }
     }
-    Write-CMTraceLog -Message "App Usage: the outbox keeps the rows of the $MaxRuns most recent runs; deleted the rows of $($Dropped.Count) older run(s): $($Dropped -join ', ')." -Component 'AppUsage' -Type 2
+    Write-AULog "the outbox keeps the rows of the $MaxRuns most recent runs; deleted the rows of $($Dropped.Count) older run(s): $($Dropped -join ', ')." -Type 2
     return , $Kept.ToArray()
 }#endfunction
 
@@ -10378,7 +10847,7 @@ function Save-AUOutboxRow
     {
         $Message = $_.Exception.Message
         try { if ([IO.File]::Exists($Temp)) { [IO.File]::Delete($Temp) } } catch { }
-        Write-CMTraceLog -Message "App Usage: couldn't save row $RowIndex of run $RunId to the outbox, so it's lost: $Message" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't save row $RowIndex of run $RunId to the outbox, so it's lost: $Message" -Type 3
         return $false
     }
 }#endfunction
@@ -10429,7 +10898,7 @@ function Invoke-AUSend
     }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: the App Inventory row upload failed: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "the App Inventory row upload failed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
     }
     return $Outcome
 }#endfunction
@@ -10493,8 +10962,8 @@ function Remove-AUStaleOutboxTemp
             if (Remove-AUOutboxFile -Path $Item.FullName) { $Deleted++ }
         }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir for leftover temp files: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
-    if ($Deleted -gt 0) { Write-CMTraceLog -Message "App Usage: deleted $Deleted leftover file(s) (temp files older than $MaxAgeHours hours, and sent rows) from the outbox $OutboxDir." -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't list the outbox $OutboxDir for leftover temp files: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
+    if ($Deleted -gt 0) { Write-AULog "deleted $Deleted leftover file(s) (temp files older than $MaxAgeHours hours, and sent rows) from the outbox $OutboxDir." -Type 2 }
     return $Deleted
 }#endfunction
 
@@ -10506,7 +10975,9 @@ function Send-AUOutbox
 .DESCRIPTION
     Runs before this run's rows are built, so arrival order keeps run order, and row 1's
     AppUsageCollectionStatus_s reflects the flush: PendingRows is $true when rows still wait
-    afterward. The outbox first keeps only the MaxRuns most recent runs. A saved row that isn't
+    afterward. The rows go in Get-AUOutboxFiles' order: oldest run first, and within a run rows 2
+    to N, then row 1 (D53 f), the order Send-AURunRows sends them live, so a replayed run's newest
+    row is normally row 1. The outbox first keeps only the MaxRuns most recent runs. A saved row that isn't
     valid (Read-AUOutboxRow) is deleted unsent, and one that can't be read is kept; either way the
     drain stops there for this run, so a newer run's rows are never sent before an older run's.
     Each saved row gets one attempt with no backoff (Invoke-AUSend -SingleAttempt), so the drain
@@ -10557,7 +11028,7 @@ function Send-AUOutbox
     if ($State -eq 'Absent') { return $Result }
     if ($State -eq 'Untrusted')
     {
-        Write-CMTraceLog -Message "App Usage: the outbox $OutboxDir isn't the protected folder the script creates, so it isn't read, sent, or changed this run." -Component 'AppUsage' -Type 3
+        Write-AULog "the outbox $OutboxDir isn't the protected folder the script creates, so it isn't read, sent, or changed this run." -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -10566,7 +11037,7 @@ function Send-AUOutbox
     try { $Files = Get-AUOutboxFiles -OutboxDir $OutboxDir }
     catch
     {
-        Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir, so it isn't sent this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+        Write-AULog "couldn't list the outbox $OutboxDir, so it isn't sent this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -10579,12 +11050,12 @@ function Send-AUOutbox
         catch
         {
             # Run order: the rows after it wait too.
-            Write-CMTraceLog -Message "App Usage: couldn't read $($File.Path) from the outbox, so it and the rows after it wait: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't read $($File.Path) from the outbox, so it and the rows after it wait: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             break
         }
         if ($null -eq $Body)
         {
-            Write-CMTraceLog -Message "App Usage: $($File.Path) in the outbox isn't a valid saved row, so it's deleted unsent, and the rows after it wait for the next run." -Component 'AppUsage' -Type 3
+            Write-AULog "$($File.Path) in the outbox isn't a valid saved row, so it's deleted unsent, and the rows after it wait for the next run." -Type 3
             if (Remove-AUOutboxFile -Path $File.Path) { $Remaining-- }
             break
         }
@@ -10598,19 +11069,19 @@ function Send-AUOutbox
         {
             # The service rejected the row itself, so resending can't fix it.
             $Result.Discarded++
-            Write-CMTraceLog -Message "App Usage: row $($File.RowIndex) of run $($File.RunId) from the outbox was rejected permanently, so it's deleted unsent." -Component 'AppUsage' -Type 3
+            Write-AULog "row $($File.RowIndex) of run $($File.RunId) from the outbox was rejected permanently, so it's deleted unsent." -Type 3
             if (Remove-AUOutboxFile -Path $File.Path) { $Remaining-- }
         }
         else
         {
             # One attempt only: the rest wait too, and this run's own rows keep the retry budget.
-            Write-CMTraceLog -Message "App Usage: row $($File.RowIndex) of run $($File.RunId) from the outbox wasn't sent, so it and the rows after it wait for the next run." -Component 'AppUsage' -Type 2
+            Write-AULog "row $($File.RowIndex) of run $($File.RunId) from the outbox wasn't sent, so it and the rows after it wait for the next run." -Type 2
             break
         }
     }
     $Result.Remaining = $Remaining
     $Result.PendingRows = ($Remaining -gt 0)
-    if ($Result.Sent -gt 0 -or $Remaining -gt 0) { Write-CMTraceLog -Message "App Usage: sent $($Result.Sent) row(s) from the outbox; $Remaining still wait." -Component 'AppUsage' }
+    if ($Result.Sent -gt 0 -or $Remaining -gt 0) { Write-AULog "sent $($Result.Sent) row(s) from the outbox; $Remaining still wait." }
     return $Result
 }#endfunction
 
@@ -10620,9 +11091,11 @@ function Send-AURunRows
 .SYNOPSIS
     Sends this run's rows, each in its own call, and saves the rows that aren't sent to the outbox (D44, F51).
 .DESCRIPTION
-    Each row's body is ConvertTo-AURowBody's, the bytes New-AURunRows measured. RetryBudget is the
+    Each row's body is ConvertTo-AURowBody's, the bytes New-AURunRows measured. A split run sends
+    rows 2 to N in order, then row 1 (D53 f), so its newest row is normally row 1; one row is sent
+    as it is. Every row is checked for the run columns before any send. RetryBudget is the
     one Send-AUOutbox used (F51): a send that still fails after the sender's own retry spends one
-    unit, and once it's 0 every remaining row goes straight to the outbox without a send. A row
+    unit, and once it's 0 every remaining row, row 1 included, goes straight to the outbox without a send. A row
     over MaxRowBytes is never sent or saved (New-AURunRows never builds one).
     When every row was sent, the outbox rows of older runs are deleted: this newer complete run
     supersedes them (D44). The outbox then keeps only the MaxRuns most recent runs. A missing
@@ -10670,15 +11143,24 @@ function Send-AURunRows
     $Result = [pscustomobject]@{ Sent = 0; Pending = 0; Saved = 0; SentBytes = 0; OutboxSkipped = $false }
     $Unsent = New-Object System.Collections.Generic.List[object]
     $RunId = $null
+    # D53 f: rows 2 to N go first, in order, then row 1, so a split run's newest row is normally row
+    # 1, the one with every device column and, when it fits, the complete InstalledApps list.
+    $Ordered = New-Object System.Collections.Generic.List[object]
+    $RowOne = New-Object System.Collections.Generic.List[object]
     foreach ($Row in @($Rows))
     {
         if ($null -eq $Row -or $null -eq $Row.PSObject.Properties[$RunIdColumn] -or $null -eq $Row.PSObject.Properties[$IndexColumn]) { throw "Every row needs $RunIdColumn and $IndexColumn; pass New-AURunRows' result as it is." }
+        if ([int]$Row.$IndexColumn -eq 1) { $RowOne.Add($Row) } else { $Ordered.Add($Row) }
+    }
+    $Ordered.AddRange($RowOne)
+    foreach ($Row in $Ordered)
+    {
         $RunId = ([guid]"$($Row.$RunIdColumn)").ToString()
         $Index = [int]$Row.$IndexColumn
         $Body = ConvertTo-AURowBody -Row $Row -LogAPIMode $LogAPIMode
         if ($Body.Length -gt $MaxRowBytes)
         {
-            Write-CMTraceLog -Message "App Usage: row $Index of run $RunId is $($Body.Length) bytes, over the $MaxRowBytes-byte limit, so it's never sent." -Component 'AppUsage' -Type 3
+            Write-AULog "row $Index of run $RunId is $($Body.Length) bytes, over the $MaxRowBytes-byte limit, so it's never sent." -Type 3
             $Result.Pending++
             continue
         }
@@ -10691,7 +11173,7 @@ function Send-AURunRows
                 continue
             }
             $RetryBudget.Value--
-            Write-CMTraceLog -Message "App Usage: row $Index of run $RunId wasn't sent, so it goes to the outbox." -Component 'AppUsage' -Type 2
+            Write-AULog "row $Index of run $RunId wasn't sent, so it goes to the outbox." -Type 2
         }
         $Unsent.Add([pscustomobject]@{ Index = $Index; Body = $Body })
         $Result.Pending++
@@ -10702,7 +11184,7 @@ function Send-AURunRows
         if ($Result.Pending -gt 0)
         {
             $Result.OutboxSkipped = $true
-            Write-CMTraceLog -Message "App Usage: there's no outbox this run, so $($Result.Pending) unsent row(s) of run $RunId aren't saved." -Component 'AppUsage' -Type 3
+            Write-AULog "there's no outbox this run, so $($Result.Pending) unsent row(s) of run $RunId aren't saved." -Type 3
         }
         return $Result
     }
@@ -10718,9 +11200,9 @@ function Send-AURunRows
             {
                 if ($File.RunId -ne $RunId -and (Remove-AUOutboxFile -Path $File.Path)) { $Superseded++ }
             }
-            if ($Superseded -gt 0) { Write-CMTraceLog -Message "App Usage: every row of run $RunId was sent, so $Superseded outbox row(s) of older runs were deleted." -Component 'AppUsage' }
+            if ($Superseded -gt 0) { Write-AULog "every row of run $RunId was sent, so $Superseded outbox row(s) of older runs were deleted." }
         }
-        catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir to delete older runs: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+        catch { Write-AULog "couldn't list the outbox $OutboxDir to delete older runs: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
         return $Result
     }
     if ($Unsent.Count -eq 0) { return $Result }
@@ -10734,14 +11216,14 @@ function Send-AURunRows
         }
         catch
         {
-            Write-CMTraceLog -Message "App Usage: couldn't create the outbox $OutboxDir, so $($Unsent.Count) unsent row(s) are lost: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "couldn't create the outbox $OutboxDir, so $($Unsent.Count) unsent row(s) are lost: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
             $Result.OutboxSkipped = $true
             return $Result
         }
     }
     if ($State -ne 'Trusted')
     {
-        Write-CMTraceLog -Message "App Usage: the outbox $OutboxDir isn't the protected folder the script creates, so $($Unsent.Count) unsent row(s) aren't saved." -Component 'AppUsage' -Type 3
+        Write-AULog "the outbox $OutboxDir isn't the protected folder the script creates, so $($Unsent.Count) unsent row(s) aren't saved." -Type 3
         $Result.OutboxSkipped = $true
         return $Result
     }
@@ -10749,9 +11231,9 @@ function Send-AURunRows
     {
         if (Save-AUOutboxRow -OutboxDir $OutboxDir -RunId $RunId -RowIndex $Item.Index -Body $Item.Body) { $Result.Saved++ }
     }
-    Write-CMTraceLog -Message "App Usage: saved $($Result.Saved) of $($Unsent.Count) unsent row(s) of run $RunId to the outbox." -Component 'AppUsage' -Type 2
+    Write-AULog "saved $($Result.Saved) of $($Unsent.Count) unsent row(s) of run $RunId to the outbox." -Type 2
     try { [void](Limit-AUOutboxRuns -Files (Get-AUOutboxFiles -OutboxDir $OutboxDir) -MaxRuns $MaxRuns) }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't list the outbox $OutboxDir to keep it to $MaxRuns runs: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't list the outbox $OutboxDir to keep it to $MaxRuns runs: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $Result
 }#endfunction
 
@@ -10765,8 +11247,10 @@ $script:AppUsageMappingsEmbedded = ''
 # END APPUSAGE MAPPINGS
 
 # The status tokens (F42). AppUsageCollectionStatus_s is OK, or these tokens joined by '; '. In a
-# token, <count> is a whole number from 1 and <mode> a PowerShell language mode name. Every status App
+# token, <count> is a whole number from 1, <mode> a PowerShell language mode name, and <setting> the
+# name of a script setting without its $. Every status App
 # Usage reports is on this list, and Format-AUStatus refuses anything else. John sends it to Julien.
+# BEGIN APPUSAGE CORE
 $script:AUStatusTokens = @(
     'OK'                                # Nothing to report.
     'UnsupportedOS'                     # Below Windows 11 25H2 (build 26200): App Usage skipped (D42).
@@ -10805,13 +11289,20 @@ $script:AUStatusTokens = @(
     'InvalidCustomerMappings:ReparsePoint'  # The customer file is a link: ignored this run.
     'PendingRows'                       # Rows from an earlier run still wait in the outbox (D44).
     'OutboxSkipped'                     # The outbox couldn't be used this run: rows that weren't sent may be lost.
+    'ModuleUnavailable:NotInstalled'    # Modular script: no App Usage module is on the device (D56).
+    'ModuleUnavailable:SignatureInvalid'    # Modular script: no module version there passes the signature check.
+    'ModuleUnavailable:VersionUnsupported'  # Modular script: only module versions outside the accepted range are there.
+    'ModuleUnavailable:LoadFailed'      # Modular script: the module passed the checks and didn't load.
+    'ConfigInvalid:<setting>'           # That setting is wrongly configured: the script used its default (D56).
 )
+# END APPUSAGE CORE
 # No customer file isn't a problem, so it has no token: CustomerMappingsHash_s is blank then.
 # Below this build App Usage doesn't run (D42).
 $script:AUMinOsBuild = 26200
 # How long Invoke-AppUsage waits for the run lock.
 $script:AULockTimeoutSeconds = 60
 
+# BEGIN APPUSAGE CORE
 function Test-AUStatusToken
 {
     <#
@@ -10826,7 +11317,7 @@ function Test-AUStatusToken
 
     foreach ($Entry in $script:AUStatusTokens)
     {
-        $Pattern = '^' + [regex]::Escape($Entry).Replace('<count>', '[1-9][0-9]{0,8}').Replace('<mode>', '[A-Za-z]+') + '$'
+        $Pattern = '^' + [regex]::Escape($Entry).Replace('<count>', '[1-9][0-9]{0,8}').Replace('<mode>', '[A-Za-z]+').Replace('<setting>', '[A-Za-z][A-Za-z0-9]{0,63}') + '$'
         if ($Token -cmatch $Pattern) { return $true }
     }
     return $false
@@ -10879,11 +11370,138 @@ function Add-AUStatusToken
     $Text = $Token.Trim()
     if (-not (Test-AUStatusToken $Text))
     {
-        Write-CMTraceLog -Message "App Usage: '$Text' isn't a status token, so AppUsageFailed is reported instead." -Component 'AppUsage' -Type 3
+        Write-AULog "'$Text' isn't a status token, so AppUsageFailed is reported instead." -Type 3
         $Text = 'AppUsageFailed'
     }
     if (-not $Tokens.Contains($Text)) { $Tokens.Add($Text) }
 }#endfunction
+
+# The App Usage settings the inventory script checks before it uses them (D56): the kind of value
+# each must hold, the value used when it's wrong, and that value in words for the log.
+$script:AUSettingRules = @(
+    @{ Name = 'CollectAppMetering'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
+    @{ Name = 'MinFocusSecondsForUse'; Kind = 'WholeNumber'; Default = 1; DefaultText = '1' }
+    @{ Name = 'AppUsageCustomerMappingsPath'; Kind = 'Text'; Default = ''; DefaultText = 'a blank value' }
+    @{ Name = 'AppUsageModuleSigner'; Kind = 'Signer'; Default = ''; DefaultText = 'a blank value' }
+)
+
+function Test-AUSettings
+{
+    <#
+.SYNOPSIS
+    Checks the inventory script's App Usage settings and returns the values to use (D56). Never throws.
+.DESCRIPTION
+    A wrong setting gets its default, which is always the safe choice (off, 1, or blank), one error
+    line in the log, and a ConfigInvalid:<setting> status token. Every wrong setting is reported in
+    the same call. A log line names the setting, says what's wrong and what the script did, and says
+    how to fix it; it never prints the value, which can hold a path or a secret.
+    A switch must be a real $true or $false: text counts as on in PowerShell whatever it says, so
+    "False" in quotation marks would turn a setting on. While $CollectAppMetering isn't $true nothing
+    else is used, so nothing else is checked.
+    Returns a PSCustomObject: Values (a hashtable of setting name to the value to use, for each name
+    checked) and Tokens (string[], one ConfigInvalid:<setting> for each wrong setting).
+.PARAMETER Settings
+    Setting name (without $) to its value as the script has it. A name that isn't there is a setting
+    whose line was deleted.
+.PARAMETER Names
+    The settings to check, of those on $script:AUSettingRules. The modular script adds
+    AppUsageModuleSigner.
+#>
+    param (
+        [Collections.IDictionary]$Settings,
+        [string[]]$Names = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
+    )
+
+    $Values = @{}
+    $Tokens = New-Object 'System.Collections.Generic.List[string]'
+    try
+    {
+        if ($null -eq $Settings) { $Settings = @{} }
+        foreach ($Rule in $script:AUSettingRules)
+        {
+            $Name = [string]$Rule.Name
+            if (@($Names) -notcontains $Name) { continue }
+            $Values[$Name] = $Rule.Default
+            $Problem = $null
+            if (-not $Settings.Contains($Name))
+            {
+                $Problem = "the setting `$$Name is missing, so the script used $($Rule.DefaultText). To fix it, restore the line from the original script."
+            }
+            else
+            {
+                $Value = $Settings[$Name]
+                if ($Rule.Kind -eq 'Switch')
+                {
+                    if ($Value -is [bool]) { $Values[$Name] = $Value }
+                    else
+                    {
+                        $What = 'a value of another kind'
+                        $Why = "That isn't `$true or `$false"
+                        $Fix = "set it to `$true or `$false"
+                        if ($null -eq $Value -or ($Value -is [string] -and $Value.Trim() -eq ''))
+                        {
+                            $What = 'empty'
+                            $Why = "An empty value isn't `$true or `$false"
+                        }
+                        elseif ($Value -is [string])
+                        {
+                            $What = 'text in quotation marks'
+                            $Why = 'Text always counts as on'
+                            if ($Value.Trim() -match '^\$?(true|false)$') { $Fix = 'remove the quotation marks' }
+                            else { $Fix = "set it to `$true or `$false, without quotation marks" }
+                        }
+                        elseif ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte])
+                        {
+                            $What = 'a number'
+                            $Why = "A number isn't `$true or `$false"
+                        }
+                        $Problem = "the setting `$$Name must be `$true or `$false, but it's $What. $Why, so the script treated it as `$false. To fix it, $Fix."
+                    }
+                }
+                elseif ($Rule.Kind -eq 'WholeNumber')
+                {
+                    $Number = $null
+                    if ($Value -is [int] -or $Value -is [long] -or $Value -is [int16] -or $Value -is [byte]) { $Number = [long]$Value }
+                    elseif (($Value -is [double] -or $Value -is [decimal] -or $Value -is [single]) -and [double]$Value -eq [Math]::Floor([double]$Value) -and [double]$Value -le 2147483647)
+                    {
+                        $Number = [long]$Value
+                    }
+                    if ($null -ne $Number -and $Number -ge 1) { $Values[$Name] = $Number }
+                    else { $Problem = "the setting `$$Name must be a whole number of 1 or more, so the script used $($Rule.DefaultText). To fix it, set it to a whole number such as 1, without quotation marks." }
+                }
+                elseif ($Rule.Kind -eq 'Text')
+                {
+                    if ($Value -is [string]) { $Values[$Name] = $Value }
+                    else { $Problem = "the setting `$$Name must be text in quotation marks: the path of your mapping rules file, or '' for none. The script used a blank value, so your rules aren't read. To fix it, put the path in quotation marks." }
+                }
+                elseif ($Rule.Kind -eq 'Signer')
+                {
+                    # A certificate thumbprint, or the ID (an EKU) of one Artifact Signing certificate
+                    # profile. 1.3.6.1.4.1.311.97.1.0 is on every Artifact Signing public certificate,
+                    # so it names no one; an ID needs at least four numbers after 97.
+                    $Text = ''
+                    if ($Value -is [string]) { $Text = ($Value -replace '\s', '') }
+                    if ($Text -match '^[0-9A-Fa-f]{40}$') { $Values[$Name] = $Text.ToUpperInvariant() }
+                    elseif ($Text -match '^1\.3\.6\.1\.4\.1\.311\.97(\.[0-9]+){4,}$') { $Values[$Name] = $Text }
+                    else { $Problem = "the setting `$$Name must be a certificate thumbprint (40 characters, 0 to 9 and A to F) or the ID of an Artifact Signing certificate profile, which starts with 1.3.6.1.4.1.311.97. Without it no module can be trusted, so App Usage can't load. To fix it, use the value from the script as PowerStacks published it, or your own signer." }
+                }
+            }
+            if ($Problem)
+            {
+                $Tokens.Add("ConfigInvalid:$Name")
+                try { Write-AULog $Problem -Type 3 } catch { }
+            }
+            # App Usage off: nothing else is used, so nothing else is checked.
+            if ($Name -eq 'CollectAppMetering' -and $Values[$Name] -ne $true) { break }
+        }
+    }
+    catch
+    {
+        try { Write-AULog "the settings couldn't be checked: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+    }
+    return [pscustomobject]@{ Values = $Values; Tokens = $Tokens.ToArray() }
+}#endfunction
+# END APPUSAGE CORE
 
 function Get-AUOsBuild
 {
@@ -10899,7 +11517,7 @@ function Get-AUOsBuild
         $Build = 0
         if ([int]::TryParse([string]$Key.GetValue('CurrentBuildNumber'), [ref]$Build)) { return $Build }
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the Windows build number: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 2 }
+    catch { Write-AULog "couldn't read the Windows build number: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 }
     finally { if ($null -ne $Key) { $Key.Close() } }
     return 0
 }#endfunction
@@ -10925,9 +11543,9 @@ function Get-AUSerial
     {
         $Bios = @(Get-CimInstance -ClassName Win32_BIOS -OperationTimeoutSec $script:AUCimTimeoutSeconds -ErrorAction Stop)
         if ($Bios.Count -gt 0) { return ([string]$Bios[0].SerialNumber).Trim() }
-        Write-CMTraceLog -Message 'App Usage: Win32_BIOS returned nothing, so the serial number is unknown.' -Component 'AppUsage' -Type 3
+        Write-AULog 'Win32_BIOS returned nothing, so the serial number is unknown.' -Type 3
     }
-    catch { Write-CMTraceLog -Message "App Usage: couldn't read the serial number: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 }
+    catch { Write-AULog "couldn't read the serial number: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 }
     return $null
 }#endfunction
 
@@ -11016,7 +11634,9 @@ function Get-AUEntryFacts
     (Find-AUExePath) is read with Get-AUExeFacts. Without a path, the stored facts are kept, and an
     entry with none gets the facts its ExeInfo alone gives (its exe name, or a package's family), so
     an entry missing from this run's SRUM read is still recalculated (D13). Unverified facts never
-    replace stored verified ones.
+    replace stored verified ones. A Package or Other entry's facts come from its ExeInfo every run,
+    never from unverified stored facts (Get-AUExeFacts reads no file without a path), so facts an
+    earlier build stored for a packaged ID it split as a path heal (D53).
 .PARAMETER Entry
     The ledger entry.
 .PARAMETER ExeInfo
@@ -11043,6 +11663,10 @@ function Get-AUEntryFacts
     }
 
     if ($null -eq $ExeInfo) { $ExeInfo = ConvertFrom-AUExeInfo ([string]$Entry.ExeInfo) }
+    if ($ExeInfo.Kind -ne 'Win32')
+    {
+        return Get-AUExeFacts -Path $null -ExeInfo $ExeInfo -MsiFileMap $Context.MsiFileMap -ServiceBinaries $Context.ServiceBinaries -UserSid ([string]$Entry.UserSid) -ExeInfoText ([string]$Entry.ExeInfo) -ReadBudget $Context.ReadBudget
+    }
     $Found = $null
     if ($ExeInfo.Kind -eq 'Win32')
     {
@@ -11096,7 +11720,7 @@ function Set-AUEntryResult
     if ($null -ne $Stored) { $Entry.StoredTarget = $Stored }
     elseif ($null -ne $Entry.StoredTarget -and $null -eq (Get-AUStoredTargetSection $Entry.StoredTarget $Mappings $Unavailable))
     {
-        Write-CMTraceLog -Message "App Usage: cleared the stored target $($Entry.StoredTarget.MatchRuleId) of $($Entry.ExeName): its rule no longer exists." -Component 'AppUsage'
+        Write-AULog "cleared the stored target $($Entry.StoredTarget.MatchRuleId) of $($Entry.ExeName): its rule no longer exists."
         $Entry.StoredTarget = $null
     }
 
@@ -11151,7 +11775,8 @@ function Invoke-AUCollection
     5. Interactive ledger SIDs missing from ProfileList become Deleted in ScopeRead (F29), after the
        merge so a deleted user's new rows count too. Service and virtual accounts become NoProfile.
     6. Every ledger entry is recalculated (Set-AUEntryResult; Package-kind entries only with
-       IncludeStore), with one read budget and one service map for the run (F36).
+       IncludeStore), with one read budget and one service map for the run (F36), and with the
+       component apps (Get-AUComponentApps, once) left out of the folder index (D53 e).
     7. Invoke-AULedgerFold, then Get-AUKnownExes, Get-AUAppUsage, ConvertTo-AUExeUsage, and
        Get-AUUnmatchedExeCount over the folded ledger, so the output matches what's stored.
     8. The results go into Run.Result, then Write-AULedger; a failed write is LedgerWriteFailed.
@@ -11172,7 +11797,7 @@ function Invoke-AUCollection
     $EndStage = {
         param ([string]$Name)
         $Run.Timings[$Name] = [long]$Clock.ElapsedMilliseconds
-        Write-CMTraceLog -Message "App Usage: stage $Name took $($Clock.ElapsedMilliseconds) ms." -Component 'AppUsage'
+        Write-AULog "stage $Name took $($Clock.ElapsedMilliseconds) ms."
         $Clock.Reset()
         $Clock.Start()
     }
@@ -11186,7 +11811,7 @@ function Invoke-AUCollection
             $Message = [string]$_.Exception.Message
             if (-not $Message.StartsWith($script:AUWorkDirUntrustedStatus, [StringComparison]::Ordinal)) { throw }
             Add-AUStatusToken $Tokens $script:AUWorkDirUntrustedStatus
-            Write-CMTraceLog -Message "App Usage: skipped this run. $Message An administrator must delete $($script:AUWorkRoot) so the next run can recreate it." -Component 'AppUsage' -Type 3
+            Write-AULog "skipped this run. $Message An administrator must delete $($script:AUWorkRoot) so the next run can recreate it." -Type 3
             return
         }
         $Snapshot = New-AUSnapshot -WorkDir $WorkDir
@@ -11194,7 +11819,7 @@ function Invoke-AUCollection
         if ([string]$Snapshot.Status -eq 'ShadowCopyFailed')
         {
             Add-AUStatusToken $Tokens 'ShadowCopyFailed'
-            Write-CMTraceLog -Message 'App Usage: skipped this run, because no shadow copy could be taken.' -Component 'AppUsage' -Type 3
+            Write-AULog 'skipped this run, because no shadow copy could be taken.' -Type 3
             return
         }
         if ([string]$Snapshot.Status -eq 'LowDiskSpace')
@@ -11217,7 +11842,7 @@ function Invoke-AUCollection
         if (-not $DiscoveryOk)
         {
             Add-AUStatusToken $Tokens 'DiscoveryFailed'
-            Write-CMTraceLog -Message 'App Usage: the all-profile app read is incomplete, so the inventory uses its own read this run (D36).' -Component 'AppUsage' -Type 2
+            Write-AULog 'the all-profile app read is incomplete, so the inventory uses its own read this run (D36).' -Type 2
         }
         $Unread = [int]$Discovery.ProfilesFound - [int]$Discovery.ProfilesRead
         if ($Unread -gt 0) { Add-AUStatusToken $Tokens "ProfileUnread:$Unread" }
@@ -11243,7 +11868,7 @@ function Invoke-AUCollection
             elseif (@($Srum.Timeline).Count -eq 0)
             {
                 Add-AUStatusToken $Tokens 'SrumReadFailed:NoRows'
-                Write-CMTraceLog -Message 'App Usage: the SRUM read gave no usage rows, so the ledger is not merged this run.' -Component 'AppUsage' -Type 2
+                Write-AULog 'the SRUM read gave no usage rows, so the ledger is not merged this run.' -Type 2
             }
             else { $SrumOk = $true }
         }
@@ -11275,9 +11900,9 @@ function Invoke-AUCollection
                 $Sid = ([string]$Row.UserSid).Trim()
                 if (-not $UserTypes.ContainsKey($Sid)) { $UserTypes[$Sid] = Get-AUUserType -Sid $Sid -MachineDomainSid $Snapshot.MachineDomainSid }
             }
-            if ($Dropped -gt 0) { Write-CMTraceLog -Message "App Usage: left out $Dropped Store and MSIX usage rows, because Store inventory is off (D46)." -Component 'AppUsage' }
+            if ($Dropped -gt 0) { Write-AULog "left out $Dropped Store and MSIX usage rows, because Store inventory is off (D46)." }
             $NoArchive = ($Srum.Repaired -eq $true -or $Srum.Complete -ne $true)
-            if ($NoArchive) { Write-CMTraceLog -Message "App Usage: nothing is archived this run (repaired $($Srum.Repaired), complete $($Srum.Complete))." -Component 'AppUsage' }
+            if ($NoArchive) { Write-AULog "nothing is archived this run (repaired $($Srum.Repaired), complete $($Srum.Complete))." }
             Merge-AUSrumRecords -Ledger $Ledger -Rows $Rows.ToArray() -Epoch ([string]$Srum.Epoch) -UserTypes $UserTypes -MinFocusSeconds $Run.MinFocusSeconds -NoArchive:$NoArchive -LowestAutoIncId $Lowest
         }
         & $EndStage 'Merge'
@@ -11286,7 +11911,7 @@ function Invoke-AUCollection
         $Sids = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($Entry in $Ledger.Entries.Values) { if ($Entry.UserSid) { [void]$Sids.Add([string]$Entry.UserSid) } }
         $Deleted = Add-AUDeletedScopes -ScopeRead $ScopeRead -Users $Users -Sids ([string[]]@($Sids))
-        if ($Deleted -gt 0) { Write-CMTraceLog -Message "App Usage: $Deleted ledger users are no longer in ProfileList (Deleted)." -Component 'AppUsage' }
+        if ($Deleted -gt 0) { Write-AULog "$Deleted ledger users are no longer in ProfileList (Deleted)." }
 
         # 6. Every entry, recalculated (D13).
         $ResourcePaths = New-Object Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)
@@ -11301,11 +11926,14 @@ function Invoke-AUCollection
             }
         }
         $ReadBudget = New-AUReadBudget
+        # Components (D53 e): never folder candidates, and Component rather than NotUsed (Ruling 16).
+        $ComponentApps = Get-AUComponentApps -Apps $Apps -Mappings $Run.Mappings
+        Write-AULog "$($ComponentApps.Count) installed apps are components."
         $Context = [pscustomobject]@{
             Mappings                 = $Run.Mappings
             CustomerRulesUnavailable = [bool]$Run.CustomerRulesUnavailable
             Apps                     = $Apps
-            AppIndex                 = (New-AUAppIndex $Apps)
+            AppIndex                 = (New-AUAppIndex $Apps -ComponentApps $ComponentApps)
             ScopeRead                = $ScopeRead
             MsiFileMap               = $MsiFileMap
             ServiceBinaries          = (Get-AUServiceBinaries)
@@ -11325,7 +11953,7 @@ function Invoke-AUCollection
             Set-AUEntryResult -Entry $Entry -Context $Context
             $Entries.Add($Entry)
         }
-        Write-CMTraceLog -Message "App Usage: recalculated $($Entries.Count) of $($Keys.Count) ledger entries; $($ReadBudget.Reads) timed file reads, $($ReadBudget.TimedOut) timed out, $($ReadBudget.Skipped) skipped, $($ReadBudget.UntrustedOwner) with an untrusted owner." -Component 'AppUsage'
+        Write-AULog "recalculated $($Entries.Count) of $($Keys.Count) ledger entries; $($ReadBudget.Reads) timed file reads, $($ReadBudget.TimedOut) timed out, $($ReadBudget.Skipped) skipped, $($ReadBudget.UntrustedOwner) with an untrusted owner."
         & $EndStage 'Facts'
 
         # 7. Fold aged-out builds, then the output, from the folded ledger.
@@ -11341,8 +11969,8 @@ function Invoke-AUCollection
         if ($DiscoveryOk)
         {
             $InventoryApps = @(ConvertTo-AUInventoryApps -Apps $Apps)
-            $Known = Get-AUKnownExes -Apps $Apps -MsiFileMap $MsiFileMap -Mappings $Run.Mappings -Entries $Entries
-            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk
+            $Known = Get-AUKnownExes -Apps $Apps -MsiFileMap $MsiFileMap -Mappings $Run.Mappings -Entries $Entries -AppIndex $Context.AppIndex
+            $AppFields = Get-AUAppUsage -Entries $Entries -InventoryApps $InventoryApps -KnownExesByApp $Known -WatchingSince $Ledger.WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $SrumOk -ComponentApps $ComponentApps -AppIndex $Context.AppIndex
         }
         $ExeEntries = @(ConvertTo-AUExeUsage -Entries $Entries)
         $UnmatchedCount = [int](Get-AUUnmatchedExeCount -Entries $Entries)
@@ -11360,7 +11988,7 @@ function Invoke-AUCollection
         catch
         {
             Add-AUStatusToken $Tokens 'LedgerWriteFailed'
-            Write-CMTraceLog -Message "App Usage: the ledger wasn't written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the ledger wasn't written this run: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
         & $EndStage 'LedgerWrite'
     }
@@ -11399,13 +12027,13 @@ function Invoke-AURun
     if ($Build -le 0)
     {
         Add-AUStatusToken $Tokens 'AppUsageFailed:OsBuild'
-        Write-CMTraceLog -Message "App Usage: skipped, because the Windows build number couldn't be read." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because the Windows build number couldn't be read." -Type 3
         return
     }
     if ($Build -lt $script:AUMinOsBuild)
     {
         Add-AUStatusToken $Tokens 'UnsupportedOS'
-        Write-CMTraceLog -Message "App Usage: skipped, because Windows build $Build is below $($script:AUMinOsBuild) (Windows 11 25H2, D42)." -Component 'AppUsage' -Type 2
+        Write-AULog "skipped, because Windows build $Build is below $($script:AUMinOsBuild) (Windows 11 25H2, D42)." -Type 2
         return
     }
 
@@ -11416,7 +12044,7 @@ function Invoke-AURun
         # A blank serial falls back to the computer name (F44); an unread one could name a second
         # ledger for the same device, so the run stops.
         Add-AUStatusToken $Tokens 'AppUsageFailed:Serial'
-        Write-CMTraceLog -Message "App Usage: skipped, because the serial number couldn't be read, so the ledger can't be named." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because the serial number couldn't be read, so the ledger can't be named." -Type 3
         return
     }
     $Serial = [string]$Serial
@@ -11429,7 +12057,7 @@ function Invoke-AURun
     $Run.Result.CustomerMappingsHash = [string]$Mappings.CustomerHash
     switch ([string]$Mappings.CustomerSource)
     {
-        'Absent' { Write-CMTraceLog -Message 'App Usage: no customer mapping file, so only our rules apply.' -Component 'AppUsage' }
+        'Absent' { Write-AULog 'no customer mapping file, so only our rules apply.' }
         'TooLarge' { Add-AUStatusToken $Tokens 'InvalidCustomerMappings:TooLarge' }
         'Invalid'
         {
@@ -11441,13 +12069,13 @@ function Invoke-AURun
     if ([string]$Mappings.Source -eq 'None')
     {
         Add-AUStatusToken $Tokens 'MappingsUnavailable:Missing'
-        Write-CMTraceLog -Message 'App Usage: skipped, because our mapping rules are missing from the script.' -Component 'AppUsage' -Type 3
+        Write-AULog 'skipped, because our mapping rules are missing from the script.' -Type 3
         return
     }
     if ([string]::IsNullOrWhiteSpace([string]$Mappings.PowerStacksVersion))
     {
         Add-AUStatusToken $Tokens 'MappingsUnavailable:Invalid'
-        Write-CMTraceLog -Message "App Usage: skipped, because our mapping rules ($($Mappings.Source)) didn't load." -Component 'AppUsage' -Type 3
+        Write-AULog "skipped, because our mapping rules ($($Mappings.Source)) didn't load." -Type 3
         return
     }
     $Run.Mappings = $Mappings
@@ -11459,15 +12087,16 @@ function Invoke-AURun
         Add-AUStatusToken $Tokens 'AppUsageBusy'
         return
     }
-    if ($null -ne $Lock.Result) { Write-CMTraceLog -Message "App Usage: the work under the lock wrote unexpected output: $(Get-AUSafeLogText (@($Lock.Result) -join ' | '))" -Component 'AppUsage' -Type 2 }
+    if ($null -ne $Lock.Result) { Write-AULog "the work under the lock wrote unexpected output: $(Get-AUSafeLogText (@($Lock.Result) -join ' | '))" -Type 2 }
     if ($null -ne $Lock.Error)
     {
         Add-AUStatusToken $Tokens 'AppUsageFailed'
         Clear-AUResultData $Run.Result
-        Write-CMTraceLog -Message "App Usage: the run failed, so its usage results are blank: $(Get-AUSafeLogText $Lock.Error)" -Component 'AppUsage' -Type 3
+        Write-AULog "the run failed, so its usage results are blank: $(Get-AUSafeLogText $Lock.Error)" -Type 3
     }
 }#endfunction
 
+# BEGIN APPUSAGE CORE
 function New-AUResult
 {
     <#
@@ -11500,6 +12129,7 @@ function New-AUResult
         Timings              = [ordered]@{}
     })
 }#endfunction
+# END APPUSAGE CORE
 
 function Clear-AUResultData
 {
@@ -11516,6 +12146,13 @@ function Clear-AUResultData
     foreach ($Name in @('InventoryApps', 'AppFields', 'ExeEntries', 'UnmatchedExeCount', 'WatchingSince', 'ProfilesFound', 'ProfilesRead')) { $Result.$Name = $null }
 }#endfunction
 
+# The version of this App Usage code, and the number of its interface with the inventory script
+# (D56). The module's manifest carries the same version; the interface number changes only when
+# the functions the script calls change.
+# BEGIN APPUSAGE CORE
+$script:AUVersion = '20.1.0'
+$script:AUInterface = 20
+
 function New-AUDeviceColumns
 {
     <#
@@ -11523,7 +12160,7 @@ function New-AUDeviceColumns
     Returns the device columns for row 1, in the spec's order, named for the API mode (Get-AUColumnName).
 .DESCRIPTION
     AppUsageEnabled_b (true: metering was on), WatchingSince_t (Format-AUDate text, or $null),
-    AppUsageScriptVersion_s (the leading number of ScriptVersion), MappingsVersion_s,
+    AppUsageScriptVersion_s ($script:AUVersion, the version of this App Usage code), MappingsVersion_s,
     CustomerMappingsHash_s, UnmatchedExeCount_d, ProfilesFound_d, ProfilesRead_d, and
     AppUsageCollectionStatus_s. The run columns RunId_g,
     RowIndex_d, and RowCount_d are New-AURunRows's. Uses only what Constrained Language Mode allows.
@@ -11532,7 +12169,7 @@ function New-AUDeviceColumns
 .PARAMETER LogAPIMode
     The inventory's $LogAPIMode.
 .PARAMETER ScriptVersion
-    The inventory's $ScriptVersion.
+    The inventory's $ScriptVersion. Not used for a column since D56; kept so callers don't change.
 #>
     param (
         [pscustomobject]$Result,
@@ -11545,11 +12182,8 @@ function New-AUDeviceColumns
     $Columns = [ordered]@{}
     $Columns[(Get-AUColumnName 'AppUsageEnabled' 'b' $LogAPIMode)] = $true
     $Columns[(Get-AUColumnName 'WatchingSince' 't' $LogAPIMode)] = $Watching
-    # The leading number of $ScriptVersion ('19 - August 10, 2026' gives 19), as the samples show; a
-    # version with no leading number is sent as it is, trimmed.
-    $Version = ([string]$ScriptVersion).Trim()
-    if ($Version -match '^(\d+)') { $Version = $Matches[1] }
-    $Columns[(Get-AUColumnName 'AppUsageScriptVersion' 's' $LogAPIMode)] = $Version
+    # The version of this App Usage code (D56), the same from the built-in script and from the module.
+    $Columns[(Get-AUColumnName 'AppUsageScriptVersion' 's' $LogAPIMode)] = [string]$script:AUVersion
     $Columns[(Get-AUColumnName 'MappingsVersion' 's' $LogAPIMode)] = [string]$Result.MappingsVersion
     $Columns[(Get-AUColumnName 'CustomerMappingsHash' 's' $LogAPIMode)] = [string]$Result.CustomerMappingsHash
     $Columns[(Get-AUColumnName 'UnmatchedExeCount' 'd' $LogAPIMode)] = $Result.UnmatchedExeCount
@@ -11558,6 +12192,7 @@ function New-AUDeviceColumns
     $Columns[(Get-AUColumnName 'AppUsageCollectionStatus' 's' $LogAPIMode)] = [string]$Result.Status
     return $Columns
 }#endfunction
+# END APPUSAGE CORE
 
 function Invoke-AppUsage
 {
@@ -11566,10 +12201,10 @@ function Invoke-AppUsage
     Runs App Usage for this inventory run and returns what the App Inventory upload needs. Never
     throws, and writes nothing to the console (D28, D40).
 .DESCRIPTION
-    The caller runs it only when $CollectAppMetering is on. It reads the script settings
-    $MinFocusSecondsForUse, $CollectUWPInventory (Store and MSIX apps and their usage, D46),
-    $AppUsageCustomerMappingsPath, $ScriptVersion, $LogAPIMode (the device column names), and
-    $script:AppUsageMappingsEmbedded, and passes them down (F3).
+    The caller runs it only when $CollectAppMetering is on. It reads no variable of the calling
+    script (D56): the caller passes the inventory's settings as parameters, so the same code works
+    inside the script and as a module. It reads $script:AppUsageMappingsEmbedded, which is this
+    code's own, and passes everything down (F3).
     Order: the language mode first, because Constrained Language Mode blocks the .NET calls the rest
     needs (anything but FullLanguage: LanguageMode:<mode>; skipped, D37); then the OS build (below
     26200: UnsupportedOS, no snapshot, D42); then the mappings (Invoke-AURun); then, under the run
@@ -11591,7 +12226,7 @@ function Invoke-AppUsage
                          or App Usage didn't run; then the inventory uses its own read (D36).
       AppFields          Hashtable keyed by AppName (ignoring case) of the usage fields for each
                          InventoryApps entry (Get-AUAppUsage: AppLastUsedDate, AppUsageStatus,
-                         AppLastRanDate, AppInFocusSeconds, AppUsersWithUse, AppMatchedExeCount,
+                         AppLastRanDate, AppInFocusSeconds, AppUsersWithUse, AppMappedExeCount,
                          AppRunsAsService), or $null whenever InventoryApps is $null.
       ExeEntries         The ExeUsage blob entries (ConvertTo-AUExeUsage), or $null.
       UnmatchedExeCount  UnmatchedExeCount_d (Get-AUUnmatchedExeCount), or $null.
@@ -11611,11 +12246,30 @@ function Invoke-AppUsage
     The device's serial number for the ledger and outbox names; read from Win32_BIOS when not given.
 .PARAMETER ComputerName
     The computer name, used when the serial is blank.
+.PARAMETER ScriptVersion
+    The inventory's $ScriptVersion.
+.PARAMETER LogAPIMode
+    The inventory's $LogAPIMode, which names the device columns (Get-AUColumnName).
+.PARAMETER MinFocusSecondsForUse
+    The inventory's $MinFocusSecondsForUse; 1 when it isn't a number.
+.PARAMETER IncludeStoreApps
+    The inventory's $CollectUWPInventory: Store and MSIX apps and their usage (D46).
+.PARAMETER CustomerMappingsPath
+    The inventory's $AppUsageCustomerMappingsPath.
+.PARAMETER MappingsDir
+    The folder to read powerstacks-mappings.json from when no rules are embedded (D41): the
+    script's own folder for a source run, blank otherwise.
 #>
     param (
         [string]$RunId,
         [string]$Serial,
-        [string]$ComputerName = $env:COMPUTERNAME
+        [string]$ComputerName = $env:COMPUTERNAME,
+        [string]$ScriptVersion,
+        [string]$LogAPIMode,
+        [object]$MinFocusSecondsForUse,
+        [bool]$IncludeStoreApps,
+        [string]$CustomerMappingsPath,
+        [string]$MappingsDir
     )
 
     # The script's own preference (powershell.exe -File), whatever the caller's: under Stop, any
@@ -11637,7 +12291,7 @@ function Invoke-AppUsage
             $Result.StatusTokens = @("LanguageMode:$Mode", 'skipped')
             $Result.Status = "LanguageMode:$Mode; skipped"
             $Result.DeviceColumns = New-AUDeviceColumns -Result $Result -LogAPIMode $ApiMode -ScriptVersion $Version
-            Write-CMTraceLog -Message "App Usage: skipped, because the language mode is $Mode, not FullLanguage (D37)." -Component 'AppUsage' -Type 2
+            Write-AULog "skipped, because the language mode is $Mode, not FullLanguage (D37)." -Type 2
             return $Result
         }
 
@@ -11645,7 +12299,7 @@ function Invoke-AppUsage
         $Guid = [guid]::Empty
         if (-not [guid]::TryParse([string]$RunId, [ref]$Guid))
         {
-            if ($RunId) { Write-CMTraceLog -Message "App Usage: RunId '$RunId' isn't a GUID, so this run gets a new one." -Component 'AppUsage' -Type 2 }
+            if ($RunId) { Write-AULog "RunId '$RunId' isn't a GUID, so this run gets a new one." -Type 2 }
             $Guid = [guid]::NewGuid()
         }
         $Result = New-AUResult -RunId $Guid.ToString()
@@ -11656,11 +12310,11 @@ function Invoke-AppUsage
             Serial                   = [string]$Serial
             SerialGiven              = $PSBoundParameters.ContainsKey('Serial')
             ComputerName             = [string]$ComputerName
-            IncludeStore             = ($CollectUWPInventory -eq $true)
+            IncludeStore             = ($IncludeStoreApps -eq $true)
             MinFocusSeconds          = $MinFocus
-            CustomerMappingsPath     = [string]$AppUsageCustomerMappingsPath
+            CustomerMappingsPath     = [string]$CustomerMappingsPath
             Embedded                 = [string]$script:AppUsageMappingsEmbedded
-            BesideDir                = [string]$PSScriptRoot
+            BesideDir                = [string]$MappingsDir
             Mappings                 = $null
             CustomerRulesUnavailable = $false
             LedgerPath               = $null
@@ -11668,7 +12322,7 @@ function Invoke-AppUsage
             Timings                  = $Result.Timings
             Result                   = $Result
         }
-        Write-CMTraceLog -Message "App Usage: starting run $($Run.RunId) (Store apps $($Run.IncludeStore), focus floor $MinFocus s)." -Component 'AppUsage'
+        Write-AULog "starting run $($Run.RunId) (Store apps $($Run.IncludeStore), focus floor $MinFocus s)."
 
         try
         {
@@ -11676,14 +12330,14 @@ function Invoke-AppUsage
             $Stray = Invoke-AURun -Run $Run *>&1
             foreach ($Item in @($Stray))
             {
-                if ($null -ne $Item) { Write-CMTraceLog -Message "App Usage: unexpected output: $(Get-AUSafeLogText ([string]$Item))" -Component 'AppUsage' -Type 2 }
+                if ($null -ne $Item) { Write-AULog "unexpected output: $(Get-AUSafeLogText ([string]$Item))" -Type 2 }
             }
         }
         catch
         {
             Add-AUStatusToken $Run.Tokens 'AppUsageFailed'
             Clear-AUResultData $Result
-            Write-CMTraceLog -Message "App Usage: the run failed, so its usage results are blank: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3
+            Write-AULog "the run failed, so its usage results are blank: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3
         }
 
         $Result.StatusTokens = $Run.Tokens.ToArray()
@@ -11699,13 +12353,13 @@ function Invoke-AppUsage
         if ($null -ne $Result.ExeEntries) { $Exes = @($Result.ExeEntries).Count }
         $AppCount = 'none'
         if ($null -ne $Result.InventoryApps) { $AppCount = @($Result.InventoryApps).Count }
-        Write-CMTraceLog -Message "App Usage: run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmatched." -Component 'AppUsage'
+        Write-AULog "run $($Result.RunId) finished in $($Total.ElapsedMilliseconds) ms: $($Result.Status); inventory apps $AppCount, $Exes executable entries, $($Result.UnmatchedExeCount) unmapped."
         return $Result
     }
     catch
     {
         # Last resort: even the result couldn't be built normally. Plain types only, as in New-AUResult.
-        try { Write-CMTraceLog -Message "App Usage: failed before a result was built: $(Get-AUSafeLogText $_.Exception.Message)" -Component 'AppUsage' -Type 3 } catch { }
+        try { Write-AULog "failed before a result was built: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
         $Fallback = New-Object PSObject -Property ([ordered]@{
                 RunId = $RunId; Status = 'AppUsageFailed'; StatusTokens = @('AppUsageFailed'); InventoryApps = $null; AppFields = $null; ExeEntries = $null
                 UnmatchedExeCount = $null; WatchingSince = $null; ProfilesFound = $null; ProfilesRead = $null; MappingsVersion = ''; CustomerMappingsHash = ''
@@ -11720,34 +12374,51 @@ function Invoke-AppUsage
 # on; with it off, that section runs exactly version 19's code and calls none of them.
 
 # The usage fields on each installed-app entry, in the spec's order (Get-AUAppUsage).
-$script:AUAppFieldNames = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMatchedExeCount', 'AppRunsAsService')
+$script:AUAppFieldNames = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMappedExeCount', 'AppRunsAsService')
 
+# BEGIN APPUSAGE CORE
 function New-AUFailedResult
 {
     <#
 .SYNOPSIS
-    Returns an Invoke-AppUsage result for a run where Invoke-AppUsage itself failed: AppUsageFailed, no usage data, and the device columns.
+    Returns an Invoke-AppUsage result for a run where Invoke-AppUsage itself failed or couldn't be run: the status tokens given (AppUsageFailed by default), no usage data, and the device columns.
 .PARAMETER RunId
     The run's GUID.
 .PARAMETER LogAPIMode
     The inventory's $LogAPIMode.
 .PARAMETER ScriptVersion
     The inventory's $ScriptVersion.
+.PARAMETER StatusTokens
+    The status tokens to report, AppUsageFailed when not given. The modular script passes
+    ModuleUnavailable:<reason> when it has no module to run (D56). Tokens that aren't on
+    $script:AUStatusTokens give AppUsageFailed.
 #>
     param (
         [string]$RunId,
         [string]$LogAPIMode,
-        [string]$ScriptVersion
+        [string]$ScriptVersion,
+        [string[]]$StatusTokens = @('AppUsageFailed')
     )
 
     $Guid = [guid]::Empty
     if (-not [guid]::TryParse($RunId, [ref]$Guid)) { $Guid = [guid]::NewGuid() }
     $Result = New-AUResult -RunId $Guid.ToString()
-    $Result.Status = 'AppUsageFailed'
-    $Result.StatusTokens = @('AppUsageFailed')
+    $Tokens = @($StatusTokens | Where-Object { $_ })
+    if ($Tokens.Count -eq 0) { $Tokens = @('AppUsageFailed') }
+    try
+    {
+        $Result.Status = Format-AUStatus $Tokens
+        $Result.StatusTokens = $Tokens
+    }
+    catch
+    {
+        $Result.Status = 'AppUsageFailed'
+        $Result.StatusTokens = @('AppUsageFailed')
+    }
     $Result.DeviceColumns = New-AUDeviceColumns -Result $Result -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
     return $Result
 }#endfunction
+# END APPUSAGE CORE
 
 function Add-AUAppFields
 {
@@ -11887,7 +12558,7 @@ function Send-AUInventoryRun
     $Lock = Invoke-AUWithLock -Name $script:AUOutboxLockName -TimeoutSeconds $LockTimeoutSeconds -Body $Work
     if ($Lock.Acquired -ne $true)
     {
-        Write-CMTraceLog -Message 'App Usage: the outbox lock is held by another run, so this run sends its rows without the outbox.' -Component 'AppUsage' -Type 2
+        Write-AULog 'the outbox lock is held by another run, so this run sends its rows without the outbox.' -Type 2
         Add-AUStatusToken $State.Tokens 'OutboxSkipped'
         $State.OutboxDir = ''
         & $Work
@@ -11909,7 +12580,7 @@ function Send-AUInventoryRun
         Status     = $State.Status
         OutboxSent = $OutboxSent
     }
-    Write-CMTraceLog -Message "App Usage: run $RunId sent $($Outcome.Sent) of $RowCount App Inventory row(s), $($Outcome.SentBytes) bytes; $($Outcome.Saved) saved to the outbox; $OutboxSent outbox row(s) sent first. Status: $($Outcome.Status)" -Component 'AppUsage'
+    Write-AULog "run $RunId sent $($Outcome.Sent) of $RowCount App Inventory row(s), $($Outcome.SentBytes) bytes; $($Outcome.Saved) saved to the outbox; $OutboxSent outbox row(s) sent first. Status: $($Outcome.Status)"
     return $Outcome
 }#endfunction
 
@@ -11939,6 +12610,293 @@ function Format-AUInventoryResponse
     return "Sent $($Outcome.Sent) of $Rows "
 }#endfunction
 #endregion APPUSAGE
+
+#region APPUSAGELOADER
+# The modular script's loader (D56). The modular script has only the core blocks of the App Usage
+# code; the rest comes from the PowerStacks.Intune.AppUsage module on the device. These functions
+# find the newest version there that this script accepts, check its signature, and load it. The
+# release build empties this region in the built-in script. Keep this region ASCII.
+
+$script:AUModuleName = 'PowerStacks.Intune.AppUsage'
+# The only files a version folder may hold. PSGetModuleInfo.xml is the note PowerShellGet leaves in
+# a folder it installed; PowerShell never runs it.
+$script:AUModuleCodeFiles = @('PowerStacks.Intune.AppUsage.psd1', 'PowerStacks.Intune.AppUsage.psm1')
+$script:AUModuleOtherFiles = @('PSGetModuleInfo.xml')
+# Manifest keys that would make PowerShell load something besides the module's own .psm1.
+$script:AUModuleForbiddenKeys = @('ScriptsToProcess', 'NestedModules', 'RequiredAssemblies', 'RequiredModules', 'TypesToProcess', 'FormatsToProcess')
+
+function Get-AUModulesRoot
+{
+    <#
+.SYNOPSIS
+    Returns the all-users modules folder, C:\Program Files\WindowsPowerShell\Modules: the only place
+    the script loads the module from, because only administrators and SYSTEM can write there.
+#>
+    return (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell\Modules')
+}#endfunction
+
+function Test-AUModuleFolderTrusted
+{
+    <#
+.SYNOPSIS
+    Tests whether a folder may hold the module: it exists, it's a real folder (not a junction or
+    another link), and it's under the trusted root.
+.PARAMETER Path
+    The folder.
+.PARAMETER Root
+    The trusted root: Program Files, which only administrators and SYSTEM can write. Tests give
+    another folder.
+#>
+    param (
+        [string]$Path,
+        [string]$Root = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+        $Full = [IO.Path]::GetFullPath($Path)
+        if ([string]::IsNullOrWhiteSpace($Root)) { return $false }
+        $Under = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+        if (-not $Full.StartsWith($Under, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $Item = Get-Item -LiteralPath $Full -Force -ErrorAction Stop
+        if (-not $Item.PSIsContainer) { return $false }
+        if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        return $true
+    }
+    catch { return $false }
+}#endfunction
+
+function Test-AUSignerMatch
+{
+    <#
+.SYNOPSIS
+    Tests whether a signing certificate is the trusted signer: its thumbprint equals the signer, or
+    the signer (an Artifact Signing certificate profile ID) is one of its enhanced key usages.
+.PARAMETER Certificate
+    The signer certificate of a signature.
+.PARAMETER Signer
+    The trusted signer, as Test-AUSettings returned it.
+#>
+    param (
+        [object]$Certificate,
+        [string]$Signer
+    )
+
+    if ($null -eq $Certificate -or [string]::IsNullOrWhiteSpace($Signer)) { return $false }
+    if ($Signer -match '^[0-9A-Fa-f]{40}$') { return ([string]$Certificate.Thumbprint -eq $Signer) }
+    foreach ($Extension in @($Certificate.Extensions))
+    {
+        if ($Extension -isnot [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) { continue }
+        foreach ($Usage in $Extension.EnhancedKeyUsages)
+        {
+            if ([string]$Usage.Value -ceq $Signer) { return $true }
+        }
+    }
+    return $false
+}#endfunction
+
+function Test-AUModuleSignature
+{
+    <#
+.SYNOPSIS
+    Tests whether a module version folder may be loaded: it holds only the module's two code files,
+    both carry a valid, time-stamped signature of the trusted signer, and the manifest loads nothing
+    but the module's own .psm1. Logs why a folder is refused. Never throws.
+.PARAMETER Folder
+    The version folder.
+.PARAMETER Signer
+    The trusted signer: a certificate thumbprint or an Artifact Signing certificate profile ID.
+#>
+    param (
+        [string]$Folder,
+        [string]$Signer
+    )
+
+    $Label = Split-Path -Leaf $Folder
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Signer)) { Write-AULog "module version $Label isn't used: no trusted signer is set." -Type 2; return $false }
+        $Items = @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop)
+        foreach ($Item in $Items)
+        {
+            if ($Item.PSIsContainer -or ((@($script:AUModuleCodeFiles) + @($script:AUModuleOtherFiles)) -notcontains $Item.Name))
+            {
+                Write-AULog "module version $Label isn't used: its folder holds something besides the module's own files." -Type 2
+                return $false
+            }
+        }
+        foreach ($File in $script:AUModuleCodeFiles)
+        {
+            $Path = Join-Path $Folder $File
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Write-AULog "module version $Label isn't used: $File isn't there." -Type 2; return $false }
+            $Signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            if ([string]$Signature.Status -ne 'Valid') { Write-AULog "module version $Label isn't used: the signature of $File is $($Signature.Status)." -Type 2; return $false }
+            if ($null -eq $Signature.TimeStamperCertificate) { Write-AULog "module version $Label isn't used: the signature of $File has no time stamp." -Type 2; return $false }
+            if (-not (Test-AUSignerMatch $Signature.SignerCertificate $Signer)) { Write-AULog "module version $Label isn't used: $File isn't signed by the trusted signer." -Type 2; return $false }
+        }
+        $Manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $Folder $script:AUModuleCodeFiles[0]) -ErrorAction Stop
+        foreach ($Key in $script:AUModuleForbiddenKeys)
+        {
+            if ($Manifest.ContainsKey($Key)) { Write-AULog "module version $Label isn't used: its manifest has $Key." -Type 2; return $false }
+        }
+        if ([string]$Manifest.RootModule -ne $script:AUModuleCodeFiles[1]) { Write-AULog "module version $Label isn't used: its manifest names another root module." -Type 2; return $false }
+        if ([string]$Manifest.ModuleVersion -ne $Label) { Write-AULog "module version $Label isn't used: its manifest gives another version." -Type 2; return $false }
+        return $true
+    }
+    catch
+    {
+        try { Write-AULog "module version $Label isn't used: it couldn't be checked: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $false
+    }
+}#endfunction
+
+function Find-AUInstalledModule
+{
+    <#
+.SYNOPSIS
+    Finds the newest module version on the device that this script accepts and that passes the
+    signature check. Never throws.
+.DESCRIPTION
+    A version is accepted when its first number is the interface number and it's at or above the
+    minimum. Returns ManifestPath and Version, or ManifestPath $null with Reason: NotInstalled (no
+    module there, or its folder isn't a real folder under Program Files), VersionUnsupported (only
+    versions outside the range), or SignatureInvalid (versions in range, none passes).
+.PARAMETER ModulesRoot
+    The modules folder (Get-AUModulesRoot).
+.PARAMETER Interface
+    $script:AUInterface.
+.PARAMETER MinimumVersion
+    $script:AUVersion: the module version this script was built with.
+.PARAMETER Signer
+    The trusted signer.
+.PARAMETER TrustedRoot
+    The folder the module must be under: Program Files. Tests give another folder.
+#>
+    param (
+        [string]$ModulesRoot,
+        [int]$Interface,
+        [version]$MinimumVersion,
+        [string]$Signer,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    $Result = [pscustomobject]@{ ManifestPath = $null; Version = $null; Reason = 'NotInstalled' }
+    try
+    {
+        $Base = Join-Path $ModulesRoot $script:AUModuleName
+        if (-not (Test-Path -LiteralPath $Base)) { return $Result }
+        if (-not (Test-AUModuleFolderTrusted -Path $Base -Root $TrustedRoot))
+        {
+            Write-AULog "the module folder isn't used: it isn't a real folder under Program Files." -Type 2
+            return $Result
+        }
+        $Versions = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($Item in @(Get-ChildItem -LiteralPath $Base -Force -ErrorAction Stop))
+        {
+            $Parsed = $null
+            if ($Item.PSIsContainer -and $Item.Name -match '^\d+\.\d+\.\d+$' -and [version]::TryParse($Item.Name, [ref]$Parsed)) { $Versions.Add([pscustomobject]@{ Version = $Parsed; Path = $Item.FullName }) }
+        }
+        if ($Versions.Count -eq 0) { return $Result }
+        $InRange = @($Versions | Where-Object { $_.Version.Major -eq $Interface -and $_.Version -ge $MinimumVersion } | Sort-Object -Property Version -Descending)
+        if ($InRange.Count -eq 0)
+        {
+            Write-AULog "no module version on the device is one this script accepts ($Interface.x at or above $MinimumVersion): $(@($Versions | ForEach-Object { $_.Version.ToString() }) -join ', ')." -Type 2
+            $Result.Reason = 'VersionUnsupported'
+            return $Result
+        }
+        $Result.Reason = 'SignatureInvalid'
+        foreach ($Candidate in $InRange)
+        {
+            if (-not (Test-AUModuleFolderTrusted -Path $Candidate.Path -Root $TrustedRoot))
+            {
+                Write-AULog "module version $($Candidate.Version) isn't used: its folder isn't a real folder under Program Files." -Type 2
+                continue
+            }
+            if (Test-AUModuleSignature -Folder $Candidate.Path -Signer $Signer)
+            {
+                $Result.ManifestPath = Join-Path $Candidate.Path $script:AUModuleCodeFiles[0]
+                $Result.Version = $Candidate.Version
+                $Result.Reason = ''
+                return $Result
+            }
+        }
+        return $Result
+    }
+    catch
+    {
+        try { Write-AULog "the module couldn't be looked for: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $Result
+    }
+}#endfunction
+
+function Import-AUModule
+{
+    <#
+.SYNOPSIS
+    Loads a checked module version by the full path of its manifest and connects it to this script's
+    logger. Returns $true when it loaded and is the interface this script expects. Never throws.
+.PARAMETER ManifestPath
+    The manifest Find-AUInstalledModule returned.
+.PARAMETER Log
+    This script's Write-CMTraceLog, as ${function:Write-CMTraceLog}.
+#>
+    param (
+        [string]$ManifestPath,
+        [scriptblock]$Log
+    )
+
+    try
+    {
+        Import-Module -Name $ManifestPath -Force -DisableNameChecking -ErrorAction Stop
+        $Answer = Initialize-AUModule -Log $Log
+        if ($null -eq $Answer -or [int]$Answer.Interface -ne [int]$script:AUInterface) { throw "the module answered with interface '$($Answer.Interface)', not $($script:AUInterface)." }
+        # The module is loaded whether or not this line can be written.
+        try { Write-AULog "loaded the App Usage module, version $($Answer.Version)." } catch { }
+        return $true
+    }
+    catch
+    {
+        try { Write-AULog "the App Usage module didn't load: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+        try { Remove-Module -Name $script:AUModuleName -Force -ErrorAction SilentlyContinue } catch { }
+        return $false
+    }
+}#endfunction
+
+function Initialize-AUEngine
+{
+    <#
+.SYNOPSIS
+    Makes the App Usage code available to the modular script: finds, checks, and loads the module.
+    Never throws.
+.DESCRIPTION
+    Returns Ready ($true when Invoke-AppUsage can be called) and Tokens (ModuleUnavailable:<reason>
+    when not ready: NotInstalled, VersionUnsupported, SignatureInvalid, or LoadFailed).
+.PARAMETER Signer
+    The trusted signer, as Test-AUSettings returned it; blank when the setting is wrong.
+#>
+    param (
+        [string]$Signer
+    )
+
+    try
+    {
+        $Found = Find-AUInstalledModule -ModulesRoot (Get-AUModulesRoot) -Interface ([int]$script:AUInterface) -MinimumVersion ([version]$script:AUVersion) -Signer $Signer
+        if (-not $Found.ManifestPath)
+        {
+            Write-AULog "no App Usage module can be used ($($Found.Reason)), so App Usage doesn't run and the inventory uses its own app read." -Type 2
+            return [pscustomobject]@{ Ready = $false; Tokens = @("ModuleUnavailable:$($Found.Reason)") }
+        }
+        if (Import-AUModule -ManifestPath $Found.ManifestPath -Log ${function:Write-CMTraceLog}) { return [pscustomobject]@{ Ready = $true; Tokens = @() } }
+        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+    }
+    catch
+    {
+        try { Write-AULog "the App Usage module couldn't be made ready: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
+        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+    }
+}#endfunction
+#endregion APPUSAGELOADER
 
 #region script
 
@@ -12620,29 +13578,119 @@ if ($CollectAppInventory)
     # App Usage (software metering) runs only with $CollectAppMetering on. With it off, this section
     # runs exactly version 19's code. No App Usage failure stops or changes the inventory, and the
     # exit code is the inventory's (D28); App Usage's result goes in AppUsageCollectionStatus_s.
-    $AUResult = $null
-    if ($CollectAppMetering)
+    # The App Usage settings are checked before they're used (D56): a wrong one is logged with how to
+    # fix it, its safe default is used, and the status gets ConfigInvalid:<setting>. Nothing here can
+    # stop the inventory. While $CollectAppMetering is a real $false, nothing else is checked, and a
+    # wrong $CollectAppMetering counts as off, so its error is in the log only.
+    $AUSettingTokens = @()
+    # The modular script (D56) doesn't hold the App Usage code: Invoke-AppUsage comes from the
+    # PowerStacks.Intune.AppUsage module, which is trusted only when the signer below signed it.
+    $AUModular = -not (Test-Path -LiteralPath function:Invoke-AppUsage)
+    $AUModuleSigner = ''
+    try
     {
-        Write-CMTraceLog "App Usage is on, calling Invoke-AppUsage..."
+        $AUSettingNames = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
+        if ($AUModular) { $AUSettingNames += 'AppUsageModuleSigner' }
+        $AURawSettings = @{}
+        foreach ($AUSettingName in $AUSettingNames)
+        {
+            $AUVariable = Get-Variable -Name $AUSettingName -ErrorAction SilentlyContinue
+            if ($null -ne $AUVariable) { $AURawSettings[$AUSettingName] = $AUVariable.Value }
+        }
+        $AUChecked = Test-AUSettings -Settings $AURawSettings -Names $AUSettingNames
+        $CollectAppMetering = ($AUChecked.Values['CollectAppMetering'] -eq $true)
+        if ($CollectAppMetering)
+        {
+            $MinFocusSecondsForUse = $AUChecked.Values['MinFocusSecondsForUse']
+            $AppUsageCustomerMappingsPath = $AUChecked.Values['AppUsageCustomerMappingsPath']
+            if ($AUModular) { $AUModuleSigner = [string]$AUChecked.Values['AppUsageModuleSigner'] }
+        }
+        $AUSettingTokens = @($AUChecked.Tokens)
+    }
+    catch
+    {
+        Write-CMTraceLog "App Usage settings could not be checked, so they are used as they are: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+    }
+
+    $AUResult = $null
+    $AUNoEngine = $false
+    if ($CollectAppMetering -and $AUModular)
+    {
+        # No App Usage code in this script: find, check, and load the module. When none can be used,
+        # App Usage doesn't run, the inventory uses its own app read and upload, and the row
+        # carries ModuleUnavailable:<reason>.
+        $AUEngineTokens = @('ModuleUnavailable:LoadFailed')
         try
         {
-            $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName
+            $AUEngine = Initialize-AUEngine -Signer $AUModuleSigner
+            if ($AUEngine.Ready) { $AUEngineTokens = @() } else { $AUEngineTokens = @($AUEngine.Tokens) }
         }
         catch
         {
-            Write-CMTraceLog "App Usage failed, so the inventory uses its own read: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
-            $AUResult = $null
+            Write-CMTraceLog "The App Usage module could not be loaded: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
         }
-        if ($null -eq $AUResult -or $null -eq $AUResult.DeviceColumns)
+        if ($AUEngineTokens.Count -gt 0)
         {
+            $AUNoEngine = $true
             try
             {
-                $AUResult = New-AUFailedResult -RunId $(if ($AUResult) { $AUResult.RunId } else { '' }) -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
+                $AUResult = New-AUFailedResult -RunId '' -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion -StatusTokens $AUEngineTokens
             }
             catch
             {
                 Write-CMTraceLog "App Usage result could not be built: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
                 $AUResult = $null
+            }
+        }
+    }
+    if ($CollectAppMetering)
+    {
+        if (-not $AUNoEngine)
+        {
+            Write-CMTraceLog "App Usage is on, calling Invoke-AppUsage..."
+            try
+            {
+                $AUResult = Invoke-AppUsage -RunId ([guid]::NewGuid().ToString()) -ComputerName $ComputerName -ScriptVersion $ScriptVersion -LogAPIMode $LogAPIMode -MinFocusSecondsForUse $MinFocusSecondsForUse -IncludeStoreApps ($CollectUWPInventory -eq $true) -CustomerMappingsPath $AppUsageCustomerMappingsPath -MappingsDir $PSScriptRoot
+            }
+            catch
+            {
+                Write-CMTraceLog "App Usage failed, so the inventory uses its own read: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+                $AUResult = $null
+            }
+            if ($null -eq $AUResult -or $null -eq $AUResult.DeviceColumns)
+            {
+                try
+                {
+                    $AUResult = New-AUFailedResult -RunId $(if ($AUResult) { $AUResult.RunId } else { '' }) -LogAPIMode $LogAPIMode -ScriptVersion $ScriptVersion
+                }
+                catch
+                {
+                    Write-CMTraceLog "App Usage result could not be built: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
+                    $AUResult = $null
+                }
+            }
+        }
+        if ($AUResult -and $AUSettingTokens.Count -gt 0)
+        {
+            # The wrong settings go in the status, after what the run itself reported.
+            try
+            {
+                # The run's own values are kept as they are, never checked against this script's
+                # list: the modular script accepts a newer module, which can report values this
+                # script doesn't know. Only the setting values, which are this script's, are checked.
+                $AUTokenList = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($AUToken in @($AUResult.StatusTokens))
+                {
+                    if (-not [string]::IsNullOrWhiteSpace($AUToken) -and $AUToken -cne 'OK' -and -not $AUTokenList.Contains($AUToken)) { $AUTokenList.Add($AUToken) }
+                }
+                foreach ($AUToken in @($AUSettingTokens)) { Add-AUStatusToken $AUTokenList $AUToken }
+                $AUResult.StatusTokens = $AUTokenList.ToArray()
+                $AUResult.Status = ($AUResult.StatusTokens -join '; ')
+                if ($AUResult.DeviceColumns) { $AUResult.DeviceColumns[(Get-AUColumnName 'AppUsageCollectionStatus' 's' $LogAPIMode)] = $AUResult.Status }
+            }
+            catch
+            {
+                Write-CMTraceLog "App Usage setting problems could not be added to the status: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
             }
         }
         if ($AUResult)
@@ -12680,7 +13728,7 @@ if ($CollectAppInventory)
         $AppArray = @(ConvertTo-AUAppArray -Apps $MyApps)
     }
 
-    if ($AUResult)
+    if ($AUResult -and -not $AUNoEngine)
     {
         # The usage fields on each entry; blank when App Usage has none for this run.
         try
@@ -12700,7 +13748,7 @@ if ($CollectAppInventory)
     # With metering on, the run's rows go through the outbox and split runs (D44): one row when it
     # fits, more when it doesn't, so a large device never hits the 10-chunk limit below (F45).
     $AUInventorySent = $false
-    if ($AUResult)
+    if ($AUResult -and -not $AUNoEngine)
     {
         Write-CMTraceLog "Building the App Inventory rows with App Usage..."
         try
@@ -12796,6 +13844,16 @@ if ($CollectAppInventory)
         $MainApp = New-Object -TypeName PSObject
         $MainApp | Add-Member -MemberType NoteProperty -Name "ComputerName$(if($LogAPIMode -eq "LogIngestionAPI"){"_s"})" -Value "$ComputerName" -Force
         $MainApp | Add-Member -MemberType NoteProperty -Name "ManagedDeviceID$(if($LogAPIMode -eq "LogIngestionAPI"){"_g"})" -Value "$ManagedDeviceID" -Force
+
+        if ($AUNoEngine -and $AUResult -and $AUResult.DeviceColumns)
+        {
+            # The modular script with no module to run (D56): the row is version 19's, plus the App
+            # Usage device columns, so the status reaches the workspace.
+            foreach ($AUColumn in $AUResult.DeviceColumns.Keys)
+            {
+                $MainApp | Add-Member -MemberType NoteProperty -Name $AUColumn -Value $AUResult.DeviceColumns[$AUColumn] -Force
+            }
+        }
 
         Write-CMTraceLog "Adding app inventory chunks to the upload object..."
         $i = 0

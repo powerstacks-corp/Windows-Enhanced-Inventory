@@ -122,7 +122,6 @@ BeforeAll {
             FirstSeen              = $script:Watching
             Counted                = @{}
             ArchivedFocus          = [double]0
-            ArchivedInput          = [double]0
             LastFocusOrInputTime   = $null
             LastInteractiveRunTime = $null
             LastRanTime            = $null
@@ -164,10 +163,14 @@ BeforeAll {
             [hashtable]$Known = $null,
             [object]$WatchingSince = $script:Watching,
             [hashtable]$ScopeRead = (New-TestScopeRead),
-            [bool]$CollectionOk = $true
+            [bool]$CollectionOk = $true,
+            [hashtable]$ComponentApps = $null
         )
         if ($null -eq $Known) { $Known = Get-AUKnownExes $Apps @{} $null $Entries }
-        return Get-AUAppUsage -Entries $Entries -InventoryApps @(ConvertTo-TestInventory $Apps) -KnownExesByApp $Known -WatchingSince $WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $CollectionOk
+        # ComponentApps only when a test gives it (D53 e).
+        $More = @{}
+        if ($null -ne $ComponentApps) { $More['ComponentApps'] = $ComponentApps }
+        return Get-AUAppUsage -Entries $Entries -InventoryApps @(ConvertTo-TestInventory $Apps) -KnownExesByApp $Known -WatchingSince $WatchingSince -ScopeRead $ScopeRead -Apps $Apps -CollectionOk $CollectionOk @More
     }
 
     function New-TestKnown([hashtable]$Values)
@@ -196,10 +199,10 @@ BeforeAll {
         return $Result
     }
 
-    $script:AppFields = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMatchedExeCount', 'AppRunsAsService')
+    $script:AppFields = @('AppLastUsedDate', 'AppUsageStatus', 'AppLastRanDate', 'AppInFocusSeconds', 'AppUsersWithUse', 'AppMappedExeCount', 'AppRunsAsService')
     $script:ExeFields = @('ExeInfo', 'ExeName', 'RunPath', 'LocationClass', 'FileDescription', 'FileProductName', 'FileCompanyName', 'FileVersion', 'ProductVersion', 'FactsVerified',
         'EvidenceCompanyName', 'EvidenceProductName', 'EvidenceSource', 'Subsystem', 'Role', 'ClassificationRuleId', 'ResolvedAppName', 'TargetPattern', 'Publisher', 'ProductCode',
-        'MatchSection', 'MatchRuleId', 'InstallStatus', 'FirstSeen', 'LastUsedTime', 'LastRanTime', 'InFocusSeconds', 'UsersWithUse', 'RanAsSystemOnly')
+        'MappingSection', 'MappingRuleId', 'InstallStatus', 'FirstSeen', 'LastUsedTime', 'LastRanTime', 'InFocusSeconds', 'UsersWithUse', 'RanAsSystemOnly')
 }
 
 Describe 'Get-AUAppUsage across users (D19)' {
@@ -216,7 +219,7 @@ Describe 'Get-AUAppUsage across users (D19)' {
         $value.AppUsageStatus | Should -BeExactly 'Used'
         $value.AppLastRanDate | Should -BeExactly '2026-11-21T09:45:12.0000000Z'
         $value.AppInFocusSeconds | Should -Be 240
-        $value.AppMatchedExeCount | Should -Be 1
+        $value.AppMappedExeCount | Should -Be 1
         $value.AppRunsAsService | Should -BeFalse
     }
 
@@ -280,12 +283,12 @@ Describe 'Get-AUAppUsage across users (D19)' {
         $value.AppLastRanDate | Should -BeNullOrEmpty
         $value.AppInFocusSeconds | Should -Be 0
         $value.AppUsersWithUse | Should -Be 0
-        $value.AppMatchedExeCount | Should -Be 0
+        $value.AppMappedExeCount | Should -Be 0
         $value.AppRunsAsService | Should -BeFalse
     }
 
-    It 'is NotCovered when no exe is known for it' {
-        (Invoke-TestAppUsage)['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NotCovered'
+    It 'is NoExeMapped when no exe is known for it' {
+        (Invoke-TestAppUsage)['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
     }
 
     It 'leaves every field blank, never NotUsed, when App Usage failed (F24)' {
@@ -310,7 +313,7 @@ Describe 'Get-AUAppUsage across users (D19)' {
         $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
         $value = (Invoke-TestAppUsage -Entries @($entry) -Apps $apps)['Contoso Notes']
         $value.AppUsageStatus | Should -BeExactly 'Used'
-        $value.AppMatchedExeCount | Should -Be 1
+        $value.AppMappedExeCount | Should -Be 1
     }
 
     It 'leaves out a date that is not UTC instead of throwing' {
@@ -329,10 +332,10 @@ Describe 'Get-AUAppUsage with a target resolved among siblings (D47, F11, I2)' {
         $target = New-TestTarget 'Contoso Tool' @{ MatchSection = 'Retained'; RetainedFrom = 'PowerStacks'; MatchRuleId = $RuleId; RuleType = 'arpCompare'; InstalledStateDependent = $true }
         $tool = New-TestUsedEntry $script:Today @{ ExeInfo = '!!tool.exe!2026/09/15:00:00:00!aaaa1!'; ExeName = 'tool.exe'; Target = $target; InstallStatus = 'NotInstalled' }
         $value = (Invoke-TestAppUsage -Entries @($tool) -Apps $apps)['Contoso Tool (x86)']
-        $value.AppUsageStatus | Should -BeExactly 'NotCovered'
+        $value.AppUsageStatus | Should -BeExactly 'NoExeMapped'
         $value.AppLastUsedDate | Should -BeNullOrEmpty
         $value.AppInFocusSeconds | Should -Be 0
-        $value.AppMatchedExeCount | Should -Be 0
+        $value.AppMappedExeCount | Should -Be 0
     }
 }
 
@@ -340,7 +343,7 @@ Describe 'Get-AUAppUsage Ambiguous (D30, D47)' {
     BeforeAll {
         $script:ViewerApps = @((New-TestApp 'Contoso Viewer'), (New-TestApp 'Contoso Viewer Pro'))
         $script:ViewerKnown = New-TestKnown @{ 'Contoso Viewer' = 'viewer.exe'; 'Contoso Viewer Pro' = 'viewerpro.exe' }
-        $script:Unresolved = New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')) }
+        $script:Unresolved = New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')) }
     }
 
     It 'is Ambiguous, never NotUsed, for each candidate of an unresolved exe that ran' {
@@ -350,7 +353,7 @@ Describe 'Get-AUAppUsage Ambiguous (D30, D47)' {
         $result['Contoso Viewer'].AppUsersWithUse | Should -Be 0
     }
 
-    It 'is Ambiguous even when the candidate has no known exes (over NotCovered)' {
+    It 'is Ambiguous even when the candidate has no known exes (over NoExeMapped)' {
         $result = Invoke-TestAppUsage -Entries @($script:Unresolved) -Apps $script:ViewerApps -Known (New-TestKnown @{})
         $result['Contoso Viewer'].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
@@ -371,7 +374,7 @@ Describe 'Get-AUAppUsage known exe that ran unmatched (D30)' {
         # so it stays unmatched with no candidates.
         function New-TestUnmatchedRun([string]$ExeName = 'alpha.exe', [hashtable]$Values = @{})
         {
-            $Base = @{ UserSid = $script:UserB; UserType = 'Domain'; ExeInfo = "!!$ExeName!2026/11/01:00:00:00!77777!"; ExeName = $ExeName; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved); Facts = (New-TestFacts @{ ExeName = $ExeName; FactsVerified = $false; FileVersion = $null; FileCompanyName = $null }); FactsVerified = $false; FocusTotal = [double]600 }
+            $Base = @{ UserSid = $script:UserB; UserType = 'Domain'; ExeInfo = "!!$ExeName!2026/11/01:00:00:00!77777!"; ExeName = $ExeName; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); Facts = (New-TestFacts @{ ExeName = $ExeName; FactsVerified = $false; FileVersion = $null; FileCompanyName = $null }); FactsVerified = $false; FocusTotal = [double]600 }
             foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
             return New-TestUsedEntry $script:Today $Base
         }
@@ -397,7 +400,7 @@ Describe 'Get-AUAppUsage known exe that ran unmatched (D30)' {
         $entries = @($old, $run)
         $value = (Invoke-TestAppUsage -Entries $entries -Apps $script:AlphaApps -Known (Get-AUKnownExes $script:AlphaApps @{} $null $entries))['Contoso Alpha']
         $value.AppUsageStatus | Should -BeExactly 'Ambiguous'
-        $value.AppMatchedExeCount | Should -Be 1
+        $value.AppMappedExeCount | Should -Be 1
     }
 
     It 'matches an unmatched run against a wildcard exeName with -like' {
@@ -484,14 +487,16 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         $script:Insiders = New-TestApp 'Microsoft Visual Studio Code - Insiders (User)' 'Microsoft Corporation' @{ Scope = $script:UserA; InstallLocation = 'C:\Users\a\AppData\Local\Programs\Microsoft VS Code Insiders\' }
 
         # An entry user A used today, matched and classified the way Invoke-AppUsage does it.
-        function New-TestRuleEntry([pscustomobject]$Facts, [object[]]$Apps, [pscustomobject]$Mappings = $script:Shipped)
+        function New-TestRuleEntry([pscustomobject]$Facts, [object[]]$Apps, [pscustomobject]$Mappings = $script:Shipped, [hashtable]$Values = @{})
         {
             $Identity = Resolve-AUIdentity -Facts $Facts -Mappings $Mappings -InstalledApps $Apps
             $Target = Resolve-AUTarget -Identity $Identity -StoredTarget $null -Mappings $Mappings
             $Classification = Get-AUClassification -Facts $Facts -Mappings $Mappings -MatchSection $Target.MatchSection
             $Role = Get-AURole -Facts $Facts -Target $Target -Classification $Classification -InstalledApps $Apps
             $Exe = [string]$Facts.ExeName
-            return New-TestUsedEntry $script:Today @{ ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; Facts = $Facts; FactsVerified = $Facts.FactsVerified; Target = $Target; Classification = $Classification; Role = $Role }
+            $Entry = @{ ExeInfo = "!!$Exe!2026/11/01:00:00:00!1a2b!"; ExeName = $Exe; Facts = $Facts; FactsVerified = $Facts.FactsVerified; Target = $Target; Classification = $Classification; Role = $Role }
+            foreach ($Key in $Values.Keys) { $Entry[$Key] = $Values[$Key] }
+            return New-TestUsedEntry $script:Today $Entry
         }
 
         function New-TestCodeFacts([string]$Exe, [string]$Folder, [string]$Product)
@@ -510,8 +515,14 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
     It 'reports VS Code Insiders Used, never NotUsed, when it is the only VS Code and in daily use (Critical 1)' {
         $apps = @($script:Insiders)
         $insiders = New-TestRuleEntry (New-TestCodeFacts 'Code - Insiders.exe' 'Microsoft VS Code Insiders' 'Visual Studio Code - Insiders') $apps
-        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-vscode-insiders-1'
+        # Its own install folder maps it first (Ruling 11); the named rule maps it when there's none.
+        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
         (Get-TestRuleUsage @($insiders) $apps)[$script:Insiders.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
+        $noFolder = $script:Insiders.PSObject.Copy()
+        $noFolder.InstallLocation = $null
+        $insiders = New-TestRuleEntry (New-TestCodeFacts 'Code - Insiders.exe' 'Microsoft VS Code Insiders' 'Visual Studio Code - Insiders') @($noFolder)
+        $insiders.Target.MatchRuleId | Should -BeExactly 'ps-vscode-insiders-1'
+        (Get-TestRuleUsage @($insiders) @($noFolder))[$noFolder.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
     }
 
     It 'credits stable VS Code and Insiders each with their own use when both are installed' {
@@ -538,21 +549,73 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         $usage['Microsoft Office Professional Plus 2016'].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
-    It 'is NotCovered, never NotUsed, for Office LTSC 2021 when Word is matched to Microsoft 365 Apps, which is not installed (A2)' {
+    It 'is NoExeMapped, never NotUsed, for Office LTSC 2021 when Word is matched to Microsoft 365 Apps, which is not installed (A2)' {
+        # No InstallLocation, so ps-own-folder can't map Word and the named Microsoft 365 Apps rule does.
+        $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation'))
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
+        $word = New-TestRuleEntry $facts $apps
+        $word.Target.MatchRuleId | Should -BeExactly 'ps-m365apps-1'
+        $usage = Get-TestRuleUsage @($word) $apps
+        $usage['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+    }
+
+    It 'reports Office LTSC 2021 and Visio LTSC Ambiguous when they tie on Word''s folder and the Microsoft 365 Apps rule finds no installed app (Task 3 carry-over)' {
+        $office = 'C:\Program Files\Microsoft Office'
+        $ltsc = New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $visio = New-TestApp 'Microsoft Visio LTSC Professional 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $apps = @($ltsc, $visio)
+        $wordPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = $wordPath; LocationClass = (Get-AULocationClass $wordPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
+        $word = New-TestRuleEntry $facts $apps
+        # While the folder tie is pending, a rule with no installed app is no hit (the ruling).
+        $word.Target.MatchSection | Should -BeExactly 'None'
+        $word.Target.MatchRuleId | Should -BeNullOrEmpty
+        @($word.Target.CandidateTargets) | Should -Be @($ltsc.DisplayName, $visio.DisplayName)
+        $usage = Get-TestRuleUsage @($word) $apps
+        $usage[$ltsc.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
+        $usage[$visio.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'maps Word to Office LTSC 2021 by its install folder before the Microsoft 365 Apps rule (Ruling 11)' {
         $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft Office' }))
         $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.14332.20800'; ProductVersion = '16.0.14332.20800' }
         $word = New-TestRuleEntry $facts $apps
-        $usage = Get-TestRuleUsage @($word) $apps
-        $usage['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        $word.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $word.Target.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
+        (Get-TestRuleUsage @($word) $apps)['Microsoft Office LTSC Professional Plus 2021 - en-us'].AppUsageStatus | Should -BeExactly 'Used'
     }
 
-    It 'keeps Microsoft 365 Apps NotUsed when only OfficeClickToRun.exe ran as SYSTEM and sdxhelper.exe ran in the background from the Office folder (re-review)' {
+    It 'reports Microsoft 365 Apps RanNotUsed when only OfficeClickToRun.exe ran as SYSTEM and sdxhelper.exe, mapped by folder, ran in the background (re-review, D53 b)' {
         $c2r = 'C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe'
         $apps = @((New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft Office'; DisplayIcon = $c2r; UninstallString = ('"' + $c2r + '" scenario=install scenariosubtype=ARP sourcetype=None productstoremove=O365ProPlusRetail.16_en-us_x-none culture=en-us version.16=16.0') }))
-        $service = New-TestEntry @{ UserSid = $script:SystemSid; UserType = 'System'; ExeInfo = '!!officeclicktorun.exe!2026/11/01:00:00:00!0c2r!'; ExeName = 'officeclicktorun.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved); LastRanTime = $script:Today; Facts = (New-TestFacts @{ ExeName = 'officeclicktorun.exe'; RunPath = $c2r; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office Click-to-Run (SxS)'; IsServiceBinary = $true }) }
-        $helper = New-TestEntry @{ ExeInfo = '!!sdxhelper.exe!2026/11/01:00:00:00!5d01!'; ExeName = 'sdxhelper.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved); LastRanTime = $script:Today; LastInteractiveRunTime = $script:Today; Facts = (New-TestFacts @{ ExeName = 'sdxhelper.exe'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\sdxhelper.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office SdxHelper' }) }
+        $notUsed = @{ LastFocusOrInputTime = $null; FocusTotal = [double]0 }
+        $serviceFacts = New-TestFacts @{ ExeName = 'officeclicktorun.exe'; RunPath = $c2r; LocationClass = (Get-AULocationClass $c2r); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office Click-to-Run (SxS)'; IsServiceBinary = $true }
+        $service = New-TestRuleEntry $serviceFacts $apps -Values ($notUsed + @{ UserSid = $script:SystemSid; UserType = 'System'; LastInteractiveRunTime = $null })
+        $helperPath = 'C:\Program Files\Microsoft Office\root\Office16\sdxhelper.exe'
+        $helperFacts = New-TestFacts @{ ExeName = 'sdxhelper.exe'; RunPath = $helperPath; LocationClass = (Get-AULocationClass $helperPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Office SdxHelper' }
+        $helper = New-TestRuleEntry $helperFacts $apps -Values $notUsed
+        # The shipped rules map sdxhelper.exe to Microsoft 365 Apps by its folder, as a helper.
+        $helper.Target.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $helper.Role | Should -BeExactly 'Helper'
         $usage = Get-TestRuleUsage @($service, $helper) $apps
-        $usage['Microsoft 365 Apps for enterprise - en-us'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        $usage['Microsoft 365 Apps for enterprise - en-us'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+    }
+
+    It 'maps Word to Microsoft 365 Apps with Visio and Project Click-to-Run in the same install folder (D53 b)' {
+        $office = 'C:\Program Files\Microsoft Office'
+        $m365 = New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $visio = New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $project = New-TestApp 'Microsoft Project - en-us' 'Microsoft Corporation' @{ InstallLocation = $office }
+        $wordPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'
+        $facts = New-TestFacts @{ ExeName = 'WINWORD.EXE'; RunPath = $wordPath; LocationClass = (Get-AULocationClass $wordPath); FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office'; FileDescription = 'Microsoft Word'; FileVersion = '16.0.19029.20000'; ProductVersion = '16.0.19029.20000' }
+        foreach ($apps in @(@($m365, $visio), @($m365, $project), @($m365, $visio, $project)))
+        {
+            $word = New-TestRuleEntry $facts $apps
+            $word.Target.MatchRuleId | Should -BeExactly 'ps-m365apps-1' -Because ($apps.DisplayName -join ', ')
+            $word.Target.ResolvedAppName | Should -BeExactly $m365.DisplayName
+            $usage = Get-TestRuleUsage @($word) $apps
+            $usage[$m365.DisplayName].AppUsageStatus | Should -BeExactly 'Used'
+        }
     }
 
     It 'still reports the review A sibling case Ambiguous: an Insiders build no rule matches, used from its install folder (re-review)' {
@@ -564,14 +627,81 @@ Describe 'Get-AUAppUsage with the shipped and example rules (final review A)' {
         (Get-TestRuleUsage @($insiders) $apps)[$script:Insiders.DisplayName].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
-    It 'is NotCovered, never NotUsed, for an app whose only known exe the example file ignores, while that exe runs all day (A4)' {
+    Context 'Background use (D53 d, John''s OneDrive)' {
+        BeforeAll {
+            $script:OneDrive = New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation' @{ InstallLocation = 'C:\Program Files\Microsoft OneDrive' }
+            $script:OneDriveRun = New-TestUtc '2026-11-24T18:40:00'
+            function New-TestOneDriveEntry([hashtable]$Values = @{})
+            {
+                $facts = New-TestFacts @{ ExeName = 'OneDrive.exe'; RunPath = 'C:\Program Files\Microsoft OneDrive\OneDrive.exe'; LocationClass = 'ProgramFiles'; FileDescription = 'Microsoft OneDrive'; FileProductName = 'Microsoft OneDrive'; FileCompanyName = 'Microsoft Corporation'; FileVersion = '25.200.1012.0001'; ProductVersion = '25.200.1012.0001' }
+                # Runs all day in the background: never in focus.
+                $Base = @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+                foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
+                return New-TestRuleEntry $facts @($script:OneDrive) $script:Shipped $Base
+            }
+        }
+
+        It 'reports OneDrive Used when a signed-in user runs it with zero focus, mapped by ps-onedrive-2 before ps-own-folder (Ruling 11)' {
+            $entry = New-TestOneDriveEntry
+            $entry.Target.MatchRuleId | Should -BeExactly 'ps-onedrive-2'
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($script:OneDrive)
+            $usage['Microsoft OneDrive'].AppUsageStatus | Should -BeExactly 'Used'
+            $usage['Microsoft OneDrive'].AppLastUsedDate | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+            $usage['Microsoft OneDrive'].AppUsersWithUse | Should -Be 1
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+        }
+
+        It 'reports OneDrive RanNotUsed when only SYSTEM runs it (D32)' {
+            $entry = New-TestOneDriveEntry @{ UserSid = $script:SystemSid; UserType = 'System' }
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($script:OneDrive)
+            $usage['Microsoft OneDrive'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+            $usage['Microsoft OneDrive'].AppLastUsedDate | Should -BeNullOrEmpty
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeNullOrEmpty
+        }
+
+        It 'counts a run with zero focus as use for a customer-file identity rule with backgroundUse (D38, D53 d)' {
+            $Dir = Join-Path (Resolve-Path 'TestDrive:\').ProviderPath 'customer-background'
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            $CustomerPath = Join-Path $Dir 'customer-mappings.json'
+            [IO.File]::WriteAllText($CustomerPath, '{ "schemaVersion": 1, "customer": { "identityRules": [ { "id": "c-sync-1", "type": "identity", "when": { "exeName": "contososync.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Sync", "publisher": "Contoso*" }, "backgroundUse": true } ] } }')
+            $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+            $m = Get-AUMappings -Embedded '' -BesideDir $RepoRoot -CustomerPath $CustomerPath
+            $m.Errors | Should -BeNullOrEmpty
+            $sync = New-TestApp 'Contoso Sync' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso Sync' }
+            $facts = New-TestFacts @{ ExeName = 'contososync.exe'; RunPath = 'C:\Program Files\Contoso Sync\contososync.exe'; LocationClass = 'ProgramFiles'; FileCompanyName = 'Contoso Ltd.'; FileProductName = 'Contoso Sync'; FileDescription = 'Contoso Sync' }
+            $entry = New-TestRuleEntry $facts @($sync) $m @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+            $entry.Target.MatchSection | Should -BeExactly 'Customer'
+            $entry.Target.MatchRuleId | Should -BeExactly 'c-sync-1'
+            $entry.Target.BackgroundUse | Should -BeExactly $true
+            (ConvertTo-AUStoredTarget $entry.Target).BackgroundUse | Should -BeExactly $true
+            $usage = Get-TestRuleUsage @($entry) @($sync) @{} $m
+            $usage['Contoso Sync'].AppUsageStatus | Should -BeExactly 'Used'
+            $usage['Contoso Sync'].AppLastUsedDate | Should -BeExactly '2026-11-24T18:40:00.0000000Z'
+            # Without the flag, the same run is only a background run.
+            [IO.File]::WriteAllText($CustomerPath, [IO.File]::ReadAllText($CustomerPath).Replace(', "backgroundUse": true', ''))
+            $m = Get-AUMappings -Embedded '' -BesideDir $RepoRoot -CustomerPath $CustomerPath
+            $entry = New-TestRuleEntry $facts @($sync) $m @{ LastFocusOrInputTime = $null; LastInteractiveRunTime = $script:OneDriveRun; LastRanTime = $script:OneDriveRun; FocusTotal = [double]0 }
+            $entry.Target.BackgroundUse | Should -BeExactly $false
+            (Get-TestRuleUsage @($entry) @($sync) @{} $m)['Contoso Sync'].AppUsageStatus | Should -BeExactly 'RanNotUsed'
+        }
+
+        It 'gives no credited use from the flag while the exe is unmapped (Ruling 13)' {
+            $entry = New-TestOneDriveEntry @{ Target = (New-TestUnresolved @('Microsoft OneDrive', 'Microsoft OneDrive Beta')) }
+            $entry.Target | Add-Member -NotePropertyName BackgroundUse -NotePropertyValue $true
+            (ConvertTo-AUExeUsage @($entry))[0].LastUsedTime | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'is NoExeMapped, never NotUsed, for an app whose only known exe the example file ignores, while that exe runs all day (A4)' {
         $code = '{11111111-2222-3333-4444-555555555555}'
         $apps = @((New-TestApp 'Contoso Kiosk' 'Contoso Ltd.' @{ ProductCode = $code; InstallLocation = 'C:\Program Files\Contoso\Kiosk\' }))
         $facts = New-TestFacts @{ ExeName = 'contosokiosk.exe'; RunPath = 'C:\Program Files\Contoso\Kiosk\contosokiosk.exe'; FileCompanyName = 'Contoso Ltd.'; FileProductName = 'Contoso Kiosk'; FileDescription = 'Contoso Kiosk'; FileVersion = '3.1.0'; ProductVersion = '3.1.0'; MsiProductCode = $code }
         $kiosk = New-TestRuleEntry $facts $apps $script:WithExample
         $kiosk.Classification.IgnoreRuleId | Should -BeExactly 'c-ignore-kiosk-1'
         $usage = Get-TestRuleUsage @($kiosk) $apps @{ 'c:\program files\contoso\kiosk\contosokiosk.exe' = $code } $script:WithExample
-        $usage['Contoso Kiosk'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        $usage['Contoso Kiosk'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
     }
 }
 
@@ -586,7 +716,7 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         $script:AlphaRun = New-TestUsedEntry $script:Today @{ Target = (New-TestTarget 'Contoso Alpha' @{ TargetPattern = 'Contoso*'; MatchRuleId = 'ps-resolve-path' }) }
         function New-TestBetaRun([string]$RunPath = 'C:\Program Files\Contoso\Beta\bin\beta.exe', [hashtable]$Values = @{})
         {
-            $Base = @{ ExeInfo = '!!beta.exe!2026/11/01:00:00:00!b1b1!'; ExeName = 'beta.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved); Facts = (New-TestFacts @{ ExeName = 'beta.exe'; RunPath = $RunPath; FileProductName = 'Beta'; FileDescription = 'Beta' }) }
+            $Base = @{ ExeInfo = '!!beta.exe!2026/11/01:00:00:00!b1b1!'; ExeName = 'beta.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); Facts = (New-TestFacts @{ ExeName = 'beta.exe'; RunPath = $RunPath; FileProductName = 'Beta'; FileDescription = 'Beta' }) }
             foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
             return New-TestUsedEntry $script:Today $Base
         }
@@ -629,12 +759,33 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         @{ Root = 'C:\Users\alice\'; Run = 'C:\Users\alice\Downloads\tool.exe' }
         @{ Root = 'C:\Users\alice\AppData\Local\Programs\\'; Run = 'C:\Users\alice\AppData\Local\Programs\Other\tool.exe' }
         @{ Root = 'D:\'; Run = 'D:\Tools\tool.exe' }
+        @{ Root = 'C:\Program Files\Common Files'; Run = 'C:\Program Files\Common Files\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Program Files (x86)\Common Files\'; Run = 'C:\Program Files (x86)\Common Files\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Program Files\WindowsApps'; Run = 'C:\Program Files\WindowsApps\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Windows\System32\DriverStore'; Run = 'C:\Windows\System32\DriverStore\FileRepository\tool.exe' }
+        @{ Root = 'C:\Users\Public'; Run = 'C:\Users\Public\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData'; Run = 'C:\Users\alice\AppData\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\Local'; Run = 'C:\Users\alice\AppData\Local\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\Roaming\'; Run = 'C:\Users\alice\AppData\Roaming\SomeVendor\tool.exe' }
+        @{ Root = 'C:\Users\alice\AppData\LocalLow'; Run = 'C:\Users\alice\AppData\LocalLow\SomeVendor\tool.exe' }
     ) {
         $code = '{55555555-5555-5555-5555-555555555555}'
         $apps = @((New-TestApp 'Fabrikam Legacy Tool' 'Fabrikam' @{ ProductCode = $code; InstallLocation = $Root }))
         $tool = New-TestBetaRun $Run -Values @{ ExeName = 'tool.exe'; ExeInfo = '!!tool.exe!2026/11/01:00:00:00!f1f1!' }
         $known = Get-AUKnownExes $apps @{ 'c:\program files\fabrikam\legacy.exe' = $code } $null @($tool)
         (Invoke-TestAppUsage -Entries @($tool) -Apps $apps -Known $known)['Fabrikam Legacy Tool'].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+
+    It 'still counts a vendor root, a folder that holds another app''s own folder, for the folder check, so the app is Ambiguous, never NotUsed (D30, correction ruling)' {
+        # Another publisher's exe, so only the folder check can make Beta Ambiguous. A vendor root is
+        # left out of ps-own-folder mapping only.
+        $facts = New-TestFacts @{ ExeName = 'update.exe'; RunPath = 'C:\Program Files\Contoso\Beta\bin\update.exe'; FileCompanyName = 'Fabrikam'; FileProductName = 'Fabrikam Updater'; FileDescription = 'Fabrikam Updater' }
+        $update = New-TestBetaRun $facts.RunPath -Values @{ ExeName = 'update.exe'; ExeInfo = '!!update.exe!2026/11/01:00:00:00!b2b2!'; Facts = $facts }
+        Get-TestSiblingStatus @($script:AlphaRun, $update) | Should -BeExactly 'Ambiguous'
+        $apps = @($script:SiblingApps) + @((New-TestApp 'Contoso Beta Viewer' 'Contoso' @{ InstallLocation = 'C:\Program Files\Contoso\Beta\Viewer' }))
+        $known = Get-AUKnownExes $apps @{} $script:SiblingMappings @($script:AlphaRun, $update)
+        (New-AUAppIndex $apps).VendorRoots.Contains('C:\Program Files\Contoso\Beta\') | Should -BeTrue
+        (Invoke-TestAppUsage -Entries @($script:AlphaRun, $update) -Apps $apps -Known $known)['Contoso Beta'].AppUsageStatus | Should -BeExactly 'Ambiguous'
     }
 
     It 'stays NotUsed when the unmatched exe ran outside the folder, before WatchingSince, or is ignored' {
@@ -648,10 +799,10 @@ Describe 'Get-AUAppUsage siblings under a target pattern that matches several ap
         }
     }
 
-    It 'stays NotCovered, not Ambiguous, for an app with no known exe when an unmatched exe ran from its folder' {
+    It 'stays NoExeMapped, not Ambiguous, for an app with no known exe when an unmatched exe ran from its folder' {
         $apps = @((New-TestApp 'Contoso Gamma' 'Contoso' @{ InstallLocation = 'C:\Program Files\Contoso\Gamma\' }))
         $run = New-TestBetaRun 'C:\Program Files\Contoso\Gamma\gamma.exe'
-        (Invoke-TestAppUsage -Entries @($run) -Apps $apps -Known (New-TestKnown @{}))['Contoso Gamma'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        (Invoke-TestAppUsage -Entries @($run) -Apps $apps -Known (New-TestKnown @{}))['Contoso Gamma'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
     }
 
     It 'keeps a matched exe from another app out of the folder check' {
@@ -715,12 +866,12 @@ Describe 'Get-AUKnownExes and ignored executables (final review A, A4)' {
         }
     }
 
-    It 'leaves an ignored exe out of the app''s Windows Installer exes, so the app is NotCovered when it was the only one' {
+    It 'leaves an ignored exe out of the app''s Windows Installer exes, so the app is NoExeMapped when it was the only one' {
         $msi = @{ 'c:\program files\contoso\kiosk\kiosk.exe' = $script:KioskCode }
         $run = New-TestKioskRun
         $known = Get-AUKnownExes $script:KioskApps $msi $null @($run)
         $known.ContainsKey('Contoso Kiosk') | Should -BeFalse
-        (Invoke-TestAppUsage -Entries @($run) -Apps $script:KioskApps -Known $known)['Contoso Kiosk'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        (Invoke-TestAppUsage -Entries @($run) -Apps $script:KioskApps -Known $known)['Contoso Kiosk'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
     }
 
     It 'keeps the app''s other known exes, so it is NotUsed only on those' {
@@ -809,24 +960,24 @@ Describe 'Ignored executables (F22)' {
     It 'an ignored exe that ran with focus does not make its app Used' {
         $entry = New-TestUsedEntry $script:Today @{ ExeInfo = '!!alphaupdate.exe!2026/10/01:00:00:00!9f9f9!'; ExeName = 'alphaupdate.exe'; Classification = $script:Ignore }
         $value = (Invoke-TestAppUsage -Entries @($entry))['Contoso Alpha']
-        $value.AppUsageStatus | Should -BeExactly 'NotCovered'
+        $value.AppUsageStatus | Should -BeExactly 'NoExeMapped'
         $value.AppLastUsedDate | Should -BeNullOrEmpty
-        $value.AppMatchedExeCount | Should -Be 0
+        $value.AppMappedExeCount | Should -Be 0
     }
 
     It 'an ignored unmatched exe is not counted as unmatched' {
-        $ignored = New-TestUsedEntry $script:Today @{ ExeInfo = '!!helper.exe!2026/10/01:00:00:00!1!'; ExeName = 'helper.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved); Classification = $script:Ignore }
-        $plain = New-TestUsedEntry $script:Today @{ ExeInfo = '!!other.exe!2026/10/01:00:00:00!2!'; ExeName = 'other.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved) }
+        $ignored = New-TestUsedEntry $script:Today @{ ExeInfo = '!!helper.exe!2026/10/01:00:00:00!1!'; ExeName = 'helper.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); Classification = $script:Ignore }
+        $plain = New-TestUsedEntry $script:Today @{ ExeInfo = '!!other.exe!2026/10/01:00:00:00!2!'; ExeName = 'other.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved) }
         Get-AUUnmatchedExeCount @($ignored, $plain) | Should -Be 1
         Get-AUUnmatchedExeCount @($ignored) | Should -Be 0
     }
 
     It 'an ignored unresolved exe does not make a candidate app Ambiguous' {
-        $entry = New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Role = 'Unmatched'; InstallStatus = 'Unmatched'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); Classification = $script:Ignore }
+        $entry = New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); Classification = $script:Ignore }
         $apps = @((New-TestApp 'Contoso Viewer'), (New-TestApp 'Contoso Viewer Pro'))
         $result = Invoke-TestAppUsage -Entries @($entry) -Apps $apps -Known (New-TestKnown @{ 'Contoso Viewer' = 'viewer.exe' })
         $result['Contoso Viewer'].AppUsageStatus | Should -BeExactly 'NotUsed'
-        $result['Contoso Viewer Pro'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        $result['Contoso Viewer Pro'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
     }
 
     It 'an ignored exe stays in the executable output with the ignore rule ID' {
@@ -873,10 +1024,24 @@ Describe 'Get-AUKnownExes (F23)' {
         @($script:KnownResult['contoso gamma']) | Should -Be @('gamma.exe')
     }
 
-    It 'leaves out an app with none of the three, so it is NotCovered' {
+    It 'gives the same results with the run''s app index, and builds none of its own' {
+        # The index Invoke-AUCollection builds once per run, with the component apps.
+        $index = New-AUAppIndex $script:KnownApps -ComponentApps @{}
+        Mock New-AUAppIndex { throw 'must not be called' }
+        $known = Get-AUKnownExes $script:KnownApps $script:MsiMap $script:KnownMappings @($script:GammaEntry) -AppIndex $index
+        @($known.Keys | Sort-Object) | Should -Be @($script:KnownResult.Keys | Sort-Object)
+        foreach ($name in @($known.Keys)) { @($known[$name] | Sort-Object) | Should -Be @($script:KnownResult[$name] | Sort-Object) }
+        $usage = Get-AUAppUsage -Entries @($script:GammaEntry) -InventoryApps @(ConvertTo-TestInventory $script:KnownApps) -KnownExesByApp $known -WatchingSince $script:Watching -ScopeRead (New-TestScopeRead) -Apps $script:KnownApps -CollectionOk $true -AppIndex $index
+        $usage['Contoso Delta'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        $usage['Contoso Gamma'].AppUsageStatus | Should -BeExactly 'NotUsed'
+        Should -Invoke New-AUAppIndex -Times 0
+    }
+
+    It 'leaves out an app with none of the three, so it is NoExeMapped' {
         $script:KnownResult.ContainsKey('Contoso Delta') | Should -BeFalse
         $result = Get-AUAppUsage -Entries @($script:GammaEntry) -InventoryApps @(ConvertTo-TestInventory $script:KnownApps) -KnownExesByApp $script:KnownResult -WatchingSince $script:Watching -ScopeRead (New-TestScopeRead) -Apps $script:KnownApps -CollectionOk $true
-        $result['Contoso Delta'].AppUsageStatus | Should -BeExactly 'NotCovered'
+        $result['Contoso Delta'].AppUsageStatus | Should -BeExactly 'NoExeMapped'
         $result['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'NotUsed'
         $result['Contoso Beta'].AppUsageStatus | Should -BeExactly 'NotUsed'
         $result['Contoso Gamma'].AppUsageStatus | Should -BeExactly 'NotUsed'
@@ -893,6 +1058,29 @@ Describe 'Get-AUKnownExes (F23)' {
         $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
         $entry = New-TestEntry @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe'; ExeName = $null; Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family }) }
         @((Get-AUKnownExes $apps @{} $null @($entry))['Contoso Notes']) | Should -Be @('contoso.notes_1.2.3.0_x64__8wekyb3d8bbwe')
+    }
+
+    It 'lists a process in a Store package by its family and exe name, never its bare exe name (D53 a)' {
+        $family = 'Contoso.Notes_8wekyb3d8bbwe'
+        $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
+        $facts = New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = $null; LocationClass = $null; FactsVerified = $false; PackageFamily = $family }
+        $entry = New-TestEntry @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe!App!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'; Facts = $facts; Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family; MatchRuleId = 'ps-own-store'; RuleType = 'ownership' }) }
+        Get-AUExeKey $entry | Should -BeExactly 'contoso.notes_8wekyb3d8bbwe!runtimebroker.exe'
+        @((Get-AUKnownExes $apps @{} $null @($entry))['Contoso Notes']) | Should -Be @('contoso.notes_8wekyb3d8bbwe!runtimebroker.exe')
+        # A Win32 build keeps its bare exe name.
+        Get-AUExeKey (New-TestEntry @{ ExeInfo = '!!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'RuntimeBroker.exe'; Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = 'C:\Windows\System32\RuntimeBroker.exe' }) }) | Should -BeExactly 'runtimebroker.exe'
+    }
+
+    It 'keeps a Store app NotUsed when a Win32 build with the name of its package''s process ran unmatched (D30, D53 a)' {
+        $family = 'Contoso.Notes_8wekyb3d8bbwe'
+        $apps = @((New-TestApp 'Contoso Notes' 'Contoso' @{ PackageFamily = $family }))
+        $before = $script:Watching.AddDays(-1)
+        $packaged = New-TestUsedEntry $before @{ ExeInfo = 'Contoso.Notes_1.2.3.0_x64__8wekyb3d8bbwe!App!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'
+            Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = $null; LocationClass = $null; FactsVerified = $false; PackageFamily = $family })
+            Target = (New-TestTarget 'Contoso Notes' @{ PackageFamily = $family; MatchRuleId = 'ps-own-store'; RuleType = 'ownership' }) }
+        $win32 = New-TestUsedEntry $script:Today @{ ExeInfo = '!!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'; ExeName = 'runtimebroker.exe'
+            Facts = (New-TestFacts @{ ExeName = 'runtimebroker.exe'; RunPath = 'C:\Windows\System32\RuntimeBroker.exe'; LocationClass = 'Windows' }); Target = (New-TestUnresolved); Role = 'Windows' }
+        (Invoke-TestAppUsage -Entries @($packaged, $win32) -Apps $apps)['Contoso Notes'].AppUsageStatus | Should -BeExactly 'NotUsed'
     }
 }
 
@@ -913,8 +1101,8 @@ Describe 'ConvertTo-AUExeUsage (D30, D31, F25, F26)' {
         $out[0].ExeName | Should -BeExactly 'alpha.exe'
         $out[0].ResolvedAppName | Should -BeExactly 'Contoso Alpha'
         $out[0].Publisher | Should -BeExactly 'Contoso'
-        $out[0].MatchSection | Should -BeExactly 'PowerStacks'
-        $out[0].MatchRuleId | Should -BeExactly 'ps-contoso-1'
+        $out[0].MappingSection | Should -BeExactly 'PowerStacks'
+        $out[0].MappingRuleId | Should -BeExactly 'ps-contoso-1'
         $out[0].FileVersion | Should -BeExactly '1.0.0.0'
     }
 
@@ -945,15 +1133,15 @@ Describe 'ConvertTo-AUExeUsage (D30, D31, F25, F26)' {
         (ConvertTo-AUExeUsage $entries)[0].InstallStatus | Should -BeExactly $Expected
     }
 
-    It 'is Unmatched only when there is no target' {
-        $out = @(ConvertTo-AUExeUsage @((New-TestEntry @{ Target = (New-TestUnresolved); InstallStatus = 'Unmatched'; Role = 'Unmatched' })))
-        $out[0].InstallStatus | Should -BeExactly 'Unmatched'
-        $out[0].MatchSection | Should -BeExactly 'None'
+    It 'is Unmapped only when there is no target' {
+        $out = @(ConvertTo-AUExeUsage @((New-TestEntry @{ Target = (New-TestUnresolved); InstallStatus = 'Unmapped'; Role = 'Unmapped' })))
+        $out[0].InstallStatus | Should -BeExactly 'Unmapped'
+        $out[0].MappingSection | Should -BeExactly 'None'
         $out[0].ResolvedAppName | Should -BeNullOrEmpty
     }
 
     It 'carries CandidateTargets as an array of both DisplayNames on an ambiguous exe' {
-        $entry = New-TestEntry @{ Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); InstallStatus = 'Unmatched'; Role = 'Unmatched' }
+        $entry = New-TestEntry @{ Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); InstallStatus = 'Unmapped'; Role = 'Unmapped' }
         $out = (ConvertTo-AUExeUsage @($entry))[0]
         @($out.PSObject.Properties.Name) | Should -Be ($script:ExeFields + 'CandidateTargets')
         , $out.CandidateTargets | Should -BeOfType [string[]]
@@ -963,7 +1151,7 @@ Describe 'ConvertTo-AUExeUsage (D30, D31, F25, F26)' {
     }
 
     It 'has no CandidateTargets on an unresolved exe with fewer than two candidates' {
-        $entry = New-TestEntry @{ Target = (New-TestUnresolved @('Contoso Viewer')); InstallStatus = 'Unmatched'; Role = 'Unmatched' }
+        $entry = New-TestEntry @{ Target = (New-TestUnresolved @('Contoso Viewer')); InstallStatus = 'Unmapped'; Role = 'Unmapped' }
         (ConvertTo-AUExeUsage @($entry))[0].PSObject.Properties.Name | Should -Not -Contain 'CandidateTargets'
     }
 
@@ -1011,14 +1199,14 @@ Describe 'ConvertTo-AUExeUsage (D30, D31, F25, F26)' {
 
     It 'keeps unmatched entries, entries with a Retained target, and NotInstalled entries' {
         $entries = @(
-            (New-TestEntry @{ ExeInfo = '!!one.exe!2026/10/01:00:00:00!1!'; ExeName = 'one.exe'; Target = (New-TestUnresolved); InstallStatus = 'Unmatched'; Role = 'Unmatched' })
+            (New-TestEntry @{ ExeInfo = '!!one.exe!2026/10/01:00:00:00!1!'; ExeName = 'one.exe'; Target = (New-TestUnresolved); InstallStatus = 'Unmapped'; Role = 'Unmapped' })
             (New-TestEntry @{ ExeInfo = '!!two.exe!2026/10/01:00:00:00!2!'; ExeName = 'two.exe'; Target = (New-TestTarget 'Contoso Two' @{ MatchSection = 'Retained'; RetainedFrom = 'Customer'; MatchRuleId = 'c-two-1' }); InstallStatus = 'Installed' })
             (New-TestEntry @{ ExeInfo = '!!visio.exe!2026/05/02:01:00:00!55aa1!'; ExeName = 'visio.exe'; Target = (New-TestTarget 'Microsoft Visio - en-us' @{ MatchSection = 'Customer'; MatchRuleId = 'c-visio-1' }); InstallStatus = 'NotInstalled' })
         )
         $out = @(ConvertTo-AUExeUsage $entries)
         $out.Count | Should -Be 3
-        ($out | Where-Object ExeName -EQ 'one.exe').InstallStatus | Should -BeExactly 'Unmatched'
-        ($out | Where-Object ExeName -EQ 'two.exe').MatchSection | Should -BeExactly 'Retained'
+        ($out | Where-Object ExeName -EQ 'one.exe').InstallStatus | Should -BeExactly 'Unmapped'
+        ($out | Where-Object ExeName -EQ 'two.exe').MappingSection | Should -BeExactly 'Retained'
         ($out | Where-Object ExeName -EQ 'visio.exe').InstallStatus | Should -BeExactly 'NotInstalled'
         ($out | Where-Object ExeName -EQ 'visio.exe').ResolvedAppName | Should -BeExactly 'Microsoft Visio - en-us'
     }
@@ -1045,7 +1233,7 @@ Describe 'No user identity in the output (D19, D31)' {
             (New-TestUsedEntry $script:Yesterday @{ Facts = $facts })
             (New-TestUsedEntry $script:Today @{ UserSid = $script:UserB; UserType = 'Domain' })
             (New-TestEntry @{ UserSid = $script:SystemSid; UserType = 'System'; LastRanTime = $script:Today })
-            (New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); InstallStatus = 'Unmatched'; Role = 'Unmatched' })
+            (New-TestUsedEntry $script:Today @{ ExeInfo = '!!viewer.exe!2026/08/01:00:00:00!bbbb2!'; ExeName = 'viewer.exe'; Target = (New-TestUnresolved @('Contoso Viewer', 'Contoso Viewer Pro')); InstallStatus = 'Unmapped'; Role = 'Unmapped' })
         )
         $appUsage = Invoke-TestAppUsage -Entries $entries -Apps $apps
         $exeUsage = @(ConvertTo-AUExeUsage $entries)
@@ -1058,5 +1246,236 @@ Describe 'No user identity in the output (D19, D31)' {
         {
             $names | Should -Not -Contain $Bad
         }
+    }
+}
+
+Describe 'Mapping vocabulary in the output (D52)' {
+    It 'gives an unmapped exe MappingSection None, no MappingRuleId, and Unmapped status and role, with no Match fields' {
+        $out = @(ConvertTo-AUExeUsage @((New-TestEntry @{ Target = (New-TestUnresolved); InstallStatus = 'Unmapped'; Role = 'Unmapped' })))
+        $out[0].MappingSection | Should -BeExactly 'None'
+        $out[0].MappingRuleId | Should -BeNullOrEmpty
+        $out[0].InstallStatus | Should -BeExactly 'Unmapped'
+        $out[0].Role | Should -BeExactly 'Unmapped'
+        @($out[0].PSObject.Properties.Name) | Should -Contain 'MappingSection'
+        @($out[0].PSObject.Properties.Name) | Should -Contain 'MappingRuleId'
+        @($out[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchSection'
+        @($out[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchRuleId'
+    }
+
+    It 'gives Get-AURole and Get-AUInstallStatus Unmapped for an exe with no target' {
+        Get-AURole (New-TestFacts) (New-TestUnresolved) (New-TestClassification) @() | Should -BeExactly 'Unmapped'
+        Get-AUInstallStatus (New-TestUnresolved) @((New-TestApp 'Contoso Alpha')) (New-TestScopeRead) $script:UserA | Should -BeExactly 'Unmapped'
+    }
+
+    It 'gives a mapped exe its MappingSection and MappingRuleId' {
+        $target = New-TestTarget 'Contoso Alpha' @{ MatchRuleId = 'ps-arp-compare'; RuleType = 'arpCompare' }
+        $out = @(ConvertTo-AUExeUsage @((New-TestEntry @{ Target = $target })))
+        $out[0].MappingSection | Should -BeExactly 'PowerStacks'
+        $out[0].MappingRuleId | Should -BeExactly 'ps-arp-compare'
+    }
+
+    It 'gives an app with no known exe NoExeMapped, with AppMappedExeCount and no AppMatchedExeCount' {
+        $value = (Invoke-TestAppUsage)['Contoso Alpha']
+        $value.AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        $value.AppMappedExeCount | Should -Be 0
+        @($value.PSObject.Properties.Name) | Should -Contain 'AppMappedExeCount'
+        @($value.PSObject.Properties.Name) | Should -Not -Contain 'AppMatchedExeCount'
+    }
+
+    It 'lists AppMappedExeCount in the installed-app field names' {
+        $script:AUAppFieldNames | Should -Contain 'AppMappedExeCount'
+        $script:AUAppFieldNames | Should -Not -Contain 'AppMatchedExeCount'
+    }
+}
+
+Describe 'Publisher guard (D53 c)' {
+    BeforeAll {
+        $script:KeePassName = 'KeePass Password Safe 2.57.1'
+        $script:KeePassApps = @((New-TestApp $script:KeePassName 'Dominik Reichl'))
+        $script:KeePassKnown = New-TestKnown @{ $script:KeePassName = 'keepass.exe' }
+        # A review case: the vendor renamed the exe, so the new one is unmapped and the known one never ran.
+        function New-TestRenamedRun([hashtable]$Facts = @{}, [hashtable]$Values = @{})
+        {
+            $FactValues = @{ ExeName = 'kp.exe'; RunPath = 'D:\Portable\KeePass\kp.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass'; FileDescription = 'KeePass' }
+            foreach ($Key in $Facts.Keys) { $FactValues[$Key] = $Facts[$Key] }
+            $Base = @{ ExeInfo = '!!kp.exe!2026/11/01:00:00:00!4b4b!'; ExeName = 'kp.exe'; Role = 'Unmapped'; InstallStatus = 'Unmapped'; Target = (New-TestUnresolved); Facts = (New-TestFacts $FactValues); FocusTotal = [double]60 }
+            foreach ($Key in $Values.Keys) { $Base[$Key] = $Values[$Key] }
+            return New-TestUsedEntry $script:Today $Base
+        }
+        function Get-TestKeePassStatus([object[]]$Entries, [hashtable]$Known = $script:KeePassKnown)
+        {
+            return (Invoke-TestAppUsage -Entries $Entries -Apps $script:KeePassApps -Known $Known)[$script:KeePassName].AppUsageStatus
+        }
+    }
+
+    It 'gives the distinctive words of <Text>' -ForEach @(
+        @{ Text = 'KeePass Password Safe 2.57.1'; Publisher = 'Dominik Reichl'; Expected = @('keepass', 'password', 'safe') }
+        @{ Text = 'Microsoft Visual Studio Setup WMI Provider'; Publisher = 'Microsoft Corporation'; Expected = @('provider', 'visual', 'wmi') }
+    ) {
+        @(Get-AUDistinctiveWords $Text $Publisher) | Should -Be $Expected
+    }
+
+    It 'gives no distinctive words for generic, publisher, short, numeric, or blank text' {
+        @(Get-AUDistinctiveWords "Microsoft$([char]0x00AE) Windows$([char]0x00AE) Operating System" 'Microsoft Corporation').Count | Should -Be 0
+        @(Get-AUDistinctiveWords 'Contoso 2026 Go' 'Contoso, Inc.').Count | Should -Be 0
+        @(Get-AUDistinctiveWords $null 'Contoso').Count | Should -Be 0
+        @(Get-AUDistinctiveWords '   ' 'Contoso').Count | Should -Be 0
+    }
+
+    It 'is Ambiguous, not NotUsed, when a renamed exe with the app''s publisher and a shared word was used' {
+        Get-TestKeePassStatus @((New-TestRenamedRun)) | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'stays NotUsed when the renamed exe ran only in the background' {
+        $background = New-TestRenamedRun -Values @{ LastFocusOrInputTime = $null; FocusTotal = [double]0 }
+        Get-TestKeePassStatus @($background) | Should -BeExactly 'NotUsed'
+    }
+
+    It 'stays NotUsed when the exe''s company is another publisher' {
+        Get-TestKeePassStatus @((New-TestRenamedRun @{ FileCompanyName = 'Contoso' })) | Should -BeExactly 'NotUsed'
+    }
+
+    It 'stays NotUsed when the exe has the Windows role, is ignored, or was used only as SYSTEM' {
+        $windows = New-TestRenamedRun -Values @{ Role = 'Windows' }
+        $ignored = New-TestRenamedRun -Values @{ Classification = (New-TestClassification 'ps-ignore-1') }
+        $system = New-TestRenamedRun -Values @{ UserSid = $script:SystemSid; UserType = 'System' }
+        foreach ($Entry in @($windows, $ignored, $system))
+        {
+            Get-TestKeePassStatus @($Entry) | Should -BeExactly 'NotUsed' -Because "$($Entry.Role) $($Entry.UserType)"
+        }
+    }
+
+    It 'leaves a big vendor''s unrelated app NotUsed beside its other used exes (John''s run)' {
+        $name = 'Microsoft Visual Studio Setup WMI Provider'
+        $apps = @((New-TestApp $name 'Microsoft Corporation'))
+        $mstsc = New-TestRenamedRun @{ ExeName = 'mstsc.exe'; RunPath = 'C:\Windows\System32\mstsc.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = "Microsoft$([char]0x00AE) Windows$([char]0x00AE) Operating System"; FileDescription = 'Remote Desktop Connection' } @{ ExeInfo = '!!mstsc.exe!2026/11/01:00:00:00!5c5c!'; ExeName = 'mstsc.exe'; Role = 'Windows'; FocusTotal = [double]35261 }
+        $ssms = New-TestRenamedRun @{ ExeName = 'ssms.exe'; RunPath = 'C:\Program Files (x86)\Microsoft SQL Server Management Studio 19\Common7\IDE\Ssms.exe'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'SQL Server Management Studio'; FileDescription = 'SSMS' } @{ ExeInfo = '!!ssms.exe!2026/11/01:00:00:00!6d6d!'; ExeName = 'ssms.exe'; Role = 'App'; FocusTotal = [double]120 }
+        $known = New-TestKnown @{ $name = 'wmiprovider.exe' }
+        (Invoke-TestAppUsage -Entries @($mstsc, $ssms) -Apps $apps -Known $known)[$name].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+
+    It 'counts current-file evidence for an unverified build' {
+        $pathEvidence = [pscustomobject]@{ CompanyName = 'Dominik Reichl'; ProductName = 'KeePass' }
+        $run = New-TestRenamedRun @{ FactsVerified = $false; FileCompanyName = $null; FileProductName = $null; FileDescription = $null; FileVersion = $null; ProductVersion = $null; PathEvidence = $pathEvidence } @{ FactsVerified = $false }
+        Get-TestKeePassStatus @($run) | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'changes only NotUsed: NoExeMapped and Used stay' {
+        Get-TestKeePassStatus @((New-TestRenamedRun)) (New-TestKnown @{}) | Should -BeExactly 'NoExeMapped'
+        $keepass = New-TestUsedEntry $script:Today @{ ExeInfo = '!!keepass.exe!2026/10/01:00:00:00!3a3a!'; ExeName = 'keepass.exe'; Target = (New-TestTarget $script:KeePassName @{ TargetPublisher = 'Dominik Reichl' }); Facts = (New-TestFacts @{ ExeName = 'keepass.exe'; RunPath = 'C:\Program Files\KeePass Password Safe 2\KeePass.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass' }) }
+        Get-TestKeePassStatus @($keepass, (New-TestRenamedRun)) | Should -BeExactly 'Used'
+    }
+}
+
+Describe 'Component (D53 e)' {
+    BeforeAll {
+        $script:VcName = 'Microsoft Visual C++ 2022 X64 Minimum Runtime - 14.51.36247'
+        $script:DotnetName = 'Microsoft .NET Runtime - 8.0.34 (x64)'
+        $script:DotnetCode = '{5A66E598-37BD-4C8A-A7CB-A71C32ABCD6B}'
+        $script:Vc = New-TestApp $script:VcName 'Microsoft Corporation'
+        $script:Dotnet = New-TestApp $script:DotnetName 'Microsoft Corporation' @{ ProductCode = $script:DotnetCode }
+        $script:Components = @{ $script:VcName = 'ps-comp-vcredist-2'; $script:DotnetName = 'ps-comp-dotnet-2' }
+
+        # Both files through the real loader: our component rules, and the customer's when given.
+        function New-TestComponentMappings([string[]]$Ours, [string[]]$Theirs = @())
+        {
+            $script:MappingsCount++
+            $Dir = Join-Path 'TestDrive:\' "components$($script:MappingsCount)"
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            $Dir = (Resolve-Path $Dir).ProviderPath
+            [IO.File]::WriteAllText((Join-Path $Dir 'powerstacks-mappings.json'), '{ "schemaVersion": 1, "powerStacks": { "version": "test", "identityRules": [], "componentRules": [' + ($Ours -join ',') + '] } }')
+            $CustomerPath = Join-Path $Dir 'customer-mappings.json'
+            if ($Theirs.Count -gt 0) { [IO.File]::WriteAllText($CustomerPath, '{ "schemaVersion": 1, "customer": { "componentRules": [' + ($Theirs -join ',') + '] } }') }
+            $Result = Get-AUMappings -Embedded '' -BesideDir $Dir -CustomerPath $CustomerPath
+            if ($Result.Errors.Count -gt 0) { throw "Test mappings are invalid: $($Result.Errors -join ' | ')" }
+            return $Result
+        }
+    }
+
+    It 'is Component for a runtime with no known exe' {
+        $apps = @($script:Vc)
+        (Invoke-TestAppUsage -Entries @() -Apps $apps)[$script:VcName].AppUsageStatus | Should -BeExactly 'NoExeMapped'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -ComponentApps $script:Components)[$script:VcName].AppUsageStatus | Should -BeExactly 'Component'
+    }
+
+    It 'is Component, not NotUsed, for a runtime whose known exe (Windows Installer) didn''t run' {
+        $apps = @($script:Dotnet)
+        $known = Get-AUKnownExes $apps @{ 'c:\program files\dotnet\dotnet.exe' = $script:DotnetCode } $null @()
+        @($known[$script:DotnetName]) | Should -Contain 'dotnet.exe'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -Known $known)[$script:DotnetName].AppUsageStatus | Should -BeExactly 'NotUsed'
+        (Invoke-TestAppUsage -Entries @() -Apps $apps -Known $known -ComponentApps $script:Components)[$script:DotnetName].AppUsageStatus | Should -BeExactly 'Component'
+    }
+
+    It 'is Used for a component whose mapped exe has credited use' {
+        $apps = @($script:Dotnet)
+        $used = New-TestUsedEntry $script:Today @{ ExeInfo = '!!dotnet.exe!2026/11/01:00:00:00!7e7e!'; ExeName = 'dotnet.exe'; Target = (New-TestTarget $script:DotnetName @{ TargetPublisher = 'Microsoft Corporation' }) }
+        $usage = Invoke-TestAppUsage -Entries @($used) -Apps $apps -ComponentApps $script:Components
+        $usage[$script:DotnetName].AppUsageStatus | Should -BeExactly 'Used'
+        $usage[$script:DotnetName].AppLastUsedDate | Should -Not -BeNullOrEmpty
+    }
+
+    It 'is Ambiguous for a component among an unresolved exe''s CandidateTargets that ran' {
+        $apps = @($script:Vc, (New-TestApp 'Contoso Alpha'))
+        $ran = New-TestUsedEntry $script:Today @{ Target = (New-TestUnresolved @($script:VcName, 'Contoso Alpha')) }
+        $usage = Invoke-TestAppUsage -Entries @($ran) -Apps $apps -ComponentApps $script:Components
+        $usage[$script:VcName].AppUsageStatus | Should -BeExactly 'Ambiguous'
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Ambiguous'
+    }
+
+    It 'is blank for a component whose scope wasn''t read' {
+        $apps = @((New-TestApp $script:VcName 'Microsoft Corporation' @{ Scope = $script:UserB }))
+        $usage = Invoke-TestAppUsage -Entries @() -Apps $apps -ScopeRead (New-TestScopeRead @{ $script:UserB = 'Unread' }) -ComponentApps $script:Components
+        $usage[$script:VcName].AppUsageStatus | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUComponentApps gives a customer rule over a PowerStacks rule for the same app' {
+        $m = New-TestComponentMappings @('{ "id": "ps-comp-vc-1", "type": "component", "target": { "displayName": "Microsoft Visual C++ *", "publisher": "Microsoft Corporation" } }') @('{ "id": "c-comp-vc-1", "type": "component", "target": { "displayName": "Microsoft Visual C++ 2022*", "publisher": "Microsoft*" } }')
+        $other = New-TestApp 'Microsoft Visual C++ 2013 x86 Additional Runtime - 12.0.40664' 'Microsoft Corporation'
+        $r = Get-AUComponentApps -Apps @($script:Vc, $other, (New-TestApp 'Contoso Alpha')) -Mappings $m
+        $r.Count | Should -Be 2
+        $r[$script:VcName] | Should -BeExactly 'c-comp-vc-1'
+        $r[$script:VcName.ToUpperInvariant()] | Should -BeExactly 'c-comp-vc-1'
+        $r[$other.DisplayName] | Should -BeExactly 'ps-comp-vc-1'
+        $r.ContainsKey('Contoso Alpha') | Should -BeFalse
+    }
+
+    It 'Get-AUComponentApps matches a "" target publisher only to a blank Publisher' {
+        $m = New-TestComponentMappings @('{ "id": "ps-comp-shim-1", "type": "component", "target": { "displayName": "Microsoft Windows Application Compatibility Fix Database", "publisher": "" } }')
+        $name = 'Microsoft Windows Application Compatibility Fix Database'
+        foreach ($Blank in @('', '  ', $null))
+        {
+            $app = New-TestApp $name 'Microsoft'
+            $app.Publisher = $Blank
+            (Get-AUComponentApps -Apps @($app) -Mappings $m)[$name] | Should -BeExactly 'ps-comp-shim-1' -Because "Publisher '$Blank'"
+        }
+        (Get-AUComponentApps -Apps @((New-TestApp $name 'Microsoft')) -Mappings $m).Count | Should -Be 0
+    }
+}
+
+Describe 'An add-in under a pattern target (known limitation, Task 7 fix round 2)' {
+    # Pins current behavior so a change is deliberate: a rule whose target pattern matches an app and
+    # its add-in gives the add-in the app's exe, so the add-in reads NotUsed while the app is in use.
+    # A component rule is the fix (PowerStacks ships them for the Zoom and Webex plug-ins).
+    BeforeAll {
+        $script:AddinMappings = New-TestMappings @('{ "id": "ps-contoso-alpha-1", "type": "identity", "when": { "exeName": "alpha.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Alpha*", "publisher": "Contoso*" } }')
+        $script:AddinApps = @((New-TestApp 'Contoso Alpha'), (New-TestApp 'Contoso Alpha Outlook Add-in'))
+        $script:AlphaUsed = New-TestUsedEntry $script:Today @{ Target = (New-TestTarget 'Contoso Alpha' @{ MatchRuleId = 'ps-resolve-product' }) }
+        $script:AddinKnown = Get-AUKnownExes $script:AddinApps @{} $script:AddinMappings @($script:AlphaUsed)
+    }
+
+    It 'gives the add-in the rule''s exe as a known exe' {
+        @($script:AddinKnown['Contoso Alpha Outlook Add-in']) | Should -Contain 'alpha.exe'
+    }
+
+    It 'reads NotUsed for the add-in without a component rule, while the app is Used' {
+        $usage = Invoke-TestAppUsage -Entries @($script:AlphaUsed) -Apps $script:AddinApps -Known $script:AddinKnown
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Used'
+        $usage['Contoso Alpha Outlook Add-in'].AppUsageStatus | Should -BeExactly 'NotUsed'
+    }
+
+    It 'reads Component for the add-in with a component rule' {
+        $usage = Invoke-TestAppUsage -Entries @($script:AlphaUsed) -Apps $script:AddinApps -Known $script:AddinKnown -ComponentApps @{ 'Contoso Alpha Outlook Add-in' = 'c-comp-alpha-addin-1' }
+        $usage['Contoso Alpha'].AppUsageStatus | Should -BeExactly 'Used'
+        $usage['Contoso Alpha Outlook Add-in'].AppUsageStatus | Should -BeExactly 'Component'
     }
 }

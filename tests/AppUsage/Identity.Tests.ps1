@@ -552,6 +552,24 @@ Describe 'Resolve-AUIdentity' {
             $r.ResolvedAppName | Should -BeExactly 'Contoso Beta'
         }
 
+        It 'install scope: keeps the rule''s backgroundUse through the ps-resolve-scope rename (D53 d, Ruling 13)' {
+            $Rule = '{ "id": "ps-onedrive-2", "type": "identity", "when": { "exeName": "OneDrive.exe", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft OneDrive", "publisher": "Microsoft Corporation" }, "backgroundUse": true }'
+            $m = New-TestMappings -PowerStacks @($Rule)
+            $apps = @((New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation'), (New-TestApp 'Microsoft OneDrive' 'Microsoft Corporation' @{ Scope = $script:TestSid; ProfilePath = 'C:\Users\a' }))
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'OneDrive.exe'; FileCompanyName = 'Microsoft Corporation'; RunPath = 'C:\Users\a\AppData\Local\Microsoft\OneDrive\OneDrive.exe' }) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-resolve-scope'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft OneDrive'
+            $r.BackgroundUse | Should -BeExactly $true
+        }
+
+        It 'gives BackgroundUse false for a rule without the flag and for no match' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:D47 @((New-TestApp 'Contoso Alpha' 'Contoso'))
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.BackgroundUse | Should -BeExactly $false
+            $none = Resolve-AUIdentity (New-TestFacts) (New-TestMappings) @()
+            $none.BackgroundUse | Should -BeExactly $false
+        }
+
         It 'install scope: another user''s per-user install does not count' {
             $apps = @((New-TestApp 'Contoso Alpha' 'Contoso'), (New-TestApp 'Contoso Beta' 'Contoso' @{ Scope = 'S-1-5-21-1111111111-2222222222-3333333333-1002'; ProfilePath = 'C:\Users\a' }))
             $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso'; RunPath = 'C:\Users\a\AppData\Local\Programs\Contoso\tool.exe' }) $script:D47 $apps
@@ -612,6 +630,296 @@ Describe 'Resolve-AUIdentity' {
             $r.MatchSection | Should -BeExactly 'Customer'
             $r.MatchRuleId | Should -BeExactly 'c-tool-1'
             $r.ResolvedAppName | Should -BeExactly 'Contoso Beta'
+        }
+    }
+
+    Context 'Component candidates (D53 e, final review B1)' {
+        BeforeAll {
+            $script:ContosoRule = New-TestMappings -PowerStacks @($script:RuleContoso)
+            $script:AlphaCode = '{aaaaaaaa-0000-0000-0000-00000000a1fa}'
+            $script:Alpha = New-TestApp 'Contoso Alpha' 'Contoso'
+            $script:AlphaParts = New-TestApp 'Contoso Alpha Parts' 'Contoso' @{ ProductCode = $script:AlphaCode }
+            $script:AlphaApps = @($script:AlphaParts, $script:Alpha)
+            $script:AlphaComponents = @{ 'Contoso Alpha Parts' = 'c-comp-alpha-1' }
+            $script:AlphaIndex = New-AUAppIndex $script:AlphaApps -ComponentApps $script:AlphaComponents
+            # The Installer owner is the component; the product name names the main app.
+            $script:AlphaFacts = @{ FileCompanyName = 'Contoso'; FileProductName = 'Contoso Alpha'; MsiProductCode = $script:AlphaCode; RunPath = 'C:\Apps\Alpha\tool.exe' }
+        }
+
+        It 'drops a component from a rule''s candidates when another app is left' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:ContosoRule $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-contoso-1'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+        }
+
+        It 'lets a later rule map the exe when every candidate of a hit is a component' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp)
+            $r = Resolve-AUIdentity (New-TestFacts $script:AlphaFacts) $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchRuleId | Should -BeExactly 'ps-arp-compare'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha'
+        }
+
+        It 'uses the component hit when no later rule maps the exe' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp)
+            $facts = New-TestFacts @{ FileCompanyName = 'Contoso'; FileProductName = 'Contoso Updater'; MsiProductCode = $script:AlphaCode }
+            $r = Resolve-AUIdentity $facts $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-own-msi'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+            # A later rule whose app isn't installed is no hit while the component hit waits.
+            $absent = '{ "id": "ps-contoso-absent-1", "type": "identity", "when": { "exeName": "tool.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Omega*", "publisher": "Contoso*" } }'
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleArp, $absent)
+            $r = Resolve-AUIdentity $facts $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchRuleId | Should -BeExactly 'ps-own-msi'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+        }
+
+        It 'keeps a customer rule''s component match over a later PowerStacks rule (D38)' {
+            $m = New-TestMappings -Customer @('{ "id": "c-parts-1", "type": "identity", "when": { "exeName": "tool.exe", "publisher": "Contoso*" }, "target": { "displayName": "Contoso Alpha Parts", "publisher": "Contoso*" } }') -PowerStacks @($script:RuleArp)
+            $r = Resolve-AUIdentity (New-TestFacts $script:AlphaFacts) $m $script:AlphaApps -AppIndex $script:AlphaIndex
+            $r.MatchSection | Should -BeExactly 'Customer'
+            $r.MatchRuleId | Should -BeExactly 'c-parts-1'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Alpha Parts'
+        }
+
+        It 'treats every app as a candidate when the index has no components' {
+            $r = Resolve-AUIdentity (New-TestFacts @{ FileCompanyName = 'Contoso' }) $script:ContosoRule $script:AlphaApps
+            $r.MatchSection | Should -BeExactly 'None'
+            @($r.CandidateTargets) | Should -Be @('Contoso Alpha Parts', 'Contoso Alpha')
+        }
+    }
+}
+
+Describe 'ps-own-folder (D53 b)' {
+    BeforeAll {
+        # The shipped order (Ruling 11): ownership by msi, store, and folder, then the ARP comparison.
+        $script:RuleOwnFolder = '{ "id": "ps-own-folder", "type": "ownership", "source": "folder" }'
+        $script:Folder = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleOwnStore, $script:RuleOwnFolder, $script:RuleArp)
+        $script:Logi = New-TestApp 'Logi Options+' 'Logitech' @{ InstallLocation = 'C:\Program Files\LogiOptionsPlus' }
+        $script:LogiRun = @{ ExeName = 'logioptionsplus_agent.exe'; RunPath = 'C:\Program Files\LogiOptionsPlus\logioptionsplus_agent.exe'; FileCompanyName = 'Logitech, Inc.'; FileProductName = 'Logi Options+ Agent' }
+        # Two apps in one folder with the same publisher. The exe has no ProductName or FileDescription,
+        # so no D47 step can separate them (Task 7 reuses these facts).
+        $script:PythonApps = @(
+            (New-TestApp 'Python 3.14.3 (64-bit)' 'Python Software Foundation' @{ InstallLocation = 'C:\Python314' })
+            (New-TestApp 'Python 3.14.3 Core Interpreter (64-bit)' 'Python Software Foundation' @{ InstallLocation = 'C:\Python314' })
+        )
+        $script:PythonRun = @{ ExeName = 'python.exe'; RunPath = 'C:\Python314\python.exe'; FileCompanyName = 'Python Software Foundation' }
+    }
+
+    It 'maps an exe in an app''s own install folder to that app' {
+        $r = Resolve-AUIdentity (New-TestFacts $script:LogiRun) $script:Folder @($script:Logi)
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.RuleType | Should -BeExactly 'ownership'
+        $r.ResolvedAppName | Should -BeExactly 'Logi Options+'
+        $r.InstalledStateDependent | Should -BeTrue
+    }
+
+    It 'takes the deepest own folder that holds the run path' {
+        $apps = @(
+            (New-TestApp 'Adobe Vendor Tools' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe' })
+            (New-TestApp 'Adobe Photoshop 2026' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe\Adobe Photoshop 2026' })
+        )
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'Photoshop.exe'; RunPath = 'C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe' }) $script:Folder $apps
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Adobe Photoshop 2026'
+    }
+
+    It 'maps a per-user install under AppData\Local\Programs, never that folder itself (Review Focus 3)' {
+        $apps = @(
+            (New-TestApp 'Cursor (User)' 'Anysphere' @{ InstallLocation = 'C:\Users\a\AppData\Local\Programs\cursor'; Scope = $script:TestSid })
+            (New-TestApp 'Programs Holder' 'Fabrikam' @{ InstallLocation = 'C:\Users\a\AppData\Local\Programs' })
+        )
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'Cursor.exe'; RunPath = 'C:\Users\a\AppData\Local\Programs\cursor\Cursor.exe' }) $script:Folder $apps
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Cursor (User)'
+        $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'other.exe'; RunPath = 'C:\Users\a\AppData\Local\Programs\other\other.exe' }) $script:Folder $apps
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.ResolvedAppName | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUOwnInstallFolder never returns a shared location: <Location>' -ForEach @(
+        @{ Location = 'C:\Program Files' }
+        @{ Location = 'C:\Program Files\Common Files' }
+        @{ Location = 'C:\Program Files (x86)\Common Files' }
+        @{ Location = 'C:\Program Files\WindowsApps' }
+        @{ Location = 'C:\Windows\System32\DriverStore' }
+        @{ Location = 'C:\Users\Public' }
+        @{ Location = 'C:\Users\a\AppData\Roaming' }
+        @{ Location = 'C:\ProgramData' }
+        @{ Location = 'C:\Program Files\Autodesk' }
+        @{ Location = 'C:\Program Files (x86)\Autodesk\' }
+        @{ Location = 'C:\Program Files\Dell' }
+        @{ Location = 'C:\Program Files (x86)\Dell' }
+        @{ Location = 'C:\Program Files\Adobe' }
+        @{ Location = 'C:\Program Files (x86)\Adobe' }
+    ) {
+        Get-AUOwnInstallFolder (New-TestApp 'Shared' 'Fabrikam' @{ InstallLocation = $Location }) | Should -BeNullOrEmpty
+    }
+
+    It 'Get-AUOwnInstallFolder returns an app''s own folder ending with \' {
+        Get-AUOwnInstallFolder (New-TestApp 'Git' 'The Git Development Community' @{ InstallLocation = 'C:\Program Files\Git' }) | Should -BeExactly 'C:\Program Files\Git\'
+    }
+
+    It 'Get-AUOwnInstallFolder still returns an app''s own folder below a vendor folder' {
+        Get-AUOwnInstallFolder (New-TestApp 'Adobe Photoshop 2026' 'Adobe Inc.' @{ InstallLocation = 'C:\Program Files\Adobe\Adobe Photoshop 2026' }) | Should -BeExactly 'C:\Program Files\Adobe\Adobe Photoshop 2026\'
+        Get-AUOwnInstallFolder (New-TestApp 'Dell Display Manager' 'Dell Inc.' @{ InstallLocation = 'C:\Program Files (x86)\Dell\Dell Display Manager 2' }) | Should -BeExactly 'C:\Program Files (x86)\Dell\Dell Display Manager 2\'
+    }
+
+    Context 'A vendor root is never an own folder (D53 b, final review A1)' {
+        BeforeAll {
+            # Contoso Suite records the vendor folder that also holds Contoso Viewer's own folder.
+            $script:VendorApps = @(
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso' })
+                (New-TestApp 'Contoso Viewer' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\Viewer\' })
+            )
+        }
+
+        It 'doesn''t map the vendor''s other exes to the app whose install folder holds another app''s own folder' {
+            $index = New-AUAppIndex $script:VendorApps
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeFalse
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\Viewer\') | Should -BeTrue
+            $index.VendorRoots.Contains('C:\PROGRAM FILES\CONTOSO\') | Should -BeTrue
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'update.exe'; RunPath = 'C:\Program Files\Contoso\Updater\update.exe' }) $script:Folder $script:VendorApps -AppIndex $index
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'viewer.exe'; RunPath = 'C:\Program Files\Contoso\Viewer\bin\viewer.exe' }) $script:Folder $script:VendorApps -AppIndex $index
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Viewer'
+        }
+
+        It 'keeps the folder when only the same app, or a component, records a folder below it' {
+            $apps = @(
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso' })
+                (New-TestApp 'Contoso Suite' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\x64'; Scope = $script:TestSid })
+                (New-TestApp 'Contoso Runtime' 'Contoso Ltd.' @{ InstallLocation = 'C:\Program Files\Contoso\Runtime' })
+            )
+            $index = New-AUAppIndex $apps -ComponentApps @{ 'Contoso Runtime' = 'c-comp-runtime-1' }
+            $index.ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeTrue
+            $index.VendorRoots.Count | Should -Be 0
+            $r = Resolve-AUIdentity (New-TestFacts @{ ExeName = 'suite.exe'; RunPath = 'C:\Program Files\Contoso\suite.exe' }) $script:Folder $apps -AppIndex $index
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Contoso Suite'
+            # Without the component rule, the runtime is another app, so the folder is a vendor root.
+            (New-AUAppIndex $apps).ByOwnFolder.ContainsKey('C:\Program Files\Contoso\') | Should -BeFalse
+        }
+    }
+
+    It 'never maps an unverified build by folder (Ruling 10)' {
+        $facts = New-TestUnverifiedFacts 'Logitech, Inc.' 'Logi Options+ Agent' @{ ExeName = $script:LogiRun.ExeName; RunPath = $script:LogiRun.RunPath }
+        $r = Resolve-AUIdentity $facts $script:Folder @($script:Logi)
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.MatchRuleId | Should -BeNullOrEmpty
+    }
+
+    It 'maps by folder before comparing names (Ruling 11)' {
+        $apps = @(
+            (New-TestApp 'Inkscape' 'Inkscape' @{ InstallLocation = 'C:\Program Files\Inkscape' })
+            (New-TestApp 'Python 3.14.3' 'Python Software Foundation')
+        )
+        $facts = New-TestFacts @{ ExeName = 'python.exe'; RunPath = 'C:\Program Files\Inkscape\bin\python.exe'; FileProductName = 'Python'; FileCompanyName = 'Python Software Foundation' }
+        $r = Resolve-AUIdentity $facts $script:Folder $apps
+        $r.ResolvedAppName | Should -BeExactly 'Inkscape'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+    }
+
+    It 'leaves a folder tie the D47 steps can''t separate unresolved, with both names as candidates' {
+        $r = Resolve-AUIdentity (New-TestFacts $script:PythonRun) $script:Folder $script:PythonApps
+        $r.MatchSection | Should -BeExactly 'None'
+        $r.CandidateTargets | Should -HaveCount 2
+        $r.CandidateTargets | Should -Contain 'Python 3.14.3 (64-bit)'
+        $r.CandidateTargets | Should -Contain 'Python 3.14.3 Core Interpreter (64-bit)'
+    }
+
+    It 'never takes a component for a folder candidate, so python.exe maps to Python itself (Review Focus 5, D53 e)' {
+        $components = @{ 'Python 3.14.3 Core Interpreter (64-bit)' = 'ps-comp-python-1' }
+        $index = New-AUAppIndex $script:PythonApps -ComponentApps $components
+        $r = Resolve-AUIdentity (New-TestFacts $script:PythonRun) $script:Folder $script:PythonApps -AppIndex $index
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+        $r.ResolvedAppName | Should -BeExactly 'Python 3.14.3 (64-bit)'
+        $r.CandidateTargets | Should -BeNullOrEmpty
+        # Matched ignoring case, as DisplayNames are.
+        $index = New-AUAppIndex $script:PythonApps -ComponentApps @{ 'PYTHON 3.14.3 CORE INTERPRETER (64-BIT)' = 'ps-comp-python-1' }
+        $index.ByOwnFolder['C:\Python314\'].Count | Should -Be 1
+    }
+
+    It 'sends a folder tie through the D47 steps: the product step separates it' {
+        $run = $script:PythonRun.Clone()
+        $run.FileProductName = 'Python'
+        $r = Resolve-AUIdentity (New-TestFacts $run) $script:Folder $script:PythonApps
+        $r.MatchSection | Should -BeExactly 'PowerStacks'
+        $r.MatchRuleId | Should -BeExactly 'ps-resolve-product'
+        $r.ResolvedAppName | Should -BeExactly 'Python 3.14.3 (64-bit)'
+    }
+
+    Context 'A folder tie doesn''t end the search (D53 b)' {
+        BeforeAll {
+            $script:Office = 'C:\Program Files\Microsoft Office'
+            $script:OfficeApps = @(
+                (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+            )
+            $script:Word = @{ ExeName = 'WINWORD.EXE'; RunPath = 'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE'; FileCompanyName = 'Microsoft Corporation'; FileProductName = 'Microsoft Office' }
+            $script:RuleWord = '{ "id": "ps-word-1", "type": "identity", "when": { "exeName": "WINWORD.EXE", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft 365 Apps for *", "publisher": "Microsoft Corporation" } }'
+        }
+
+        It 'lets a later rule map the exe when the D47 steps can''t separate the folder''s apps' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnMsi, $script:RuleOwnStore, $script:RuleOwnFolder, $script:RuleArp, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $script:OfficeApps
+            $r.MatchSection | Should -BeExactly 'PowerStacks'
+            $r.MatchRuleId | Should -BeExactly 'ps-word-1'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft 365 Apps for enterprise - en-us'
+            $r.CandidateTargets | Should -BeNullOrEmpty
+        }
+
+        It 'reports the folder tie''s apps, then a later rule''s tied apps, when no later rule maps the exe' {
+            # Visio and Project tie in the folder; the Word rule's two language entries record no folder and tie too.
+            $apps = @(
+                (New-TestApp 'Microsoft Visio - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Project - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation')
+                (New-TestApp 'Microsoft 365 Apps for enterprise - de-de' 'Microsoft Corporation')
+            )
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.EvidenceUsed | Should -BeExactly 'Verified'
+            @($r.CandidateTargets) | Should -Be @('Microsoft Visio - en-us', 'Microsoft Project - en-us', 'Microsoft 365 Apps for enterprise - en-us', 'Microsoft 365 Apps for enterprise - de-de')
+        }
+
+        It 'counts a later identity rule with no installed app as no hit while a folder tie is pending (Task 3 carry-over)' {
+            $apps = @(
+                (New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+                (New-TestApp 'Microsoft Visio LTSC Professional 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office })
+            )
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchSection | Should -BeExactly 'None'
+            $r.MatchRuleId | Should -BeNullOrEmpty
+            $r.TargetPattern | Should -BeNullOrEmpty
+            @($r.CandidateTargets) | Should -Be @('Microsoft Office LTSC Professional Plus 2021 - en-us', 'Microsoft Visio LTSC Professional 2021 - en-us')
+            # The search goes on past the empty hit: a later rule that maps the exe still wins.
+            $later = '{ "id": "ps-word-ltsc-1", "type": "identity", "when": { "exeName": "WINWORD.EXE", "publisher": "Microsoft Corporation" }, "target": { "displayName": "Microsoft Office LTSC*", "publisher": "Microsoft Corporation" } }'
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord, $later)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-word-ltsc-1'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
+            # With no folder tie, a rule with no installed app still matches (unchanged).
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m @($apps[0].PSObject.Copy() | ForEach-Object { $_.InstallLocation = $null; $_ })
+            $r.MatchRuleId | Should -BeExactly 'ps-word-1'
+            $r.ResolvedAppName | Should -BeNullOrEmpty
+        }
+
+        It 'still lets a folder hit that resolves win before the later rules' {
+            $m = New-TestMappings -PowerStacks @($script:RuleOwnFolder, $script:RuleWord)
+            $apps = @((New-TestApp 'Microsoft Office LTSC Professional Plus 2021 - en-us' 'Microsoft Corporation' @{ InstallLocation = $script:Office }), (New-TestApp 'Microsoft 365 Apps for enterprise - en-us' 'Microsoft Corporation'))
+            $r = Resolve-AUIdentity (New-TestFacts $script:Word) $m $apps
+            $r.MatchRuleId | Should -BeExactly 'ps-own-folder'
+            $r.ResolvedAppName | Should -BeExactly 'Microsoft Office LTSC Professional Plus 2021 - en-us'
         }
     }
 }

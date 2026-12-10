@@ -87,3 +87,65 @@ Describe 'ConvertFrom-AUExeInfo' {
         (ConvertFrom-AUExeInfo 'System').ExeName | Should -Be 'system'
     }
 }
+
+Describe 'ConvertFrom-AUExeInfo packaged IDs (D53 a)' {
+    BeforeAll {
+        $script:Teams = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $script:Evidence = @(
+            $script:Teams
+            'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.4768_neutral_neutral_cw5n1h2txyewy!FullTrustApp!StartMenuExperienceHost.exe!2078/03/20:12:52:31!43c04!'
+            'Claude_6.6395.0.0_x64__pzs8sxrjxfjjc!Claude!cowork-svc.exe!1970/01/01:00:00:00!d215c5!'
+            'Microsoft.WindowsCalculator_11.2607.0.0_x64__8wekyb3d8bbwe!App!CalculatorApp.exe!2026/08/05:17:11:30!0!'
+            'AdobeNotificationClient_7.0.7.25_x64__enpm4xejd91yc!runtimebroker07f4358a809ac99a64a67c1!RuntimeBroker.exe!2059/09/25:22:12:04!25e3e!'
+            'AppUp.IntelArcSoftware_26.36.2702.0_x64__8j3eq9eme6ctt!INTELGRAPHICSSOFTWARE!IntelGraphicsSoftware.Service.Graphics.exe!2026/04/29:12:56:32!58e44!'
+        )
+    }
+
+    It 'parses a packaged ID by its ! segments: Kind Package, the exe name, link time, and CheckSum' {
+        $r = ConvertFrom-AUExeInfo $script:Teams
+        $r.Kind | Should -Be 'Package'
+        $r.ExeName | Should -Be 'msedgewebview2.exe'
+        $r.LinkTimeUtc | Should -Be ([datetime]::new(2026, 11, 13, 11, 35, 7, [DateTimeKind]::Utc))
+        # Should -Be on datetimes compares ticks only, so assert Kind separately (F61).
+        $r.LinkTimeUtc.Kind | Should -Be 'Utc'
+        $r.CheckSum | Should -Be 0x45a984
+        $r.CheckSum | Should -BeOfType [uint32]
+    }
+
+    It 'takes the lowercase third segment as the exe name' {
+        (ConvertFrom-AUExeInfo $script:Evidence[1]).ExeName | Should -Be 'startmenuexperiencehost.exe'
+        (ConvertFrom-AUExeInfo $script:Evidence[2]).ExeName | Should -Be 'cowork-svc.exe'
+        (ConvertFrom-AUExeInfo $script:Evidence[4]).ExeName | Should -Be 'runtimebroker.exe'
+    }
+
+    It 'keeps a zero CheckSum as 0, not null' {
+        $r = ConvertFrom-AUExeInfo $script:Evidence[3]
+        $r.CheckSum | Should -Be 0
+        $r.CheckSum | Should -BeOfType [uint32]
+    }
+
+    It 'never splits a packaged ID as a path' {
+        foreach ($Id in $script:Evidence)
+        {
+            $r = ConvertFrom-AUExeInfo $Id
+            $r.Kind | Should -Be 'Package' -Because $Id
+            $r.ExeName | Should -Not -BeNullOrEmpty -Because $Id
+            $r.ExeName | Should -Not -Match '[/!\\]' -Because $Id
+            $r.ExeName | Should -BeLike '*.exe' -Because $Id
+        }
+    }
+
+    It 'keeps the two-segment form: Kind Package and no exe name' {
+        $p = ConvertFrom-AUExeInfo 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'
+        $p.Kind | Should -Be 'Package'
+        $p.ExeName | Should -BeNullOrEmpty
+    }
+
+    It 'parses a packaged-form ID whose first segment is not a package name by its segments, as Kind Other (Ruling 2)' {
+        $o = ConvertFrom-AUExeInfo 'not a package!App!tool.exe!2026/01/01:00:00:00!1a!'
+        $o.Kind | Should -Be 'Other'
+        $o.ExeName | Should -Be 'tool.exe'
+        $o.LinkTimeUtc | Should -Be ([datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))
+        $o.CheckSum | Should -Be 0x1a
+    }
+}
