@@ -1293,7 +1293,7 @@ Describe 'Publisher guard (D53 c)' {
         $script:KeePassName = 'KeePass Password Safe 2.57.1'
         $script:KeePassApps = @((New-TestApp $script:KeePassName 'Dominik Reichl'))
         $script:KeePassKnown = New-TestKnown @{ $script:KeePassName = 'keepass.exe' }
-        # Julien's case: the vendor renamed the exe, so the new one is unmapped and the known one never ran.
+        # A review case: the vendor renamed the exe, so the new one is unmapped and the known one never ran.
         function New-TestRenamedRun([hashtable]$Facts = @{}, [hashtable]$Values = @{})
         {
             $FactValues = @{ ExeName = 'kp.exe'; RunPath = 'D:\Portable\KeePass\kp.exe'; FileCompanyName = 'Dominik Reichl'; FileProductName = 'KeePass'; FileDescription = 'KeePass' }
