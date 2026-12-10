@@ -153,3 +153,144 @@ Describe 'The modular script, run whole (D56)' {
         $Run.Log | Should -Not -Match 'no App Usage module can be used'
     }
 }
+
+# The install settings, run whole. The staging folder and the registry key are stand-ins, so nothing
+# touches Program Files or HKLM, and the Gallery function is a stand-in that only records the call,
+# so no test here can reach the PowerShell Gallery.
+Describe 'The modular script, run whole, with the install settings (D56)' {
+    BeforeAll {
+        $InstallStubs = $Stubs + "`n" + @'
+function New-AUStagingFolder { param ($TrustedRoot) $Path = Join-Path $env:AU_TEST_STAGING ([guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $Path -Force); $Path }
+function Remove-AUStagingFolder { param ($Path, $TrustedRoot) if ($Path -and (Test-Path -LiteralPath $Path)) { Remove-Item -LiteralPath $Path -Recurse -Force } }
+function Get-AUGalleryModule { [IO.File]::AppendAllText($env:AU_TEST_CALLS, "Get-AUGalleryModule $($args -join ' ')`n"); [pscustomobject]@{ Ok = $false; Version = $null; StagedFolder = $null; Reason = 'the test stand-in answered' } }
+$script:AUModuleStateKey = $env:AU_TEST_STATEKEY
+'@
+        $StateParent = 'HKCU:\Software\PowerStacksTests'
+
+        # An address nothing answers at: a port that was free a moment ago, with words in the path
+        # and the query that would be easy to find in a log.
+        function New-TestDeadUrl
+        {
+            $Listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+            $Listener.Start()
+            $Port = $Listener.LocalEndpoint.Port
+            $Listener.Stop()
+            $Secret = 'ausecret' + [guid]::NewGuid().ToString('N')
+            return [pscustomobject]@{ Url = "https://localhost:$Port/$Secret/PowerStacks.Intune.AppUsage.20.1.0.nupkg?sig=$Secret"; Port = $Port; Secret = $Secret }
+        }
+
+        function New-TestStateKey { return (Join-Path $StateParent ([guid]::NewGuid().ToString('N'))) }
+
+        function Get-TestStateValue([string]$Key, [string]$Name)
+        {
+            if (-not (Test-Path -LiteralPath $Key)) { return $null }
+            return (Get-ItemProperty -LiteralPath $Key -ErrorAction SilentlyContinue).$Name
+        }
+
+        function Invoke-TestInstallRun([hashtable]$Settings, [string]$StateKey, [string]$ModulesRoot = '')
+        {
+            $Staging = Join-Path $TestDrive ("staging-{0}" -f [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $Staging | Out-Null
+            $env:AU_TEST_STAGING = $Staging
+            $env:AU_TEST_STATEKEY = $StateKey
+            try { $Run = Invoke-TestScriptRun -Text $Modular -Settings $Settings -ModulesRoot $ModulesRoot -StubText $InstallStubs }
+            finally { Remove-Item Env:\AU_TEST_STAGING, Env:\AU_TEST_STATEKEY -ErrorAction SilentlyContinue }
+            $Run | Add-Member -NotePropertyName StagingLeft -NotePropertyValue @(Get-ChildItem -LiteralPath $Staging -Force).Count
+            return $Run
+        }
+    }
+
+    AfterAll {
+        if (Test-Path -LiteralPath $StateParent) { Remove-Item -LiteralPath $StateParent -Recurse -Force }
+    }
+
+    It 'install on, hosting on, and an address nothing answers at: the inventory is still sent, the row says InstallFailed, and no part of the address is logged' {
+        $Dead = New-TestDeadUrl
+        $Key = New-TestStateKey
+        $Plain = Invoke-TestScriptRun -Text $Modular -Settings @{ CollectAppMetering = '$false' }
+        $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true'; AppUsageCustomerHostedModule = '$true'; AppUsageHostedModuleUrl = "'$($Dead.Url)'" }
+        $Run.Code | Should -Be 0
+        $Run.Code | Should -Be $Plain.Code
+        @($Run.Output).Count | Should -Be 1
+        $Run.Output[0] | Should -Match 'AppInventory: OK'
+        $Run.Rows.Count | Should -Be 1
+        $Row = $Run.Rows[0]
+        $Row.AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:InstallFailed'
+        $Row.AppUsageEnabled_b | Should -BeTrue
+        $Row.InstalledApps1_s | Should -Not -BeNullOrEmpty
+        $Run.Log | Should -Match "the module couldn't be installed from the address in \`$AppUsageHostedModuleUrl: "
+        $Run.Log | Should -Match "no App Usage module can be used \(InstallFailed\), so App Usage doesn't run and the inventory uses its own app read\."
+        $Everything = $Run.Log + "`n" + ($Run.Output -join "`n")
+        foreach ($Part in @('localhost', $Dead.Secret, 'sig=', ":$($Dead.Port)")) { $Everything.Contains($Part) | Should -BeFalse -Because $Part }
+        $Run.Calls | Should -BeNullOrEmpty
+        $Run.StagingLeft | Should -Be 0
+        Get-TestStateValue $Key 'ModuleFailedUtc' | Should -Not -BeNullOrEmpty
+        Get-TestStateValue $Key 'ModuleCheckedUtc' | Should -BeNullOrEmpty
+    }
+
+    It 'a second run inside the four hours doesn''t try the download again' {
+        $Dead = New-TestDeadUrl
+        $Key = New-TestStateKey
+        $Settings = @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true'; AppUsageCustomerHostedModule = '$true'; AppUsageHostedModuleUrl = "'$($Dead.Url)'" }
+        $First = Invoke-TestInstallRun -StateKey $Key -Settings $Settings
+        $First.Log | Should -Match "the module couldn't be installed from"
+        $Failed = Get-TestStateValue $Key 'ModuleFailedUtc'
+        $Failed | Should -Not -BeNullOrEmpty
+        $Second = Invoke-TestInstallRun -StateKey $Key -Settings $Settings
+        $Second.Code | Should -Be 0
+        $Second.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:InstallFailed'
+        $Second.Log | Should -Match "the last download failed less than 4 hours ago, so this run doesn't try again\."
+        $Second.Log | Should -Not -Match "the module couldn't be installed from"
+        Get-TestStateValue $Key 'ModuleFailedUtc' | Should -BeExactly $Failed
+    }
+
+    It 'keep latest on, a module there, and an address nothing answers at: the module there runs, and the status carries ModuleUpdateFailed' {
+        $Dead = New-TestDeadUrl
+        $Key = New-TestStateKey
+        $Root = Join-Path $TestDrive ("modules-{0}" -f [guid]::NewGuid().ToString('N'))
+        New-TestStandInModule $Root '20.1.0'
+        $Run = Invoke-TestInstallRun -StateKey $Key -ModulesRoot $Root -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = '$true'; AppUsageHostedModuleUrl = "'$($Dead.Url)'" }
+        $Run.Code | Should -Be 0
+        $Run.Log | Should -Match "a newer module couldn't be looked for or installed from the address in \`$AppUsageHostedModuleUrl: .* App Usage runs with version 20\.1\.0\."
+        $Run.Log | Should -Match 'App Usage: the stand-in module ran\.'
+        @($Run.Calls | Where-Object { $_ -like 'Invoke-AppUsage*' }).Count | Should -Be 1
+        @($Run.Calls | Where-Object { $_ -like 'Get-AUGalleryModule*' }).Count | Should -Be 0
+        # The stand-in returns nothing and can't send App Usage rows, so the status is read from the
+        # log line the script writes after it adds the loader's values to the run's own.
+        $Run.Log | Should -Match 'App Usage status: AppUsageFailed; ModuleUpdateFailed'
+        $Run.Log | Should -Not -Match 'ModuleUnavailable'
+        $Run.Rows.Count | Should -Be 1
+        $Run.Log.Contains($Dead.Secret) | Should -BeFalse
+        Get-TestStateValue $Key 'ModuleFailedUtc' | Should -Not -BeNullOrEmpty
+    }
+
+    It 'hosting on with the address left blank downloads nothing, and never asks the PowerShell Gallery' {
+        $Key = New-TestStateKey
+        $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true'; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = '$true' }
+        $Run.Code | Should -Be 0
+        $Run.Calls | Should -BeNullOrEmpty
+        $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:NotInstalled; ConfigInvalid:AppUsageHostedModuleUrl'
+        Test-Path -LiteralPath $Key | Should -BeFalse
+    }
+
+    It 'install on without hosting asks the PowerShell Gallery for the version the script was built with' {
+        $Key = New-TestStateKey
+        $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true' }
+        $Run.Code | Should -Be 0
+        @($Run.Calls).Count | Should -Be 1
+        $Run.Calls[0] | Should -Match '^Get-AUGalleryModule '
+        $Run.Calls[0] | Should -Match '-ExactVersion:? 20\.1\.0'
+        $Run.Calls[0] | Should -Match '-Repository:? PSGallery'
+        $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:InstallFailed'
+        $Run.Log | Should -Match "the module couldn't be installed from the PowerShell Gallery: the test stand-in answered\."
+    }
+
+    It 'with every install setting off, nothing is downloaded and no state is written' {
+        $Key = New-TestStateKey
+        $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'" }
+        $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:NotInstalled'
+        $Run.Calls | Should -BeNullOrEmpty
+        $Run.StagingLeft | Should -Be 0
+        Test-Path -LiteralPath $Key | Should -BeFalse
+    }
+}

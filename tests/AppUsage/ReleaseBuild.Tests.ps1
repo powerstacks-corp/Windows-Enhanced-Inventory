@@ -424,6 +424,68 @@ Describe 'Build-InventoryRelease.ps1' {
         Test-Path (Split-Path $Out) | Should -BeFalse
     }
 
+    It 'the modular script holds the five module settings once each, and as released it downloads nothing (D56)' {
+        foreach ($Line in @('$AppUsageInstallModule = $false', '$AppUsageKeepModuleLatest = $false', '$AppUsageCustomerHostedModule = $false', "`$AppUsageHostedModuleUrl = ''", "`$AppUsageModuleSigner = '<stamped by the build>'"))
+        {
+            [regex]::Matches($Modular, '(?m)^' + [regex]::Escape($Line) + ' # App Usage module: ').Count | Should -Be 1 -Because $Line
+        }
+        foreach ($Name in @('AppUsageInstallModule', 'AppUsageKeepModuleLatest', 'AppUsageCustomerHostedModule', 'AppUsageHostedModuleUrl', 'AppUsageModuleSigner'))
+        {
+            [regex]::Matches($Modular, '(?m)^\$' + $Name + '\b').Count | Should -Be 1 -Because $Name
+        }
+    }
+
+    It 'the modular script has the install and keep latest code, and the built-in script has none of it (D56)' {
+        $New = @('Get-AUModuleState', 'Set-AUModuleState', 'Test-AUModuleActionDue', 'Remove-AUModuleTree', 'New-AUStagingFolder', 'Remove-AUStagingFolder', 'Install-AUStagedModule', 'Remove-AUOldModuleVersions', 'Invoke-AUChildPowerShell', 'Get-AUGalleryModule', 'Get-AUHostedModule', 'Invoke-AUModuleDownload')
+        $InModular = Get-TestFunctionNames $Modular
+        $InBuilt = Get-TestFunctionNames $Built
+        foreach ($Name in $New)
+        {
+            $InModular | Should -Contain $Name
+            $InBuilt | Should -Not -Contain $Name
+        }
+        $Built | Should -Not -Match '(?m)^\$AppUsage(?:InstallModule|KeepModuleLatest|CustomerHostedModule|HostedModuleUrl|ModuleSigner)\b'
+        foreach ($Word in @('AUGalleryWorker', 'Save-Module', 'PSGallery', 'AppUsageModuleStaging', 'ModuleFailedUtc', 'HttpWebRequest')) { $Built.Contains($Word) | Should -BeFalse -Because $Word }
+    }
+
+    It 'stops when the loader defines a function the App Usage code also defines: the source script would run the wrong one (D56)' {
+        # Get-AUModulesRoot is the loader's. A second one in the App Usage code is the mistake.
+        $Path = New-TestSource 'dup-function' '' "function Get-AUModulesRoot { 'C:\Elsewhere' }`r`n"
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'Get-AUModulesRoot'
+        $r.Output | Should -Match 'also defines'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
+    It 'no function is defined in both the loader and the App Usage code of the source (D56)' {
+        $Loader = [regex]::Match($Source, '(?ms)^#region APPUSAGELOADER\r?\n(.*?)^#endregion APPUSAGELOADER').Groups[1].Value
+        $Engine = [regex]::Match($Source, $RegionPattern).Groups[1].Value
+        $InEngine = Get-TestFunctionNames $Engine
+        @(Get-TestFunctionNames $Loader | Where-Object { $InEngine -contains $_ }) | Should -BeNullOrEmpty
+    }
+
+    It 'stops when the source ships with a module install setting turned on: <Line> (D56)' -ForEach @(
+        @{ Line = '$AppUsageInstallModule = $false'; Changed = '$AppUsageInstallModule = $true'; Name = 'AppUsageInstallModule' }
+        @{ Line = '$AppUsageKeepModuleLatest = $false'; Changed = '$AppUsageKeepModuleLatest = $true'; Name = 'AppUsageKeepModuleLatest' }
+        @{ Line = '$AppUsageCustomerHostedModule = $false'; Changed = '$AppUsageCustomerHostedModule = $true'; Name = 'AppUsageCustomerHostedModule' }
+        @{ Line = "`$AppUsageHostedModuleUrl = ''"; Changed = "`$AppUsageHostedModuleUrl = 'https://files.contoso.com/module.nupkg'"; Name = 'AppUsageHostedModuleUrl' }
+    ) {
+        $Path = New-TestSource ("shipped-on-" + $Name)
+        $Text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+        $Text.Contains("$Line # App Usage module: ") | Should -BeTrue
+        $Text = $Text.Replace("$Line # App Usage module: ", "$Changed # App Usage module: ")
+        [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match ([regex]::Escape('$' + $Name))
+        $r.Output | Should -Match 'downloads nothing'
+        $r.Output | Should -Not -Match 'contoso'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
     It 'an over-limit build leaves nothing that looks like a release' {
         # App Usage code outside core is in the built-in script and not in the modular script, so
         # 100 KB of it pushes only the built-in script over its limit.

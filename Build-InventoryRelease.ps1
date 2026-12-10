@@ -460,6 +460,25 @@ if ([regex]::Matches($Modular, [regex]::Escape($SignerLine)).Count -ne 1) { Stop
 $WorkerMatches = [regex]::Matches($Modular, "(?ms)^\`$script:AUGalleryWorker = @'\r?\n(.*?)^'@\r?$")
 if ($WorkerMatches.Count -ne 1) { Stop-Build 2 "$SourcePath needs exactly one `$script:AUGalleryWorker here-string in the loader." }
 if ($WorkerMatches[0].Groups[1].Value.Contains('"')) { Stop-Build 2 'The Gallery worker ($script:AUGalleryWorker) holds a double quotation mark. It is passed to a child PowerShell as one argument, so use single quotation marks only.' }
+# As released, the modular script downloads nothing: the four install settings ship off or blank.
+foreach ($ShippedLine in @('$AppUsageInstallModule = $false', '$AppUsageKeepModuleLatest = $false', '$AppUsageCustomerHostedModule = $false', "`$AppUsageHostedModuleUrl = ''"))
+{
+    $ShippedName = $ShippedLine.Substring(0, $ShippedLine.IndexOf(' '))
+    $AsShipped = [regex]::Matches($Modular, '(?m)^' + [regex]::Escape($ShippedLine) + ' # ').Count
+    $AnyValue = [regex]::Matches($Modular, '(?m)^' + [regex]::Escape($ShippedName) + '\b').Count
+    if ($AsShipped -ne 1 -or $AnyValue -ne 1) { Stop-Build 2 "The settings block must have exactly one $ShippedName line, and it must be the line a release ships with ($ShippedLine), because a released modular script downloads nothing until the customer turns that on." }
+}
+# The source script holds both the App Usage code and the loader, and PowerShell keeps the later of
+# two functions with one name. So a name can't be in both, whatever each built script ends up with.
+$FunctionNames = {
+    param ([string]$Text)
+    $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+    @($Ast.FindAll({ param ($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+}
+$LoaderFunctions = @(& $FunctionNames ([regex]::Match($Output, $LoaderPattern).Groups[1].Value))
+$EngineFunctions = @(& $FunctionNames $EngineText)
+$InBoth = @($LoaderFunctions | Where-Object { $EngineFunctions -contains $_ } | Sort-Object -Unique)
+if ($InBoth.Count -gt 0) { Stop-Build 2 "The loader defines a function that the App Usage code also defines, so nothing was built: $($InBoth -join ', '). Give the loader's function another name." }
 if ($StampSigner) { $Modular = $Modular.Replace($SignerLine, "`$AppUsageModuleSigner = '$StampSigner'") }
 $Output = [regex]::Replace($Output, $SettingsPattern, '')
 $LoaderNow = [regex]::Match($Output, $LoaderPattern).Groups[1]
