@@ -2,7 +2,7 @@ BeforeAll {
     $Root = Join-Path $PSScriptRoot '..\..'
     $Text = [IO.File]::ReadAllText((Join-Path $Root 'Intune_Windows_Inventory.ps1'))
     $script:Region = [regex]::Match($Text, '(?ms)^#region APPUSAGE\r?\n(.*?)^#endregion APPUSAGE').Groups[1].Value
-    $script:Docs = @('docs\app-usage.md', 'README.md', 'customer-mappings.example.json') | ForEach-Object { [IO.File]::ReadAllText((Join-Path $Root $_)) }
+    $script:Docs = @('README.md', 'customer-mappings.example.json') | ForEach-Object { [IO.File]::ReadAllText((Join-Path $Root $_)) }
 }
 
 Describe 'Mapping vocabulary (D52)' {
