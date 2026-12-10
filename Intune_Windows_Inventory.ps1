@@ -11297,6 +11297,8 @@ $script:AUStatusTokens = @(
     'ModuleUnavailable:SignatureInvalid'    # Modular script: no module version there passes the signature check.
     'ModuleUnavailable:VersionUnsupported'  # Modular script: only module versions outside the accepted range are there.
     'ModuleUnavailable:LoadFailed'      # Modular script: the module passed the checks and didn't load.
+    'ModuleUnavailable:InstallFailed'   # Modular script: install is on, and the module couldn't be installed.
+    'ModuleUpdateFailed'                # Modular script: a newer module couldn't be looked for or installed; the one there ran.
     'ConfigInvalid:<setting>'           # That setting is wrongly configured: the script used its default (D56).
 )
 # END APPUSAGE CORE
@@ -12988,7 +12990,7 @@ $script:AUStagingRelative = 'PowerStacks\AppUsageModuleStaging'
 # A staging folder older than this is what a run that was stopped left behind.
 $script:AUStagingMaxAgeMinutes = 30
 
-function Remove-AUFolderTree
+function Remove-AUModuleTree
 {
     <#
 .SYNOPSIS
@@ -13015,7 +13017,7 @@ function Remove-AUFolderTree
         {
             if (($Child.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
             {
-                if (-not (Remove-AUFolderTree -Path $Child.FullName)) { return $false }
+                if (-not (Remove-AUModuleTree -Path $Child.FullName)) { return $false }
             }
             else
             {
@@ -13061,7 +13063,7 @@ function New-AUStagingFolder
         $Oldest = [datetime]::UtcNow.AddMinutes(-$script:AUStagingMaxAgeMinutes)
         foreach ($Left in (New-Object IO.DirectoryInfo $Base).GetDirectories())
         {
-            if ($Left.CreationTimeUtc -lt $Oldest) { [void](Remove-AUFolderTree -Path $Left.FullName) }
+            if ($Left.CreationTimeUtc -lt $Oldest) { [void](Remove-AUModuleTree -Path $Left.FullName) }
         }
         $Staging = Join-Path $Base ([guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($Staging)
@@ -13097,7 +13099,7 @@ function Remove-AUStagingFolder
         $Under = [IO.Path]::GetFullPath((Join-Path $TrustedRoot $script:AUStagingRelative)).TrimEnd('\') + '\'
         $Full = [IO.Path]::GetFullPath($Path)
         if (-not $Full.StartsWith($Under, [StringComparison]::OrdinalIgnoreCase) -or $Full.Length -le $Under.Length) { return }
-        [void](Remove-AUFolderTree -Path $Full)
+        [void](Remove-AUModuleTree -Path $Full)
     }
     catch { }
 }#endfunction
@@ -13158,7 +13160,7 @@ function Install-AUStagedModule
                 return $Result
             }
             Write-AULog "module version $Label on the device can't be used, so the downloaded copy replaces it." -Type 2
-            if (-not (Remove-AUFolderTree -Path $Target)) { $Result.Reason = "the unusable copy of version $Label couldn't be removed"; return $Result }
+            if (-not (Remove-AUModuleTree -Path $Target)) { $Result.Reason = "the unusable copy of version $Label couldn't be removed"; return $Result }
         }
         elseif ([IO.File]::Exists($Target)) { [IO.File]::Delete($Target) }
 
@@ -13181,7 +13183,7 @@ function Install-AUStagedModule
             $Result.Reason = ''
             return $Result
         }
-        [void](Remove-AUFolderTree -Path $Target)
+        [void](Remove-AUModuleTree -Path $Target)
         $Result.Reason = "version $Label didn't pass the signature check after it was put in place, so it was removed"
         return $Result
     }
@@ -13193,7 +13195,7 @@ function Install-AUStagedModule
     }
     finally
     {
-        if ($Temp -and [IO.Directory]::Exists($Temp)) { [void](Remove-AUFolderTree -Path $Temp) }
+        if ($Temp -and [IO.Directory]::Exists($Temp)) { [void](Remove-AUModuleTree -Path $Temp) }
     }
 }#endfunction
 
@@ -13231,7 +13233,7 @@ function Remove-AUOldModuleVersions
             if (@($Keep) -contains $Parsed) { continue }
             if (($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             if ($Folder.GetDirectories().Count -gt 0) { continue }
-            if (Remove-AUFolderTree -Path $Folder.FullName) { Write-AULog "removed the older module version $($Folder.Name)." }
+            if (Remove-AUModuleTree -Path $Folder.FullName) { Write-AULog "removed the older module version $($Folder.Name)." }
             else { Write-AULog "the older module version $($Folder.Name) couldn't be removed." -Type 2 }
         }
     }
@@ -13648,9 +13650,9 @@ function Get-AUHostedModule
         if ($Zip) { try { $Zip.Dispose() } catch { } }
         if ($Response) { try { $Response.Close() } catch { } }
         try { if ($Package -and [IO.File]::Exists($Package)) { [IO.File]::Delete($Package) } } catch { }
-        if ($Unpack) { [void](Remove-AUFolderTree -Path $Unpack) }
+        if ($Unpack) { [void](Remove-AUModuleTree -Path $Unpack) }
         # A refused package leaves nothing staged.
-        if (-not $Result.StagedFolder -and $StagingRoot) { [void](Remove-AUFolderTree -Path (Join-Path $StagingRoot $script:AUModuleName)) }
+        if (-not $Result.StagedFolder -and $StagingRoot) { [void](Remove-AUModuleTree -Path (Join-Path $StagingRoot $script:AUModuleName)) }
     }
 }#endfunction
 
@@ -13687,37 +13689,256 @@ function Import-AUModule
     }
 }#endfunction
 
+function Invoke-AUModuleDownload
+{
+    <#
+.SYNOPSIS
+    Gets a module version from the PowerShell Gallery or from the customer-hosted file, and puts it
+    in the modules folder when it passes the signature check. Never throws.
+.DESCRIPTION
+    Returns Status: Installed (a version was put in place), Current (an update was asked for and the
+    device already has the newest), or Failed, with Reason for the log. The staging folder is removed
+    whatever happens. With customer hosting on, the Gallery is never asked.
+.PARAMETER Kind
+    Install (no module on the device can be used) or Update (look for a newer one).
+.PARAMETER Have
+    The version the device has, for an update.
+.PARAMETER Signer
+    The trusted signer.
+.PARAMETER KeepLatest
+    The $AppUsageKeepModuleLatest setting: an install takes the newest version, not the one the
+    script was built with.
+.PARAMETER Hosted
+    The $AppUsageCustomerHostedModule setting.
+.PARAMETER HostedUrl
+    The $AppUsageHostedModuleUrl setting, as Test-AUSettings returned it.
+.PARAMETER ModulesRoot
+    The modules folder.
+.PARAMETER TrustedRoot
+    Program Files. Tests give another folder.
+.PARAMETER Repository
+    The registered repository's name. Tests give a local folder repository.
+#>
+    param (
+        [string]$Kind,
+        [object]$Have,
+        [string]$Signer,
+        [bool]$KeepLatest,
+        [bool]$Hosted,
+        [string]$HostedUrl,
+        [string]$ModulesRoot,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles'),
+        [string]$Repository = 'PSGallery'
+    )
+
+    $Result = [pscustomobject]@{ Status = 'Failed'; Version = $null; Reason = 'nothing was downloaded' }
+    $Staging = $null
+    try
+    {
+        $Staging = New-AUStagingFolder -TrustedRoot $TrustedRoot
+        if (-not $Staging) { $Result.Reason = 'no folder to download into could be made'; return $Result }
+        $Ask = @{ StagingRoot = $Staging; Interface = [int]$script:AUInterface; MinimumVersion = [version]$script:AUVersion }
+        if ($Kind -eq 'Update' -and $Have) { $Ask.NewerThan = [version]$Have }
+        if ($Hosted) { $Got = Get-AUHostedModule @Ask -Url $HostedUrl }
+        else
+        {
+            # Install without keep latest takes the version this script was built with, so a fleet
+            # stays on one version.
+            if ($Kind -eq 'Install' -and -not $KeepLatest) { $Ask.ExactVersion = [version]$script:AUVersion }
+            $Got = Get-AUGalleryModule @Ask -Repository $Repository
+        }
+        if ($null -eq $Got -or -not $Got.Ok)
+        {
+            if ($Got -and $Got.Reason) { $Result.Reason = [string]$Got.Reason }
+            return $Result
+        }
+        $Result.Version = $Got.Version
+        if (-not $Got.StagedFolder)
+        {
+            if ($Kind -eq 'Update')
+            {
+                $Result.Status = 'Current'
+                $Result.Reason = ''
+            }
+            return $Result
+        }
+        $Placed = Install-AUStagedModule -StagedFolder $Got.StagedFolder -ModulesRoot $ModulesRoot -Signer $Signer -TrustedRoot $TrustedRoot
+        if ($Placed -and $Placed.Installed)
+        {
+            $Result.Status = 'Installed'
+            $Result.Reason = ''
+        }
+        elseif ($Placed -and $Placed.Reason) { $Result.Reason = [string]$Placed.Reason }
+        return $Result
+    }
+    catch
+    {
+        # Only the kind of error: its message could repeat the hosted address.
+        $Result.Status = 'Failed'
+        $Result.Reason = "the download step failed ($($_.Exception.GetType().Name))"
+        return $Result
+    }
+    finally
+    {
+        if ($Staging) { Remove-AUStagingFolder -Path $Staging -TrustedRoot $TrustedRoot }
+    }
+}#endfunction
+
 function Initialize-AUEngine
 {
     <#
 .SYNOPSIS
-    Makes the App Usage code available to the modular script: finds, checks, and loads the module.
-    Never throws.
+    Makes the App Usage code available to the modular script: finds, checks, and loads the module,
+    and installs or updates it first when the settings say so. Never throws.
 .DESCRIPTION
-    Returns Ready ($true when Invoke-AppUsage can be called) and Tokens (ModuleUnavailable:<reason>
-    when not ready: NotInstalled, VersionUnsupported, SignatureInvalid, or LoadFailed).
+    1. Look: the newest version on the device that this script accepts and that passes the signature
+       check.
+    2. Keep latest (only with $AppUsageKeepModuleLatest on, a usable module there, and at most once
+       in AUUpdateCheckHours): ask for a newer version, and put it in place when there is one.
+    3. Install (only with $AppUsageInstallModule on and no usable module there): get the version this
+       script was built with, or the newest when keep latest is on too.
+    4. Load the chosen version by the full path of its manifest.
+    After any failed download nothing is tried for AURetryHours. With customer hosting on, the
+    download comes from the hosted file and the PowerShell Gallery is never asked.
+    Returns Ready ($true when Invoke-AppUsage can be called) and Tokens: ModuleUnavailable:<reason>
+    when not ready (NotInstalled, VersionUnsupported, SignatureInvalid, InstallFailed, or
+    LoadFailed), and ModuleUpdateFailed, ready or not, when a look for a newer version failed.
 .PARAMETER Signer
     The trusted signer, as Test-AUSettings returned it; blank when the setting is wrong.
+.PARAMETER Install
+    The $AppUsageInstallModule setting.
+.PARAMETER KeepLatest
+    The $AppUsageKeepModuleLatest setting.
+.PARAMETER Hosted
+    The $AppUsageCustomerHostedModule setting.
+.PARAMETER HostedUrl
+    The $AppUsageHostedModuleUrl setting, as Test-AUSettings returned it; blank when it's wrong.
+.PARAMETER ModulesRoot
+    The modules folder. Tests give another folder.
+.PARAMETER TrustedRoot
+    Program Files. Tests give another folder.
+.PARAMETER StateKey
+    The registry key of the two times. Tests give a key under TestRegistry.
+.PARAMETER Repository
+    The registered repository's name. Tests give a local folder repository.
 #>
     param (
-        [string]$Signer
+        [string]$Signer,
+        [bool]$Install = $false,
+        [bool]$KeepLatest = $false,
+        [bool]$Hosted = $false,
+        [string]$HostedUrl = '',
+        [string]$ModulesRoot = (Get-AUModulesRoot),
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles'),
+        [string]$StateKey = $script:AUModuleStateKey,
+        [string]$Repository = 'PSGallery'
     )
 
+    $Tokens = New-Object 'System.Collections.Generic.List[string]'
     try
     {
-        $Found = Find-AUInstalledModule -ModulesRoot (Get-AUModulesRoot) -Interface ([int]$script:AUInterface) -MinimumVersion ([version]$script:AUVersion) -Signer $Signer
+        $Interface = [int]$script:AUInterface
+        $Built = [version]$script:AUVersion
+        $Found = Find-AUInstalledModule -ModulesRoot $ModulesRoot -Interface $Interface -MinimumVersion $Built -Signer $Signer -TrustedRoot $TrustedRoot
+
+        # Does this run download? Install: nothing usable is there. Update: something is.
+        $Kind = ''
+        if (-not $Found.ManifestPath -and $Install) { $Kind = 'Install' }
+        elseif ($Found.ManifestPath -and $KeepLatest) { $Kind = 'Update' }
+        # Without a signer no download could pass the check.
+        if ($Kind -and [string]::IsNullOrWhiteSpace($Signer)) { $Kind = '' }
+        if ($Kind -and $Hosted -and [string]::IsNullOrWhiteSpace($HostedUrl))
+        {
+            # Never the Gallery while customer hosting is on, even when its address is wrong.
+            Write-AULog "customer hosting is on and `$AppUsageHostedModuleUrl can't be used, so the module isn't downloaded." -Type 2
+            $Kind = ''
+        }
+        $InstallFailed = $false
+        if ($Kind)
+        {
+            $From = 'the PowerShell Gallery'
+            if ($Hosted) { $From = 'the address in $AppUsageHostedModuleUrl' }
+            $State = Get-AUModuleState -KeyPath $StateKey
+            if (-not (Test-AUModuleActionDue -State $State -Kind $Kind))
+            {
+                if ($Kind -eq 'Install')
+                {
+                    $InstallFailed = $true
+                    Write-AULog "the module isn't on the device, and the last download failed less than $($script:AURetryHours) hours ago, so this run doesn't try again." -Type 2
+                }
+            }
+            else
+            {
+                $Outcome = Invoke-AUModuleDownload -Kind $Kind -Have $Found.Version -Signer $Signer -KeepLatest $KeepLatest -Hosted $Hosted -HostedUrl $HostedUrl -ModulesRoot $ModulesRoot -TrustedRoot $TrustedRoot -Repository $Repository
+                $Now = [datetime]::UtcNow
+                $Failed = ($Outcome.Status -eq 'Failed')
+                $Why = [string]$Outcome.Reason
+                $Previous = $Found.Version
+                if ($Outcome.Status -eq 'Installed')
+                {
+                    # A copy was put in place. It counts only when the look now gives it: a copy the
+                    # look refuses would otherwise be downloaded again on every run.
+                    $Found = Find-AUInstalledModule -ModulesRoot $ModulesRoot -Interface $Interface -MinimumVersion $Built -Signer $Signer -TrustedRoot $TrustedRoot
+                    if (-not $Found.ManifestPath)
+                    {
+                        $Failed = $true
+                        $Why = "the copy that was put in place can't be used"
+                    }
+                    elseif ($Kind -eq 'Update' -and -not ($Previous -and $Found.Version -gt $Previous))
+                    {
+                        $Failed = $true
+                        $Why = "the copy that was put in place isn't the version in use"
+                    }
+                }
+                if ($Failed)
+                {
+                    [void](Set-AUModuleState -KeyPath $StateKey -Failed $Now)
+                    if ($Kind -eq 'Install')
+                    {
+                        $InstallFailed = $true
+                        Write-AULog "the module couldn't be installed from $($From): $Why. The script tries again after $($script:AURetryHours) hours." -Type 3
+                    }
+                    else
+                    {
+                        $Tokens.Add('ModuleUpdateFailed')
+                        $Runs = ''
+                        if ($Found.ManifestPath) { $Runs = " App Usage runs with version $($Found.Version)." }
+                        Write-AULog "a newer module couldn't be looked for or installed from $($From): $Why.$Runs The script tries again after $($script:AURetryHours) hours." -Type 2
+                    }
+                }
+                else
+                {
+                    [void](Set-AUModuleState -KeyPath $StateKey -Checked $Now -ClearFailed)
+                    if ($Outcome.Status -eq 'Installed')
+                    {
+                        if ($Kind -eq 'Install') { Write-AULog "installed the App Usage module, version $($Found.Version), from $From." }
+                        else
+                        {
+                            Write-AULog "updated the App Usage module from version $Previous to $($Found.Version), from $From."
+                            Remove-AUOldModuleVersions -ModulesRoot $ModulesRoot -Keep @([version]$Found.Version, [version]$Previous) -TrustedRoot $TrustedRoot
+                        }
+                    }
+                }
+            }
+        }
+
         if (-not $Found.ManifestPath)
         {
-            Write-AULog "no App Usage module can be used ($($Found.Reason)), so App Usage doesn't run and the inventory uses its own app read." -Type 2
-            return [pscustomobject]@{ Ready = $false; Tokens = @("ModuleUnavailable:$($Found.Reason)") }
+            $Reason = [string]$Found.Reason
+            if ($InstallFailed) { $Reason = 'InstallFailed' }
+            Write-AULog "no App Usage module can be used ($Reason), so App Usage doesn't run and the inventory uses its own app read." -Type 2
+            $Tokens.Add("ModuleUnavailable:$Reason")
+            return [pscustomobject]@{ Ready = $false; Tokens = $Tokens.ToArray() }
         }
-        if (Import-AUModule -ManifestPath $Found.ManifestPath -Log ${function:Write-CMTraceLog}) { return [pscustomobject]@{ Ready = $true; Tokens = @() } }
-        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+        if (Import-AUModule -ManifestPath $Found.ManifestPath -Log ${function:Write-CMTraceLog}) { return [pscustomobject]@{ Ready = $true; Tokens = $Tokens.ToArray() } }
+        $Tokens.Add('ModuleUnavailable:LoadFailed')
+        return [pscustomobject]@{ Ready = $false; Tokens = $Tokens.ToArray() }
     }
     catch
     {
         try { Write-AULog "the App Usage module couldn't be made ready: $(Get-AUSafeLogText $_.Exception.Message)" -Type 3 } catch { }
-        return [pscustomobject]@{ Ready = $false; Tokens = @('ModuleUnavailable:LoadFailed') }
+        if (-not $Tokens.Contains('ModuleUnavailable:LoadFailed')) { $Tokens.Add('ModuleUnavailable:LoadFailed') }
+        return [pscustomobject]@{ Ready = $false; Tokens = $Tokens.ToArray() }
     }
 }#endfunction
 #endregion APPUSAGELOADER
@@ -14456,17 +14677,26 @@ if ($CollectAppInventory)
         # App Usage doesn't run, the inventory uses its own app read and upload, and the row
         # carries ModuleUnavailable:<reason>.
         $AUEngineTokens = @('ModuleUnavailable:LoadFailed')
+        $AUEngineReady = $false
         try
         {
-            $AUEngine = Initialize-AUEngine -Signer $AUModuleSigner
-            if ($AUEngine.Ready) { $AUEngineTokens = @() } else { $AUEngineTokens = @($AUEngine.Tokens) }
+            $AUEngine = Initialize-AUEngine -Signer $AUModuleSigner -Install $AUInstallModule -KeepLatest $AUKeepModuleLatest -Hosted $AUHostedModule -HostedUrl $AUHostedModuleUrl
+            $AUEngineReady = ($AUEngine.Ready -eq $true)
+            $AUEngineTokens = @($AUEngine.Tokens)
         }
         catch
         {
             Write-CMTraceLog "The App Usage module could not be loaded: $(Get-AUSafeLogText $_.Exception.Message)" -ErrorMsg
         }
-        if ($AUEngineTokens.Count -gt 0)
+        if ($AUEngineReady)
         {
+            # The module runs. What the loader reported besides (a failed look for a newer module)
+            # goes in the status the way the setting problems do, after what the run itself reports.
+            $AUSettingTokens = @($AUSettingTokens) + @($AUEngineTokens)
+        }
+        else
+        {
+            if ($AUEngineTokens.Count -eq 0) { $AUEngineTokens = @('ModuleUnavailable:LoadFailed') }
             $AUNoEngine = $true
             try
             {

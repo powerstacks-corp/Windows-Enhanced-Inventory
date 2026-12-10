@@ -772,3 +772,393 @@ $r = Get-AUHostedModule -Url $Url -StagingRoot $Staging -Interface 20 -MinimumVe
         @(Get-ChildItem -LiteralPath $script:LastStaging -Force | ForEach-Object { $_.Name }) | Should -Be @($script:ModuleName)
     }
 }
+
+Describe 'Install and keep latest, the decisions: Initialize-AUEngine' {
+    BeforeAll {
+        $script:Built = [version]$script:AUVersion
+        function New-TestLook([string]$Version, [string]$Reason = 'NotInstalled')
+        {
+            if ($Version) { return [pscustomobject]@{ ManifestPath = "X:\modules\$Version\PowerStacks.Intune.AppUsage.psd1"; Version = [version]$Version; Reason = '' } }
+            return [pscustomobject]@{ ManifestPath = $null; Version = $null; Reason = $Reason }
+        }
+        function New-TestDownload([bool]$Ok = $true, [string]$Version = '20.2.0', [bool]$Staged = $true)
+        {
+            $Folder = $null
+            if ($Ok -and $Staged) { $Folder = "X:\staging\PowerStacks.Intune.AppUsage\$Version" }
+            return [pscustomobject]@{ Ok = $Ok; Version = [version]$Version; StagedFolder = $Folder; Reason = $(if ($Ok) { '' } else { 'the test said so' }) }
+        }
+    }
+    BeforeEach {
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+        $script:Looks = New-Object 'System.Collections.Generic.Queue[object]'
+        $script:State = [pscustomobject]@{ CheckedUtc = $null; FailedUtc = $null }
+        $script:Sets = New-Object 'System.Collections.Generic.List[object]'
+        $script:GalleryCalls = New-Object 'System.Collections.Generic.List[object]'
+        $script:HostedCalls = New-Object 'System.Collections.Generic.List[object]'
+        $script:Download = New-TestDownload
+        $script:Placed = [pscustomobject]@{ Installed = $true; Version = [version]'20.2.0'; Reason = '' }
+        $script:Loaded = New-Object 'System.Collections.Generic.List[string]'
+        $script:Kept = $null
+        $script:LoadAnswer = $true
+        Mock Find-AUInstalledModule { if ($script:Looks.Count -gt 1) { $script:Looks.Dequeue() } else { $script:Looks.Peek() } }
+        Mock Get-AUModuleState { $script:State }
+        Mock Set-AUModuleState { $script:Sets.Add([pscustomobject]@{ Checked = $Checked; Failed = $Failed; ClearFailed = [bool]$ClearFailed }); $true }
+        Mock New-AUStagingFolder { 'X:\staging' }
+        Mock Remove-AUStagingFolder { }
+        Mock Get-AUGalleryModule { $script:GalleryCalls.Add([pscustomobject]@{ ExactVersion = $ExactVersion; NewerThan = $NewerThan; MinimumVersion = $MinimumVersion; Interface = $Interface; StagingRoot = $StagingRoot; Repository = $Repository }); $script:Download }
+        Mock Get-AUHostedModule { $script:HostedCalls.Add([pscustomobject]@{ Url = $Url; NewerThan = $NewerThan; MinimumVersion = $MinimumVersion; Interface = $Interface; StagingRoot = $StagingRoot }); $script:Download }
+        Mock Install-AUStagedModule { $script:Placed }
+        Mock Remove-AUOldModuleVersions { $script:Kept = @($Keep) }
+        Mock Import-AUModule { $script:Loaded.Add($ManifestPath); $script:LoadAnswer }
+    }
+
+    It 'knows the two new status values' {
+        Test-AUStatusToken 'ModuleUnavailable:InstallFailed' | Should -BeTrue
+        Test-AUStatusToken 'ModuleUpdateFailed' | Should -BeTrue
+    }
+
+    It 'an install that was put in place and still can''t be used counts as a failed download, so the next runs wait' {
+        # Both looks find nothing: the copy that was placed doesn't pass the look afterwards.
+        $script:Looks.Enqueue((New-TestLook $null 'SignatureInvalid'))
+        $script:Download = New-TestDownload $true '20.1.0'
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        $script:Loaded.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Failed | Should -BeOfType [datetime]
+        $script:Sets[0].Checked | Should -BeNullOrEmpty
+        $script:Sets[0].ClearFailed | Should -BeFalse
+        ($script:Lines -join "`n") | Should -Match "the module couldn't be installed from the PowerShell Gallery: the copy that was put in place can't be used\."
+    }
+
+    It 'an update that was put in place and isn''t the version in use afterwards counts as a failed update' {
+        # The look afterwards still gives the version that was there.
+        $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $script:Download = New-TestDownload $true '20.2.0'
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens) | Should -Be @('ModuleUpdateFailed')
+        $script:Loaded | Should -Be @('X:\modules\20.1.0\PowerStacks.Intune.AppUsage.psd1')
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Failed | Should -BeOfType [datetime]
+        $script:Sets[0].Checked | Should -BeNullOrEmpty
+        $script:Kept | Should -BeNullOrEmpty
+    }
+
+    It 'downloads nothing when no module can be used and install is off (keep latest <KeepLatest>): keep latest alone never installs' -ForEach @(
+        @{ KeepLatest = $false }
+        @{ KeepLatest = $true }
+    ) {
+        $script:Looks.Enqueue((New-TestLook $null 'NotInstalled'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $KeepLatest
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:NotInstalled')
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:HostedCalls.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 0
+        Should -Invoke New-AUStagingFolder -Times 0 -Exactly
+    }
+
+    It 'installs the exact version the script was built with when install is on and keep latest is off' {
+        $script:Looks.Enqueue((New-TestLook $null)); $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $script:Download = New-TestDownload $true '20.1.0'
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens).Count | Should -Be 0
+        $script:GalleryCalls.Count | Should -Be 1
+        $script:GalleryCalls[0].ExactVersion | Should -Be $script:Built
+        $script:GalleryCalls[0].NewerThan | Should -BeNullOrEmpty
+        $script:GalleryCalls[0].MinimumVersion | Should -Be $script:Built
+        $script:GalleryCalls[0].Interface | Should -Be 20
+        $script:GalleryCalls[0].StagingRoot | Should -BeExactly 'X:\staging'
+        $script:GalleryCalls[0].Repository | Should -BeExactly 'PSGallery'
+        Should -Invoke Install-AUStagedModule -Times 1 -Exactly -ParameterFilter { $StagedFolder -eq 'X:\staging\PowerStacks.Intune.AppUsage\20.1.0' -and $Signer -eq $script:Thumb }
+        $script:Loaded | Should -Be @('X:\modules\20.1.0\PowerStacks.Intune.AppUsage.psd1')
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Checked | Should -BeOfType [datetime]
+        $script:Sets[0].ClearFailed | Should -BeTrue
+        $script:Sets[0].Failed | Should -BeNullOrEmpty
+        Should -Invoke Remove-AUStagingFolder -Times 1 -Exactly -ParameterFilter { $Path -eq 'X:\staging' }
+        $script:Kept | Should -BeNullOrEmpty
+    }
+
+    It 'installs the newest version when install and keep latest are both on' {
+        $script:Looks.Enqueue((New-TestLook $null)); $script:Looks.Enqueue((New-TestLook '20.2.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        $script:GalleryCalls.Count | Should -Be 1
+        $script:GalleryCalls[0].ExactVersion | Should -BeNullOrEmpty
+        $script:GalleryCalls[0].NewerThan | Should -BeNullOrEmpty
+    }
+
+    It 'installs when what is on the device can''t be used: <Reason>' -ForEach @(
+        @{ Reason = 'SignatureInvalid' }
+        @{ Reason = 'VersionUnsupported' }
+    ) {
+        $script:Looks.Enqueue((New-TestLook $null $Reason)); $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeTrue
+        $script:GalleryCalls.Count | Should -Be 1
+    }
+
+    It 'gets the hosted file, and never asks the Gallery, when customer hosting is on (install)' {
+        $script:Looks.Enqueue((New-TestLook $null)); $script:Looks.Enqueue((New-TestLook '20.2.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false -Hosted $true -HostedUrl 'https://example.com/p.nupkg?sig=SECRET'
+        $Engine.Ready | Should -BeTrue
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:HostedCalls.Count | Should -Be 1
+        $script:HostedCalls[0].Url | Should -BeExactly 'https://example.com/p.nupkg?sig=SECRET'
+        $script:HostedCalls[0].NewerThan | Should -BeNullOrEmpty
+        $script:HostedCalls[0].MinimumVersion | Should -Be $script:Built
+        foreach ($Line in $script:Lines) { $Line | Should -Not -Match 'SECRET|example' }
+    }
+
+    It 'downloads nothing at all when customer hosting is on and the URL was refused' -ForEach @(
+        @{ Have = $null; Tokens = @('ModuleUnavailable:NotInstalled'); Ready = $false }
+        @{ Have = '20.1.0'; Tokens = @(); Ready = $true }
+    ) {
+        $script:Looks.Enqueue((New-TestLook $Have))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true -Hosted $true -HostedUrl ''
+        $Engine.Ready | Should -Be $Ready
+        @($Engine.Tokens) | Should -Be $Tokens
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:HostedCalls.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 0
+    }
+
+    It 'doesn''t try again within 4 hours of a failure, and says InstallFailed' {
+        $script:Looks.Enqueue((New-TestLook $null))
+        $script:State.FailedUtc = [datetime]::UtcNow.AddHours(-1)
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 0
+    }
+
+    It 'says InstallFailed and records the failure when <Label>' -ForEach @(
+        @{ Label = 'the download fails'; Ok = $false; Staged = $false; Installed = $true }
+        @{ Label = 'the download brings nothing'; Ok = $true; Staged = $false; Installed = $true }
+        @{ Label = 'the download doesn''t pass the signature check'; Ok = $true; Staged = $true; Installed = $false }
+    ) {
+        $script:Looks.Enqueue((New-TestLook $null))
+        $script:Download = New-TestDownload $Ok '20.1.0' $Staged
+        $script:Placed = [pscustomobject]@{ Installed = $Installed; Version = [version]'20.1.0'; Reason = 'the test said so' }
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Failed | Should -BeOfType [datetime]
+        $script:Sets[0].Checked | Should -BeNullOrEmpty
+        Should -Invoke Remove-AUStagingFolder -Times 1 -Exactly
+        $script:Loaded.Count | Should -Be 0
+    }
+
+    It 'says InstallFailed when no staging folder can be made' {
+        Mock New-AUStagingFolder { $null }
+        $script:Looks.Enqueue((New-TestLook $null))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $false
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        $script:GalleryCalls.Count | Should -Be 0
+    }
+
+    It 'loads what is there, downloads nothing, and reads no state, when keep latest is off (install <Install>)' -ForEach @(
+        @{ Install = $false }
+        @{ Install = $true }
+    ) {
+        $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $Install -KeepLatest $false
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens).Count | Should -Be 0
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 0
+        Should -Invoke Get-AUModuleState -Times 0 -Exactly
+        Should -Invoke Find-AUInstalledModule -Times 1 -Exactly
+    }
+
+    It 'updates to a newer version, uses it, and keeps only it and the one that was in use' {
+        $script:Looks.Enqueue((New-TestLook '20.1.0')); $script:Looks.Enqueue((New-TestLook '20.2.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens).Count | Should -Be 0
+        $script:GalleryCalls.Count | Should -Be 1
+        $script:GalleryCalls[0].NewerThan | Should -Be ([version]'20.1.0')
+        $script:GalleryCalls[0].ExactVersion | Should -BeNullOrEmpty
+        $script:Loaded | Should -Be @('X:\modules\20.2.0\PowerStacks.Intune.AppUsage.psd1')
+        @($script:Kept | Sort-Object) | Should -Be @([version]'20.1.0', [version]'20.2.0')
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Checked | Should -BeOfType [datetime]
+        $script:Sets[0].ClearFailed | Should -BeTrue
+    }
+
+    It 'gets the hosted file, and never asks the Gallery, when customer hosting is on (keep latest)' {
+        $script:Looks.Enqueue((New-TestLook '20.1.0')); $script:Looks.Enqueue((New-TestLook '20.2.0'))
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true -Hosted $true -HostedUrl 'https://example.com/p.nupkg'
+        $Engine.Ready | Should -BeTrue
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:HostedCalls.Count | Should -Be 1
+        $script:HostedCalls[0].NewerThan | Should -Be ([version]'20.1.0')
+    }
+
+    It 'records the look and changes nothing when there is nothing newer' {
+        $script:Looks.Enqueue((New-TestLook '20.2.0'))
+        $script:Download = New-TestDownload $true '20.2.0' $false
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens).Count | Should -Be 0
+        Should -Invoke Install-AUStagedModule -Times 0 -Exactly
+        $script:Kept | Should -BeNullOrEmpty
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Checked | Should -BeOfType [datetime]
+        $script:Loaded | Should -Be @('X:\modules\20.2.0\PowerStacks.Intune.AppUsage.psd1')
+    }
+
+    It 'doesn''t look for a newer version <Label>' -ForEach @(
+        @{ Label = 'within 24 hours of the last look'; Checked = -1; Failed = $null }
+        @{ Label = 'within 4 hours of a failure'; Checked = -100; Failed = -1 }
+    ) {
+        $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $script:State.CheckedUtc = [datetime]::UtcNow.AddHours($Checked)
+        if ($null -ne $Failed) { $script:State.FailedUtc = [datetime]::UtcNow.AddHours($Failed) }
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens).Count | Should -Be 0
+        $script:GalleryCalls.Count | Should -Be 0
+        $script:Sets.Count | Should -Be 0
+    }
+
+    It 'runs the version already there and says ModuleUpdateFailed when <Label>' -ForEach @(
+        @{ Label = 'the look for a newer version fails'; Ok = $false; Installed = $true }
+        @{ Label = 'the newer version doesn''t pass the signature check'; Ok = $true; Installed = $false }
+    ) {
+        $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $script:Download = New-TestDownload $Ok '20.2.0'
+        $script:Placed = [pscustomobject]@{ Installed = $Installed; Version = [version]'20.2.0'; Reason = 'the test said so' }
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true
+        $Engine.Ready | Should -BeTrue
+        @($Engine.Tokens) | Should -Be @('ModuleUpdateFailed')
+        $script:Loaded | Should -Be @('X:\modules\20.1.0\PowerStacks.Intune.AppUsage.psd1')
+        $script:Sets.Count | Should -Be 1
+        $script:Sets[0].Failed | Should -BeOfType [datetime]
+        $script:Kept | Should -BeNullOrEmpty
+    }
+
+    It 'never throws when a download function throws: <Label>' -ForEach @(
+        @{ Label = 'install'; Have = $null; Tokens = @('ModuleUnavailable:InstallFailed'); Ready = $false }
+        @{ Label = 'update'; Have = '20.1.0'; Tokens = @('ModuleUpdateFailed'); Ready = $true }
+    ) {
+        Mock Get-AUGalleryModule { throw 'the test threw' }
+        $script:Looks.Enqueue((New-TestLook $Have))
+        { $script:Engine = Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true } | Should -Not -Throw
+        $script:Engine.Ready | Should -Be $Ready
+        @($script:Engine.Tokens) | Should -Be $Tokens
+        Should -Invoke Remove-AUStagingFolder -Times 1 -Exactly
+    }
+
+    It 'downloads nothing when no signer is set: nothing could pass the check' {
+        $script:Looks.Enqueue((New-TestLook $null 'SignatureInvalid'))
+        $Engine = Initialize-AUEngine -Signer '' -Install $true -KeepLatest $true
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:SignatureInvalid')
+        $script:GalleryCalls.Count | Should -Be 0
+    }
+
+    It 'keeps ModuleUpdateFailed beside LoadFailed when the module then doesn''t load' {
+        $script:Looks.Enqueue((New-TestLook '20.1.0'))
+        $script:Download = New-TestDownload $false
+        $script:LoadAnswer = $false
+        $Engine = Initialize-AUEngine -Signer $script:Thumb -Install $false -KeepLatest $true
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUpdateFailed', 'ModuleUnavailable:LoadFailed')
+    }
+
+    It 'gives only tokens the status accepts' {
+        $script:Looks.Enqueue((New-TestLook $null))
+        $script:Download = New-TestDownload $false
+        foreach ($Token in @((Initialize-AUEngine -Signer $script:Thumb -Install $true -KeepLatest $true).Tokens)) { Test-AUStatusToken $Token | Should -BeTrue }
+    }
+}
+
+Describe 'Install and keep latest, end to end against a local folder repository: Initialize-AUEngine' {
+    BeforeAll {
+        $script:HasNuGet = $false
+        try { $script:HasNuGet = @(Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]'2.8.5.201' }).Count -gt 0 } catch { }
+        $script:Repository = $null
+        if ($script:HasNuGet)
+        {
+            $RepoFolder = New-TestFolder 'repo'
+            foreach ($Version in @('20.1.0', '20.2.0', '21.0.0')) { [void](New-TestPackage -Folder $RepoFolder -Version $Version) }
+            $script:Repository = 'AUTest' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+            Register-PSRepository -Name $script:Repository -SourceLocation $RepoFolder -InstallationPolicy Trusted
+        }
+    }
+    AfterAll {
+        if ($script:Repository) { Unregister-PSRepository -Name $script:Repository -ErrorAction SilentlyContinue }
+    }
+    BeforeEach {
+        if (-not $script:HasNuGet) { Set-ItResult -Skipped -Because 'the NuGet provider (2.8.5.201 or later) is not on this machine' }
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+        Mock Get-AuthenticodeSignature { New-TestSignature }
+        $script:Trusted = New-TestFolder 'pf'
+        $script:Root = Join-Path $script:Trusted 'WindowsPowerShell\Modules'
+        New-Item -ItemType Directory -Path $script:Root -Force | Out-Null
+        $script:Key = "TestRegistry:\AU-$([guid]::NewGuid().ToString('N'))"
+        $script:Common = @{ Signer = $script:Thumb; ModulesRoot = $script:Root; TrustedRoot = $script:Trusted; StateKey = $script:Key; Repository = $script:Repository }
+    }
+    AfterEach { Remove-Module -Name PowerStacks.Intune.AppUsage -Force -ErrorAction SilentlyContinue }
+
+    It 'installs the version the script was built with, loads it, records the look, and leaves no staging folder' {
+        $Common = $script:Common
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeTrue -Because ($script:Lines -join ' | ')
+        @($Engine.Tokens).Count | Should -Be 0
+        (Get-Module PowerStacks.Intune.AppUsage).Version | Should -Be ([version]$script:AUVersion)
+        @(Get-ChildItem -LiteralPath (Join-Path $script:Root $script:ModuleName) -Force | ForEach-Object { $_.Name }) | Should -Be @([string]$script:AUVersion)
+        $State = Get-AUModuleState -KeyPath $script:Key
+        $State.CheckedUtc | Should -BeOfType [datetime]
+        $State.FailedUtc | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath (Join-Path $script:Trusted 'PowerStacks\AppUsageModuleStaging') -Force).Count | Should -Be 0
+    }
+
+    It 'then updates to the newest 20.x with keep latest on, once the 24 hours have passed, and keeps the earlier version' {
+        $Common = $script:Common
+        [void](Initialize-AUEngine @Common -Install $true -KeepLatest $false)
+        Remove-Module -Name PowerStacks.Intune.AppUsage -Force -ErrorAction SilentlyContinue
+        # Within 24 hours of that install nothing is asked.
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $true
+        (Get-Module PowerStacks.Intune.AppUsage).Version | Should -Be ([version]'20.1.0')
+        Remove-Module -Name PowerStacks.Intune.AppUsage -Force -ErrorAction SilentlyContinue
+        [void](Set-AUModuleState -KeyPath $script:Key -Checked ([datetime]::UtcNow.AddHours(-25)))
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $true
+        $Engine.Ready | Should -BeTrue -Because ($script:Lines -join ' | ')
+        @($Engine.Tokens).Count | Should -Be 0
+        (Get-Module PowerStacks.Intune.AppUsage).Version | Should -Be ([version]'20.2.0')
+        @(Get-ChildItem -LiteralPath (Join-Path $script:Root $script:ModuleName) -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('20.1.0', '20.2.0')
+    }
+
+    It 'says InstallFailed, records the failure, and waits, when the repository can''t be reached' {
+        $Common = $script:Common.Clone()
+        $Common.Repository = 'AUNoSuchRepository'
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        (Get-AUModuleState -KeyPath $script:Key).FailedUtc | Should -BeOfType [datetime]
+        # The next run, with the repository back, still waits out the 4 hours.
+        $Common.Repository = $script:Repository
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $false
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        Test-Path -LiteralPath (Join-Path $script:Root $script:ModuleName) | Should -BeFalse
+    }
+
+    It 'never places a download that fails the signature check, and says InstallFailed (Review Focus 2)' {
+        Mock Get-AuthenticodeSignature { New-TestSignature -Status 'NotSigned' }
+        $Common = $script:Common
+        $Engine = Initialize-AUEngine @Common -Install $true -KeepLatest $false
+        $Engine.Ready | Should -BeFalse
+        @($Engine.Tokens) | Should -Be @('ModuleUnavailable:InstallFailed')
+        Test-Path -LiteralPath (Join-Path (Join-Path $script:Root $script:ModuleName) '20.1.0') | Should -BeFalse
+        @(Get-ChildItem -LiteralPath (Join-Path $script:Trusted 'PowerStacks\AppUsageModuleStaging') -Force).Count | Should -Be 0
+    }
+}
