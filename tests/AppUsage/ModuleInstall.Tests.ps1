@@ -545,3 +545,230 @@ Describe 'The PowerShell Gallery, through a local folder repository: Get-AUGalle
         $script:AUGalleryWorker | Should -Match 'Register-PSRepository -Default'
     }
 }
+
+Describe 'The customer-hosted file, through a listener on localhost: Get-AUHostedModule' {
+    BeforeAll {
+        # What the listener serves: a file of this folder by name, and a few special paths.
+        $script:ServeDir = New-TestFolder 'serve'
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'good.nupkg')
+        [void](New-TestPackage -Folder $script:ServeDir -Version '21.0.0' -FileName 'v21.nupkg')
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.0.5' -FileName 'old.nupkg')
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -ManifestVersion '2.0' -FileName 'twopart.nupkg')
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'nomanifest.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psd1' = $null })
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'nocode.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psm1' = $null })
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'badmanifest.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psd1' = 'this is { not a data file' })
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'codemanifest.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psd1' = "@{ ModuleVersion = (Get-Date).Year.ToString() + '.2.0' }" })
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'bigcode.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psm1' = ('#' * 300000) })
+        [void](New-TestPackage -Folder $script:ServeDir -Version '20.2.0' -FileName 'nested.nupkg' -Entries @{ 'PowerStacks.Intune.AppUsage.psd1' = $null; 'sub/PowerStacks.Intune.AppUsage.psd1' = "@{ ModuleVersion = '20.2.0' }" })
+        [IO.File]::WriteAllText((Join-Path $script:ServeDir 'notzip.nupkg'), 'This is text, not a package.')
+        [IO.File]::WriteAllBytes((Join-Path $script:ServeDir 'large.nupkg'), (New-Object byte[] 300000))
+
+        $Probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+        $Probe.Start(); $script:Port = $Probe.LocalEndpoint.Port; $Probe.Stop()
+        $script:Shared = [hashtable]::Synchronized(@{ Hits = 0 })
+        $script:Listener = New-Object Net.HttpListener
+        $script:Listener.Prefixes.Add("http://localhost:$($script:Port)/")
+        $script:Listener.Start()
+        $script:Server = [powershell]::Create()
+        [void]$script:Server.AddScript({
+                param ($Listener, $ServeDir, $Shared)
+                while ($Listener.IsListening)
+                {
+                    try { $Context = $Listener.GetContext() } catch { break }
+                    try
+                    {
+                        $Shared.Hits++
+                        $Name = $Context.Request.Url.AbsolutePath.Trim('/')
+                        $Response = $Context.Response
+                        $File = Join-Path $ServeDir $Name
+                        if ($Name -eq 'slow') { Start-Sleep -Seconds 6; $Response.StatusCode = 200 }
+                        elseif ($Name -eq 'stall')
+                        {
+                            # The head and a few bytes arrive, then nothing.
+                            $Response.SendChunked = $true
+                            $Response.OutputStream.Write((New-Object byte[] 16), 0, 16); $Response.OutputStream.Flush()
+                            Start-Sleep -Seconds 6
+                        }
+                        elseif ($Name -eq 'chunked')
+                        {
+                            $Response.SendChunked = $true
+                            $Block = New-Object byte[] 50000
+                            for ($i = 0; $i -lt 6; $i++) { $Response.OutputStream.Write($Block, 0, $Block.Length) }
+                        }
+                        elseif ($Name -eq 'redirect') { $Response.StatusCode = 302; $Response.RedirectLocation = 'file:///C:/Windows/win.ini' }
+                        elseif ($Name -eq 'hop') { $Response.StatusCode = 302; $Response.RedirectLocation = "http://localhost:$($Context.Request.Url.Port)/good.nupkg" }
+                        elseif ([IO.File]::Exists($File))
+                        {
+                            $Bytes = [IO.File]::ReadAllBytes($File)
+                            $Response.ContentLength64 = $Bytes.Length
+                            $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+                        }
+                        else { $Response.StatusCode = 404 }
+                    }
+                    catch { }
+                    finally { try { $Context.Response.Close() } catch { } }
+                }
+            }).AddArgument($script:Listener).AddArgument($script:ServeDir).AddArgument($script:Shared)
+        $script:ServerHandle = $script:Server.BeginInvoke()
+
+        function Get-TestHosted([string]$Name, [hashtable]$More = @{}, [string]$Scheme = 'http')
+        {
+            $Arguments = @{ Url = "http://localhost:$($script:Port)/$Name`?sig=SECRET"; StagingRoot = (New-TestFolder 'staging'); Interface = 20; MinimumVersion = [version]'20.1.0'; AllowScheme = $Scheme }
+            foreach ($Key in $More.Keys) { $Arguments[$Key] = $More[$Key] }
+            $script:LastStaging = $Arguments.StagingRoot
+            return Get-AUHostedModule @Arguments
+        }
+        # No line and no reason may name the address: its host, port, path, or query.
+        function Assert-TestNoAddress([object]$Result, [string]$Name)
+        {
+            foreach ($Text in (@($script:Lines) + @([string]$Result.Reason)))
+            {
+                $Text | Should -Not -Match 'SECRET'
+                $Text | Should -Not -Match 'sig='
+                $Text | Should -Not -Match 'localhost'
+                $Text | Should -Not -Match ([string]$script:Port)
+                if ($Name) { $Text | Should -Not -Match ([regex]::Escape($Name)) }
+            }
+        }
+    }
+    AfterAll {
+        try { $script:Listener.Stop(); $script:Listener.Close() } catch { }
+        try { [void]$script:ServerHandle.AsyncWaitHandle.WaitOne(10000); $script:Server.Dispose() } catch { }
+    }
+    BeforeEach {
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+    }
+
+    It 'has the limits the design gives: 60 seconds, and the size limits' {
+        $script:AUHostedLimitSeconds | Should -Be 60
+        $script:AUHostedMaxBytes | Should -Be 20971520
+        $script:AUModuleFileMaxBytes | Should -Be 10485760
+    }
+
+    It 'stages the two module files of a good package, in a folder named for the manifest''s version' {
+        $r = Get-TestHosted 'good.nupkg'
+        $r.Ok | Should -BeTrue -Because $r.Reason
+        $r.Version | Should -Be ([version]'20.2.0')
+        $r.StagedFolder | Should -BeExactly (Join-Path (Join-Path $script:LastStaging $script:ModuleName) '20.2.0')
+        @(Get-ChildItem -LiteralPath $r.StagedFolder -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('PowerStacks.Intune.AppUsage.psd1', 'PowerStacks.Intune.AppUsage.psm1')
+        Assert-TestNoAddress $r 'good.nupkg'
+    }
+
+    It 'stages a download the placing step accepts' {
+        $r = Get-TestHosted 'good.nupkg'
+        Mock Get-AuthenticodeSignature { New-TestSignature }
+        $Root = New-TestFolder 'modules'
+        (Install-AUStagedModule -StagedFolder $r.StagedFolder -ModulesRoot $Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeTrue
+    }
+
+    It 'follows a redirect to an address of the same kind' {
+        $r = Get-TestHosted 'hop'
+        $r.Ok | Should -BeTrue -Because $r.Reason
+        $r.Version | Should -Be ([version]'20.2.0')
+    }
+
+    It 'stages nothing when the device already has that version or a newer one: <Has>' -ForEach @(
+        @{ Has = '20.2.0' }
+        @{ Has = '20.3.0' }
+    ) {
+        $r = Get-TestHosted 'good.nupkg' @{ NewerThan = [version]$Has }
+        $r.Ok | Should -BeTrue -Because $r.Reason
+        $r.Version | Should -Be ([version]'20.2.0')
+        $r.StagedFolder | Should -BeNullOrEmpty
+    }
+
+    It 'stages the file''s version when the device has an older one' {
+        $r = Get-TestHosted 'good.nupkg' @{ NewerThan = [version]'20.1.0' }
+        $r.Ok | Should -BeTrue
+        $r.StagedFolder | Should -Not -BeNullOrEmpty
+    }
+
+    It 'refuses <Label>, with a reason that doesn''t name the address (Review Focus 3)' -ForEach @(
+        @{ Label = 'a version with another first number'; Name = 'v21.nupkg'; More = @{} }
+        @{ Label = 'a version below the one the script was built with'; Name = 'old.nupkg'; More = @{} }
+        @{ Label = 'a manifest version that isn''t three numbers'; Name = 'twopart.nupkg'; More = @{} }
+        @{ Label = 'a file that isn''t a package'; Name = 'notzip.nupkg'; More = @{} }
+        @{ Label = 'a package without the manifest'; Name = 'nomanifest.nupkg'; More = @{} }
+        @{ Label = 'a package without the code file'; Name = 'nocode.nupkg'; More = @{} }
+        @{ Label = 'a manifest only in a subfolder of the package'; Name = 'nested.nupkg'; More = @{} }
+        @{ Label = 'a manifest that isn''t a data file'; Name = 'badmanifest.nupkg'; More = @{} }
+        @{ Label = 'a manifest that holds code'; Name = 'codemanifest.nupkg'; More = @{} }
+        @{ Label = 'a file over the size limit'; Name = 'large.nupkg'; More = @{ MaxBytes = 100000 } }
+        @{ Label = 'a response over the size limit that doesn''t say its size'; Name = 'chunked'; More = @{ MaxBytes = 100000 } }
+        @{ Label = 'an address that isn''t there (404)'; Name = 'missing.nupkg'; More = @{} }
+        @{ Label = 'a redirect to a file address'; Name = 'redirect'; More = @{} }
+    ) {
+        $r = Get-TestHosted $Name $More
+        $r.Ok | Should -BeFalse
+        $r.StagedFolder | Should -BeNullOrEmpty
+        $r.Reason | Should -Not -BeNullOrEmpty
+        Test-Path -LiteralPath (Join-Path $script:LastStaging $script:ModuleName) | Should -BeFalse
+        Assert-TestNoAddress $r $Name
+    }
+
+    It 'refuses a package whose code file unpacks over the file limit' {
+        $Real = $script:AUModuleFileMaxBytes
+        try
+        {
+            $script:AUModuleFileMaxBytes = 100000
+            $r = Get-TestHosted 'bigcode.nupkg'
+        }
+        finally { $script:AUModuleFileMaxBytes = $Real }
+        $r.Ok | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $script:LastStaging $script:ModuleName) | Should -BeFalse
+    }
+
+    It 'gives up at the time limit when the server <Label>' -ForEach @(
+        @{ Label = 'doesn''t answer'; Name = 'slow' }
+        @{ Label = 'starts to answer and stops'; Name = 'stall' }
+    ) {
+        $Watch = [Diagnostics.Stopwatch]::StartNew()
+        $r = Get-TestHosted $Name @{ Seconds = 2 }
+        $Watch.Stop()
+        $r.Ok | Should -BeFalse
+        $Watch.Elapsed.TotalSeconds | Should -BeLessThan 5.5
+        $r.Reason | Should -Match '2 seconds'
+        Assert-TestNoAddress $r $Name
+    }
+
+    It 'makes no request at all for an address that isn''t HTTPS' {
+        $Before = $script:Shared.Hits
+        $r = Get-TestHosted 'good.nupkg' @{} 'https'
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Match 'HTTPS'
+        $script:Shared.Hits | Should -Be $Before
+        Assert-TestNoAddress $r 'good.nupkg'
+    }
+
+    It 'never throws, whatever it is given: <Label>' -ForEach @(
+        @{ Label = 'no address'; Url = $null }
+        @{ Label = 'text that is no address'; Url = 'not a url sig=SECRET' }
+        @{ Label = 'a file path'; Url = 'C:\Windows\win.ini' }
+    ) {
+        { $script:r = Get-AUHostedModule -Url $Url -StagingRoot (New-TestFolder 'staging') -Interface 20 -MinimumVersion ([version]'20.1.0') } | Should -Not -Throw
+        $script:r.Ok | Should -BeFalse
+        [string]$script:r.Reason | Should -Not -Match 'SECRET'
+    }
+
+    It 'works in a new PowerShell process, where nothing has loaded the zip types yet' {
+        $Staging = New-TestFolder 'staging'
+        $Child = Join-Path (New-TestFolder 'child') 'child.ps1'
+        [IO.File]::WriteAllText($Child, @'
+param ([string]$ImportPath, [string]$Url, [string]$Staging)
+function Write-CMTraceLog { param ([string]$Message, [string]$Path, [string]$Component, [int]$Type = 1) }
+. $ImportPath
+$LoaderMatch = [regex]::Match($AUScriptText, '(?ms)^#region APPUSAGELOADER\r?\n(.*?)^#endregion APPUSAGELOADER')
+. ([scriptblock]::Create($LoaderMatch.Groups[1].Value))
+$r = Get-AUHostedModule -Url $Url -StagingRoot $Staging -Interface 20 -MinimumVersion ([version]'20.1.0') -AllowScheme http
+"OK=$($r.Ok) VERSION=$($r.Version) REASON=$($r.Reason)"
+'@)
+        $Out = & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Child -ImportPath "$PSScriptRoot\_Import.ps1" -Url "http://localhost:$($script:Port)/good.nupkg" -Staging $Staging 2>&1
+        ($Out | Out-String).Trim() | Should -BeExactly 'OK=True VERSION=20.2.0 REASON='
+    }
+
+    It 'leaves the downloaded package file out of what it stages' {
+        $r = Get-TestHosted 'good.nupkg'
+        @(Get-ChildItem -LiteralPath $script:LastStaging -Force | ForEach-Object { $_.Name }) | Should -Be @($script:ModuleName)
+    }
+}

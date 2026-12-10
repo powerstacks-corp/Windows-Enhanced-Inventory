@@ -13451,6 +13451,209 @@ function Get-AUGalleryModule
     }
 }#endfunction
 
+# The customer-hosted file ($AppUsageCustomerHostedModule): one module package at an HTTPS address.
+# The download has a time limit and a size limit, and so does each module file inside the package.
+$script:AUHostedLimitSeconds = 60
+$script:AUHostedMaxBytes = 20971520
+$script:AUModuleFileMaxBytes = 10485760
+
+function Get-AUHostedModule
+{
+    <#
+.SYNOPSIS
+    Downloads the module package a customer hosts and stages the module's two files from it. Never
+    throws.
+.DESCRIPTION
+    The address can hold an access token, so nothing here writes it to the log, and Reason never
+    holds the address or an exception's message: only fixed text, a status code, or a status name.
+    Only the manifest and the code file at the top of the package are read, each up to a size limit,
+    so nothing else in the package reaches the device's disk. The version comes from the manifest,
+    which is read as data and never run.
+    Returns the same as Get-AUGalleryModule: Ok ($true when the file is a package of a version this
+    script accepts), Version, StagedFolder ($null when the device already has that version or a
+    newer one), and Reason. The files aren't trusted yet: Install-AUStagedModule checks them.
+.PARAMETER Url
+    The address, as Test-AUSettings returned it.
+.PARAMETER StagingRoot
+    The folder New-AUStagingFolder made.
+.PARAMETER Interface
+    $script:AUInterface.
+.PARAMETER MinimumVersion
+    $script:AUVersion: the module version this script was built with.
+.PARAMETER NewerThan
+    The version the device has.
+.PARAMETER Seconds
+    The time limit for the download.
+.PARAMETER MaxBytes
+    The size limit for the download.
+.PARAMETER AllowScheme
+    The only kind of address that's requested: https. Tests give http, for a listener on localhost.
+#>
+    param (
+        [string]$Url,
+        [string]$StagingRoot,
+        [int]$Interface,
+        [version]$MinimumVersion,
+        [version]$NewerThan,
+        [int]$Seconds = $script:AUHostedLimitSeconds,
+        [long]$MaxBytes = $script:AUHostedMaxBytes,
+        [string]$AllowScheme = 'https'
+    )
+
+    $Result = [pscustomobject]@{ Ok = $false; Version = $null; StagedFolder = $null; Reason = "the hosted module package couldn't be downloaded" }
+    $Package = $null
+    $Unpack = $null
+    $Response = $null
+    $Zip = $null
+    try
+    {
+        $Address = $null
+        if ([string]::IsNullOrWhiteSpace($Url) -or -not [uri]::TryCreate($Url.Trim(), [UriKind]::Absolute, [ref]$Address) -or $Address.Scheme -ne $AllowScheme -or [string]::IsNullOrWhiteSpace($Address.Host))
+        {
+            $Result.Reason = "the address in `$AppUsageHostedModuleUrl isn't an HTTPS address, so nothing was requested"
+            return $Result
+        }
+        if ([string]::IsNullOrWhiteSpace($StagingRoot) -or -not [IO.Directory]::Exists($StagingRoot)) { $Result.Reason = "there's no folder to download into"; return $Result }
+        if ($Seconds -lt 1) { $Seconds = 1 }
+        $Late = "the hosted module package didn't download within $Seconds seconds"
+        $Deadline = [datetime]::UtcNow.AddSeconds($Seconds)
+        $Package = Join-Path $StagingRoot 'package.download'
+        $Unpack = Join-Path $StagingRoot 'unpack'
+
+        # 1. Download, to the size limit and the time limit.
+        try
+        {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $Request = [Net.WebRequest]::Create($Address)
+            if ($Request -isnot [Net.HttpWebRequest]) { $Result.Reason = "the address in `$AppUsageHostedModuleUrl isn't an HTTPS address, so nothing was requested"; return $Result }
+            $Request.Method = 'GET'
+            $Request.Timeout = $Seconds * 1000
+            $Request.ReadWriteTimeout = $Seconds * 1000
+            $Request.AllowAutoRedirect = $true
+            $Request.MaximumAutomaticRedirections = 5
+            $Request.UserAgent = 'PowerStacks-AppUsage'
+            $Response = $Request.GetResponse()
+            if ($Response.ResponseUri.Scheme -ne $AllowScheme) { $Result.Reason = "the address redirected to one that isn't HTTPS, so the download was refused"; return $Result }
+            if ([int]$Response.StatusCode -ne 200) { $Result.Reason = "the server that hosts the module package answered $([int]$Response.StatusCode)"; return $Result }
+            $TooBig = "the hosted file is over the size limit of $([Math]::Round($MaxBytes / 1MB, 1)) MB, so it isn't a module package"
+            if ($Response.ContentLength -gt $MaxBytes) { $Result.Reason = $TooBig; return $Result }
+            $From = $Response.GetResponseStream()
+            $To = [IO.File]::Open($Package, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try
+            {
+                $Buffer = New-Object byte[] 81920
+                $Total = [long]0
+                while ($true)
+                {
+                    $Left = [int](($Deadline - [datetime]::UtcNow).TotalMilliseconds)
+                    if ($Left -le 0) { $Result.Reason = $Late; return $Result }
+                    $From.ReadTimeout = $Left
+                    $Read = $From.Read($Buffer, 0, $Buffer.Length)
+                    if ($Read -le 0) { break }
+                    $Total += $Read
+                    if ($Total -gt $MaxBytes) { $Result.Reason = $TooBig; return $Result }
+                    $To.Write($Buffer, 0, $Read)
+                }
+            }
+            finally
+            {
+                $To.Dispose()
+                try { $From.Dispose() } catch { }
+            }
+        }
+        catch
+        {
+            # The exception's message can repeat the address, so only its kind is kept.
+            $Web = $_.Exception
+            while ($Web -and $Web -isnot [Net.WebException]) { $Web = $Web.InnerException }
+            if ([datetime]::UtcNow -ge $Deadline -or ($Web -and $Web.Status -eq [Net.WebExceptionStatus]::Timeout)) { $Result.Reason = $Late }
+            elseif ($Web -and $Web.Response -is [Net.HttpWebResponse]) { $Result.Reason = "the server that hosts the module package answered $([int]$Web.Response.StatusCode)" }
+            elseif ($Web) { $Result.Reason = "the server that hosts the module package couldn't be reached ($($Web.Status))" }
+            else { $Result.Reason = "the hosted module package couldn't be downloaded ($($_.Exception.GetType().Name))" }
+            return $Result
+        }
+
+        # 2. Take the manifest and the code file from the top of the package, and nothing else.
+        $NotPackage = "the hosted file isn't a module package of $($script:AUModuleName)"
+        # Windows PowerShell doesn't load the zip types until they're asked for.
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        try { $Zip = [IO.Compression.ZipFile]::OpenRead($Package) }
+        catch { $Result.Reason = $NotPackage; return $Result }
+        [void][IO.Directory]::CreateDirectory($Unpack)
+        foreach ($File in $script:AUModuleCodeFiles)
+        {
+            $Entries = @($Zip.Entries | Where-Object { [string]::Equals($_.FullName, $File, [StringComparison]::OrdinalIgnoreCase) })
+            if ($Entries.Count -ne 1) { $Result.Reason = $NotPackage; return $Result }
+            $From = $Entries[0].Open()
+            $To = [IO.File]::Open((Join-Path $Unpack $File), [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try
+            {
+                $Buffer = New-Object byte[] 81920
+                $Total = [long]0
+                while (($Read = $From.Read($Buffer, 0, $Buffer.Length)) -gt 0)
+                {
+                    $Total += $Read
+                    if ($Total -gt $script:AUModuleFileMaxBytes) { $Result.Reason = "a file in the hosted module package is over the size limit, so the package was refused"; return $Result }
+                    $To.Write($Buffer, 0, $Read)
+                }
+            }
+            finally
+            {
+                $To.Dispose()
+                $From.Dispose()
+            }
+        }
+        $Zip.Dispose()
+        $Zip = $null
+
+        # 3. The version is the manifest's, read as data.
+        $Parsed = $null
+        try
+        {
+            $Manifest = Import-PowerShellDataFile -LiteralPath (Join-Path $Unpack $script:AUModuleCodeFiles[0]) -ErrorAction Stop
+            $Text = [string]$Manifest.ModuleVersion
+        }
+        catch { $Result.Reason = $NotPackage; return $Result }
+        if ($Text -notmatch '^\d+\.\d+\.\d+$' -or -not [version]::TryParse($Text, [ref]$Parsed)) { $Result.Reason = $NotPackage; return $Result }
+        $Result.Version = $Parsed
+        if ($Parsed.Major -ne $Interface -or $Parsed -lt $MinimumVersion)
+        {
+            $Result.Reason = "the hosted module package is version $Parsed, which this script doesn't accept ($Interface.x at or above $MinimumVersion)"
+            return $Result
+        }
+        if ($NewerThan -and $Parsed -le $NewerThan)
+        {
+            $Result.Ok = $true
+            $Result.Reason = ''
+            return $Result
+        }
+        $Folder = Join-Path (Join-Path $StagingRoot $script:AUModuleName) $Parsed.ToString()
+        [void][IO.Directory]::CreateDirectory($Folder)
+        foreach ($File in $script:AUModuleCodeFiles) { [IO.File]::Move((Join-Path $Unpack $File), (Join-Path $Folder $File)) }
+        $Result.StagedFolder = $Folder
+        $Result.Ok = $true
+        $Result.Reason = ''
+        return $Result
+    }
+    catch
+    {
+        $Result.Ok = $false
+        $Result.StagedFolder = $null
+        $Result.Reason = "the hosted module package couldn't be used ($($_.Exception.GetType().Name))"
+        return $Result
+    }
+    finally
+    {
+        if ($Zip) { try { $Zip.Dispose() } catch { } }
+        if ($Response) { try { $Response.Close() } catch { } }
+        try { if ($Package -and [IO.File]::Exists($Package)) { [IO.File]::Delete($Package) } } catch { }
+        if ($Unpack) { [void](Remove-AUFolderTree -Path $Unpack) }
+        # A refused package leaves nothing staged.
+        if (-not $Result.StagedFolder -and $StagingRoot) { [void](Remove-AUFolderTree -Path (Join-Path $StagingRoot $script:AUModuleName)) }
+    }
+}#endfunction
+
 function Import-AUModule
 {
     <#
