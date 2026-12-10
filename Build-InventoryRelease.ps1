@@ -65,8 +65,18 @@
     Artifact Signing certificate profile. The build writes it as $AppUsageModuleSigner in the
     modular script. Without it the modular script keeps the placeholder and trusts no module.
 
+    For a PowerStacks release, pass the ID of the PowerStacks certificate profile:
+    1.3.6.1.4.1.311.97.759273147.622674762.985930130.612854526
+    Every file PowerStacks signs carries this ID in the Enhanced Key Usage list of its signing
+    certificate, whose signer name is PowerStacks Corporation. The ID isn't a secret.
+
 .EXAMPLE
     .\Build-InventoryRelease.ps1 -SourceScript .\Intune_Windows_Inventory.ps1 -MappingsPath .\powerstacks-mappings.json -OutFile .\release\Intune_Windows_Inventory.ps1
+
+.EXAMPLE
+    .\Build-InventoryRelease.ps1 -SourceScript .\Intune_Windows_Inventory.ps1 -MappingsPath .\powerstacks-mappings.json -OutFile .\release\Intune_Windows_Inventory.ps1 -ModuleSigner 1.3.6.1.4.1.311.97.759273147.622674762.985930130.612854526
+
+    A PowerStacks release build: the modular script trusts only a module signed with the PowerStacks certificate profile.
 #>
 param (
     [Parameter(Mandatory = $true)]
