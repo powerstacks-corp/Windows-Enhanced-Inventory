@@ -6,18 +6,18 @@ App Usage (software metering) records which installed apps people actually use, 
 
 A release has two inventory scripts. They collect the same inventory, have the same inventory settings, and report the same App Usage data.
 
-**If you don't plan to collect App Usage, use the modular script, `Intune_Windows_Inventory_Modular.ps1`.** It leaves the App Usage collection code out, so it's about a third of the size of the built-in script, and you upload it in the Intune admin center like any other remediation script. Leave `$CollectAppMetering = $false`. The script then needs nothing else on the device, downloads nothing, and collects the same inventory as before.
+**If you don't plan to collect App Usage, use the modular script, `Intune_Windows_Inventory_Modular.ps1`.** It leaves the App Usage collection code out, so it's less than half the size of the built-in script, and you upload it in the Intune admin center like any other remediation script. Leave `$CollectAppMetering = $false`. The script then needs nothing else on the device, downloads nothing, and collects the same inventory as before.
 
 | Script | Size | App Usage code | How you upload it |
 |---|---|---|---|
-| `Intune_Windows_Inventory_Modular.ps1` (the modular script) | About 150 KB | Not in the script. When App Usage is on, the script loads the signed `PowerStacks.Intune.AppUsage` module from the device. See [The App Usage Module](#the-app-usage-module). | In the Intune admin center. |
-| `Intune_Windows_Inventory.ps1` (the built-in script) | About 450 KB | All of it is in the script. There's nothing else to install on devices. | Through Microsoft Graph, with `Set-IntuneRemediationDetectionScript.ps1`, because it's over the 200,000-byte limit of the admin center's file picker. The repository's README has the steps. |
+| `Intune_Windows_Inventory_Modular.ps1` (the modular script) | About 190 KB | Not in the script. When App Usage is on, the script loads the signed `PowerStacks.Intune.AppUsage` module from the device. See [The App Usage Module](#the-app-usage-module). | In the Intune admin center. |
+| `Intune_Windows_Inventory.ps1` (the built-in script) | About 455 KB | All of it is in the script. There's nothing else to install on devices. | Through Microsoft Graph, with `Set-IntuneRemediationDetectionScript.ps1`, because it's over the 200,000-byte limit of the admin center's file picker. The repository's README has the steps. |
 
 Which one to use:
 
 - **No App Usage:** the modular script, with `$CollectAppMetering = $false`.
 - **App Usage, and nothing else to install on devices:** the built-in script.
-- **App Usage, with the small script:** the modular script, and the module installed on your devices.
+- **App Usage, with the small script:** the modular script, and the module on your devices. The script can install the module, or you can.
 
 Both scripts keep the same usage history on the device (see [Usage History on the Device](#usage-history-on-the-device)), so you can move from one to the other later without losing it.
 
@@ -34,7 +34,7 @@ Before you turn it on:
 1. Add the App Usage columns to the `PowerStacksAppInventory_CL` table and its data collection rule. Run `Update-PowerStacksAppInventorySchema.ps1` from the `postdeploy` folder of [EnhancedInventoryDeploy](https://github.com/powerstacks-corp/EnhancedInventoryDeploy). Until it reaches the main branch, the updater is on the repository's release branch, `release/app-usage-v1`. [Add the App Usage columns to an existing deployment](https://github.com/powerstacks-corp/EnhancedInventoryDeploy/blob/release/app-usage-v1/README.md#add-the-app-usage-columns-to-an-existing-deployment) has the steps, including the backup it saves and how to roll back. A deployment made from a version of EnhancedInventoryDeploy that includes App Usage already has the columns.
 1. Wait the full 30 minutes after the data collection rule changes. A change reaches the service's ingestion points unevenly. Until it reaches them all, uploads still succeed, but a row can lose its new columns without any error, and a test row that keeps them doesn't prove that every upload will. Reports ignore a row that lost its run columns, and the rest of its run.
 1. Get the release build of the script you chose. See [Deploy the Release Build](#deploy-the-release-build).
-1. With the modular script only, install the `PowerStacks.Intune.AppUsage` module on the devices. See [The App Usage Module](#the-app-usage-module).
+1. With the modular script only, decide how the `PowerStacks.Intune.AppUsage` module gets on the devices: the script installs it, you install it, or you host it yourself. See [Install the Module on Devices](#install-the-module-on-devices).
 
 Then set `$CollectAppMetering = $true` in the release build of the script, and deploy it as before. Start with a few devices, and then the rest.
 
@@ -46,6 +46,10 @@ These settings, at the top of the script, control App Usage:
 | `$CollectUWPInventory` | `$false` | The existing Store app inventory setting. Store and MSIX apps are discovered, and their usage collected, only when it's `$true`, so their inventory and usage are on or off together. |
 | `$MinFocusSecondsForUse` | `1` | How many seconds of focus or input count as use. |
 | `$AppUsageCustomerMappingsPath` | `C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json` | Where the script looks for your mapping rules. |
+| `$AppUsageInstallModule` | `$false` | The modular script only: the script installs the module when it isn't on the device. See [Install the Module on Devices](#install-the-module-on-devices). |
+| `$AppUsageKeepModuleLatest` | `$false` | The modular script only: the script looks for a newer module, at most once every 24 hours, and installs it. |
+| `$AppUsageCustomerHostedModule` | `$false` | The modular script only: the script gets the module from your own location, and never from the PowerShell Gallery. See [Host the Module Yourself](#host-the-module-yourself). |
+| `$AppUsageHostedModuleUrl` | Blank | The modular script only: the HTTPS address of the module package you host. |
 | `$AppUsageModuleSigner` | The PowerStacks signer ID | The modular script only: who must have signed the module. Leave it as it is unless you sign the module yourself. See [The App Usage Module](#the-app-usage-module). |
 
 The script checks these settings before it uses them. A switch must be a real `$true` or `$false`: PowerShell counts any text as on, so `"False"` in quotation marks would turn a switch on. A setting with a wrong value gets its safe default (off, 1, or blank), the log gets one error line that names the setting and says how to fix it, and the status gets `ConfigInvalid:<setting>`. The value itself is never logged. A wrong `$CollectAppMetering` counts as off, and shows in the log only.
@@ -60,6 +64,8 @@ Deploy a script from a release of this repository, `Intune_Windows_Inventory.ps1
 
 The modular script doesn't hold the App Usage code. When `$CollectAppMetering = $true`, it loads the code from a PowerShell module on the device, `PowerStacks.Intune.AppUsage`. The built-in script doesn't use the module, and neither script uses it while App Usage is off.
 
+As released, the modular script downloads nothing. It installs or updates the module only when you turn that on.
+
 | | |
 |---|---|
 | Name | `PowerStacks.Intune.AppUsage` |
@@ -69,7 +75,50 @@ The modular script doesn't hold the App Usage code. When `$CollectAppMetering = 
 
 ### Install the Module on Devices
 
-The modular script doesn't download or install the module. Install it for all users, in 64-bit Windows PowerShell 5.1, as an administrator or as SYSTEM:
+There are three ways to get the module on devices. As released, the modular script downloads nothing, so choose one before you turn on App Usage.
+
+| Way | What you do | What devices contact |
+|---|---|---|
+| [The script installs it](#let-the-script-install-the-module) | Set `$AppUsageInstallModule = $true`. Also set `$AppUsageKeepModuleLatest = $true` if you want new module versions without deploying anything. | The PowerShell Gallery |
+| [You install it](#install-the-module-yourself) | Deploy three lines with Intune, and again for each new version you want. | The PowerShell Gallery, when your install runs. The inventory script downloads nothing. |
+| [You host it](#host-the-module-yourself) | Put the module package at an HTTPS address of yours, and point the script at it. | Your address only |
+
+Whichever way you choose, the script runs the same checks before it loads the module. See [What the Script Checks Before It Loads the Module](#what-the-script-checks-before-it-loads-the-module).
+
+#### Let the Script Install the Module
+
+Two settings at the top of the modular script do this. Both are off as released.
+
+- **`$AppUsageInstallModule = $true`:** when no module version that the script can use is on the device, the script installs one from the PowerShell Gallery. It installs the version the script was built with (`20.1.0` for this release), so every device gets the same version. With `$AppUsageKeepModuleLatest` also on, it installs the newest version the script accepts instead.
+- **`$AppUsageKeepModuleLatest = $true`:** at most once every 24 hours, the script asks whether there's a newer version that it accepts, which is a version with the same first number (`20`). If there is one, the script installs it and uses it in the same run. This setting doesn't install a missing module. `$AppUsageInstallModule` does that.
+
+The settings work alone or together:
+
+| `$AppUsageInstallModule` | `$AppUsageKeepModuleLatest` | Result |
+|---|---|---|
+| `$false` | `$false` | The script downloads nothing. You install the module, and every newer version. |
+| `$true` | `$false` | The script installs the version it was built with, once. A device stays on that version until you deploy a newer script or install a newer module yourself. |
+| `$false` | `$true` | You install the module the first time. The script keeps it current. |
+| `$true` | `$true` | The script installs the newest version and keeps it current. |
+
+What a download does on a device:
+
+1. The download goes to a new folder under `C:\Program Files\PowerStacks\AppUsageModuleStaging`, never straight to the modules folder.
+1. The script checks the downloaded files the way it checks a module before it loads one: both files must have a valid signature with a time stamp, made by the signer in `$AppUsageModuleSigner`, and the folder must hold nothing else.
+1. Only a copy that passes goes to `C:\Program Files\WindowsPowerShell\Modules\PowerStacks.Intune.AppUsage\<version>`. The script checks it there once more, and removes it if that check fails.
+1. The script removes the download folder.
+
+After an update, the script keeps the new version and the one it used before, and removes older ones.
+
+The first install on a device also installs the NuGet package provider (version 2.8.5.201 or later) from Microsoft, if the device doesn't have it. The PowerShell Gallery tools in Windows PowerShell 5.1 need it.
+
+A run that downloads takes longer than other runs. The script waits up to 180 seconds for the PowerShell Gallery, or up to 60 seconds for a file you host, and then stops waiting. See [When a Download Fails](#when-a-download-fails).
+
+A new module version reaches a device that keeps the module current without any change from you. PowerStacks signs every version, and the script loads only a version that passes the checks. If you want to decide which version your devices run, and when, leave `$AppUsageKeepModuleLatest` off, or [host the module yourself](#host-the-module-yourself).
+
+#### Install the Module Yourself
+
+With `$AppUsageInstallModule` and `$AppUsageKeepModuleLatest` off, the modular script doesn't download or install the module. Install it for all users, in 64-bit Windows PowerShell 5.1, as an administrator or as SYSTEM:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -81,6 +130,75 @@ With Intune, deploy those lines as a platform script (**Devices** > **Scripts an
 
 To update the module, install the newer version the same way. The script uses the newest version on the device that it accepts, and older versions can stay.
 
+#### Host the Module Yourself
+
+Host the module when devices can't reach the PowerShell Gallery, or when you want to decide which version devices get, and when. The script then downloads the module package from an address of yours, and never contacts the PowerShell Gallery.
+
+1. Get the package. On the module's [PowerShell Gallery page](https://www.powershellgallery.com/packages/PowerStacks.Intune.AppUsage), under **Installation Options**, select **Manual Download**, and then select **Download the raw nupkg file**. The file is named `PowerStacks.Intune.AppUsage.<version>.nupkg`. Don't unpack it or change it.
+1. Put the file at an HTTPS address that devices can read without signing in. The script runs as SYSTEM and sends no credentials. For example, use Azure Blob Storage with a read-only shared access signature (SAS) for that one file, or a web server inside your network. The device must trust the server's certificate.
+1. In the modular script, set:
+
+   ```powershell
+   $AppUsageInstallModule = $true
+   $AppUsageCustomerHostedModule = $true
+   $AppUsageHostedModuleUrl = 'https://files.contoso.com/appusage/PowerStacks.Intune.AppUsage.nupkg'
+   ```
+
+   Also set `$AppUsageKeepModuleLatest = $true` if you want devices to pick up a newer package from the same address.
+1. To move devices to a newer version, replace the file at the same address with the newer `.nupkg`. With `$AppUsageKeepModuleLatest = $true`, each device downloads the file at most once every 24 hours, reads its version, and installs it when it's newer than the version on the device. The address doesn't need the version number in it. Without that setting, a device that has a module it can use never downloads again.
+
+What to know about hosting:
+
+- `$AppUsageCustomerHostedModule` only says where a download comes from. `$AppUsageInstallModule` and `$AppUsageKeepModuleLatest` still decide whether the script downloads. With hosting on and both of those off, the script downloads nothing, and the log says so.
+- With hosting on, the script never falls back to the PowerShell Gallery. If `$AppUsageHostedModuleUrl` is blank, isn't a full address, or doesn't start with `https://`, nothing is downloaded and the status gets `ConfigInvalid:AppUsageHostedModuleUrl`.
+- The address is never written to the log, and neither is any error text that could repeat it, so a SAS token in the address stays out of `C:\Windows\Logs`. The address is in the script itself, so use a token that can only read that one file.
+- The package can be at most 20 MB, and the download gets 60 seconds. A redirect to an address that isn't HTTPS is refused.
+- The script takes only `PowerStacks.Intune.AppUsage.psd1` and `PowerStacks.Intune.AppUsage.psm1` from the top level of the package, and reads the version from the module's manifest, not from the file name.
+- The signature check is the same as for any module. A package that PowerStacks published passes with `$AppUsageModuleSigner` as released. If you sign the two module files with your own certificate, put your signed files in place of the two in the package (a `.nupkg` is a ZIP file), and set `$AppUsageModuleSigner` to your certificate's thumbprint. See [The Signer Setting](#the-signer-setting).
+
+#### What Devices Contact
+
+The inventory script contacts nothing for the module unless `$AppUsageInstallModule` or `$AppUsageKeepModuleLatest` is on. Then it contacts these addresses, on TCP port 443:
+
+| Settings | Address | When |
+|---|---|---|
+| Install or keep latest on, hosting off | The PowerShell Gallery: `www.powershellgallery.com` and `cdn.powershellgallery.com` | When the module isn't on the device (install), and at most once every 24 hours (keep latest) |
+| Install or keep latest on, hosting off | `go.microsoft.com` and `cdn.oneget.org`, for the NuGet package provider | Once on a device, and only if the device doesn't have the provider |
+| Hosting on | The address in `$AppUsageHostedModuleUrl`, and nothing else | When the module isn't on the device (install), and at most once every 24 hours (keep latest) |
+
+Microsoft keeps the list of PowerShell Gallery addresses current in [Network access to the PowerShell Gallery](https://learn.microsoft.com/powershell/gallery/getting-started#network-access-to-the-powershell-gallery). The PowerShell Gallery requires TLS 1.2 or later, and the script turns on TLS 1.2 for its own download.
+
+#### What the Script Keeps on the Device
+
+Only when `$AppUsageInstallModule` or `$AppUsageKeepModuleLatest` is on:
+
+| Where | What |
+|---|---|
+| `C:\Program Files\PowerStacks\AppUsageModuleStaging\<random name>` | A download, while the script checks it. Removed at the end of the download. If a run is interrupted, a later download removes the folder it left, once that folder is 30 minutes old. |
+| `HKEY_LOCAL_MACHINE\SOFTWARE\PowerStacks\AppUsage` | Two times, in UTC. `ModuleCheckedUtc` is the last time a download, or a look for a newer version, worked. `ModuleFailedUtc` is the last time one failed. |
+
+After a failed download, the script waits 4 hours before it tries again, so a device that can't reach the address doesn't spend every run waiting for it. To have a device try again on its next run, delete the `ModuleFailedUtc` value. To have a device look for a newer version on its next run, delete the `ModuleCheckedUtc` value.
+
+#### When a Download Fails
+
+A failed download never stops the inventory, and never changes the script's exit code.
+
+- **The module isn't on the device, and the install failed.** App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, and the status is `ModuleUnavailable:InstallFailed`. Runs in the next 4 hours report the same status without trying again.
+- **A look for a newer version failed.** App Usage runs with the version on the device, and the status gets `ModuleUpdateFailed`, after anything else the run reports.
+
+The script log in `C:\Windows\Logs` says why, in a line that starts with `App Usage:`.
+
+| The log says | What to check |
+|---|---|
+| `the PowerShell Gallery work didn't finish within 180 seconds, so it was stopped` | The device can't reach the PowerShell Gallery, or reaches it too slowly. Check the addresses under [What Devices Contact](#what-devices-contact), and the proxy settings that the SYSTEM account uses. |
+| `the PowerShell Gallery request failed: <error>` | The error comes from the PowerShell Gallery tools in Windows. It usually names an address the device couldn't reach, or a version that isn't in the PowerShell Gallery. |
+| `the server that hosts the module package couldn't be reached (<reason>)` | The address, DNS, the firewall, or the server's certificate (`TrustFailure`). |
+| `the server that hosts the module package answered <status code>` | `403` or `404` usually means an expired SAS token, a wrong path, or a file that needs sign-in. |
+| `the hosted module package is version <version>, which this script doesn't accept` | The package is older than the version the script was built with, or its first number isn't `20`. |
+| `the downloaded module, version <version>, didn't pass the signature check` | The files aren't signed by the signer in `$AppUsageModuleSigner`. The line before it names the file and the reason. |
+| `the last download failed less than 4 hours ago, so this run doesn't try again` | Nothing new. An earlier run's log has the reason. |
+| `customer hosting is on and $AppUsageHostedModuleUrl can't be used, so the module isn't downloaded` | `$AppUsageHostedModuleUrl` is blank or isn't an HTTPS address. Fix the setting. |
+
 ### What the Script Checks Before It Loads the Module
 
 On every run with App Usage on, before any module code runs, the modular script checks that:
@@ -90,7 +208,7 @@ On every run with App Usage on, before any module code runs, the modular script 
 - The version folder holds only the module's two files, `PowerStacks.Intune.AppUsage.psd1` and `PowerStacks.Intune.AppUsage.psm1` (and `PSGetModuleInfo.xml`, the note the PowerShell Gallery tools leave).
 - Both files have a valid signature with a time stamp, made by the signer in `$AppUsageModuleSigner`.
 
-A version that fails a check isn't used, the log says why, and the script tries the next lower version. With no version it can use, App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, with the App Usage device columns added so that the status says why: `ModuleUnavailable:NotInstalled`, `ModuleUnavailable:VersionUnsupported`, `ModuleUnavailable:SignatureInvalid`, or `ModuleUnavailable:LoadFailed`. See [Collection Status](#collection-status).
+A version that fails a check isn't used, the log says why, and the script tries the next lower version. With no version it can use, App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, with the App Usage device columns added so that the status says why: `ModuleUnavailable:NotInstalled`, `ModuleUnavailable:VersionUnsupported`, `ModuleUnavailable:SignatureInvalid`, `ModuleUnavailable:InstallFailed`, or `ModuleUnavailable:LoadFailed`. See [Collection Status](#collection-status).
 
 ### The Signer Setting
 
@@ -314,6 +432,8 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 | `ModuleUnavailable:VersionUnsupported` | The modular script only. The module is there, but only in versions this script doesn't accept. Install a version at or above the one the script was built with. |
 | `ModuleUnavailable:SignatureInvalid` | The modular script only. The module is there, but no version passed the checks: a file isn't signed by the signer in `$AppUsageModuleSigner`, a signature isn't valid or has no time stamp, or the version folder holds something besides the module's files. The log names the reason for each version. |
 | `ModuleUnavailable:LoadFailed` | The modular script only. A module version passed the checks and didn't load. The log has the error. |
+| `ModuleUnavailable:InstallFailed` | The modular script only, with `$AppUsageInstallModule = $true`. The module isn't on the device, and the script couldn't install it, or an install failed less than 4 hours ago and the script is waiting before it tries again. App Usage didn't run, and the App Inventory was read and sent the way it is when App Usage is off. See [When a Download Fails](#when-a-download-fails). |
+| `ModuleUpdateFailed` | The modular script only, with `$AppUsageKeepModuleLatest = $true`. The script couldn't look for a newer module, or couldn't install the one it found. App Usage ran with the version on the device, so this token comes with the run's own result. See [When a Download Fails](#when-a-download-fails). |
 | `MappingsUnavailable:Missing` | The PowerStacks mapping rules aren't in the script, which happens when the script that ran is the repository's source file instead of the release build. App Usage skipped. See [Deploy the Release Build](#deploy-the-release-build). |
 | `MappingsUnavailable:Invalid` | The PowerStacks mapping rules in the script didn't load. App Usage skipped. |
 | `AppUsageBusy` | App Usage couldn't get its lock, `Global\PowerStacksAppUsage`, within 60 seconds (or couldn't open it), so App Usage skipped this run. Usually that's another inventory run, but any process on the device can hold the lock. If a device reports this on every run, look for a process that holds it. |
