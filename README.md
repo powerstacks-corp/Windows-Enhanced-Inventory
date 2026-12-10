@@ -8,7 +8,7 @@ The script provides granular control over the type of inventory collected, inclu
 
 For implementation guidance and integration with the BI for Intune reporting solution, refer to the documentation below.
 
-[Windows Inventory Collection Script: PowerStacks BI for Intune Documentation](https://docs.powerstacks.com/bi-for-intune/installation/custom-inventory/windows-inventory-collection-script/)
+[Windows Inventory Collection Script: PowerStacks BI for Intune Documentation](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/windows-inventory-collection-script/)
 
 ## Features
 
