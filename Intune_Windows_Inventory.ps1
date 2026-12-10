@@ -13203,9 +13203,12 @@ function Remove-AUOldModuleVersions
 {
     <#
 .SYNOPSIS
-    After an update, removes the module versions on the device except the ones to keep: the new one
-    and the one that was in use before. Never throws.
+    After an update, removes the module versions on the device that are older than the ones to keep:
+    the new one and the one that was in use before. Never throws.
 .DESCRIPTION
+    Only a version this script has outgrown goes: one with the same first number as the versions to
+    keep, and lower than the lowest of them. A newer version, and a version with another first
+    number, may be what another script uses, so they stay.
     Only a plain version folder goes: one named for a version that holds files and nothing else. A
     link, a folder with a subfolder, and anything not named for a version are left alone.
 .PARAMETER ModulesRoot
@@ -13226,11 +13229,12 @@ function Remove-AUOldModuleVersions
         if (@($Keep).Count -eq 0 -or [string]::IsNullOrWhiteSpace($ModulesRoot)) { return }
         $Base = Join-Path $ModulesRoot $script:AUModuleName
         if (-not (Test-AUModuleFolderTrusted -Path $Base -Root $TrustedRoot)) { return }
+        $Lowest = @($Keep | Sort-Object)[0]
         foreach ($Folder in (New-Object IO.DirectoryInfo $Base).GetDirectories())
         {
             $Parsed = $null
             if ($Folder.Name -notmatch '^\d+\.\d+\.\d+$' -or -not [version]::TryParse($Folder.Name, [ref]$Parsed)) { continue }
-            if (@($Keep) -contains $Parsed) { continue }
+            if ($Parsed.Major -ne $Lowest.Major -or $Parsed -ge $Lowest) { continue }
             if (($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             if ($Folder.GetDirectories().Count -gt 0) { continue }
             if (Remove-AUModuleTree -Path $Folder.FullName) { Write-AULog "removed the older module version $($Folder.Name)." }
@@ -14660,6 +14664,15 @@ if ($CollectAppInventory)
                 $AUKeepModuleLatest = ($AUChecked.Values['AppUsageKeepModuleLatest'] -eq $true)
                 $AUHostedModule = ($AUChecked.Values['AppUsageCustomerHostedModule'] -eq $true)
                 $AUHostedModuleUrl = [string]$AUChecked.Values['AppUsageHostedModuleUrl']
+                # A hosting switch that can't be used says nothing about where the module comes
+                # from. Its default is off, and off means the PowerShell Gallery, which is the one
+                # place a customer who hosts the module doesn't want devices to go. So no download.
+                if (($AUInstallModule -or $AUKeepModuleLatest) -and @($AUChecked.Tokens) -contains 'ConfigInvalid:AppUsageCustomerHostedModule')
+                {
+                    $AUInstallModule = $false
+                    $AUKeepModuleLatest = $false
+                    Write-AULog "`$AppUsageCustomerHostedModule can't be used, so the script can't tell where the module comes from and downloads nothing in this run. A module that's already on the device is still used." -Type 2
+                }
             }
         }
         $AUSettingTokens = @($AUChecked.Tokens)

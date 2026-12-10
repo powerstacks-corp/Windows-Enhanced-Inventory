@@ -48,7 +48,7 @@ These settings, at the top of the script, control App Usage:
 | `$AppUsageCustomerMappingsPath` | `C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json` | Where the script looks for your mapping rules. |
 | `$AppUsageInstallModule` | `$false` | The modular script only: the script installs the module when it isn't on the device. See [Install the Module on Devices](#install-the-module-on-devices). |
 | `$AppUsageKeepModuleLatest` | `$false` | The modular script only: the script looks for a newer module, at most once every 24 hours, and installs it. |
-| `$AppUsageCustomerHostedModule` | `$false` | The modular script only: the script gets the module from your own location, and never from the PowerShell Gallery. See [Host the Module Yourself](#host-the-module-yourself). |
+| `$AppUsageCustomerHostedModule` | `$false` | The modular script only: the script gets the module from your own location, and never from the PowerShell Gallery. If the value isn't `$true` or `$false`, the script downloads nothing until you fix it. See [Host the Module Yourself](#host-the-module-yourself). |
 | `$AppUsageHostedModuleUrl` | Blank | The modular script only: the HTTPS address of the module package you host. |
 | `$AppUsageModuleSigner` | The PowerStacks signer ID | The modular script only: who must have signed the module. Leave it as it is unless you sign the module yourself. See [The App Usage Module](#the-app-usage-module). |
 
@@ -108,7 +108,7 @@ What a download does on a device:
 1. Only a copy that passes goes to `C:\Program Files\WindowsPowerShell\Modules\PowerStacks.Intune.AppUsage\<version>`. The script checks it there once more, and removes it if that check fails.
 1. The script removes the download folder.
 
-After an update, the script keeps the new version and the one it used before, and removes older ones.
+After an update, the script keeps the new version and the one it used before, and removes the versions older than both that have the same first number. A newer version, or a version with another first number, stays on the device, because another script might use it.
 
 The first install on a device also installs the NuGet package provider (version 2.8.5.201 or later) from Microsoft, if the device doesn't have it. The PowerShell Gallery tools in Windows PowerShell 5.1 need it.
 
@@ -151,8 +151,9 @@ What to know about hosting:
 
 - `$AppUsageCustomerHostedModule` only says where a download comes from. `$AppUsageInstallModule` and `$AppUsageKeepModuleLatest` still decide whether the script downloads. With hosting on and both of those off, the script downloads nothing, and the log says so.
 - With hosting on, the script never falls back to the PowerShell Gallery. If `$AppUsageHostedModuleUrl` is blank, isn't a full address, or doesn't start with `https://`, nothing is downloaded and the status gets `ConfigInvalid:AppUsageHostedModuleUrl`.
+- If `$AppUsageCustomerHostedModule` itself is wrong (for example, `'true'` in quotation marks) or its line is missing, the script can't tell where you want the module to come from. It downloads nothing in that run, from your location or from the PowerShell Gallery, whatever the other settings say. A module that's already on the device is still used, the status gets `ConfigInvalid:AppUsageCustomerHostedModule`, and the log says how to fix the setting.
 - The address is never written to the log, and neither is any error text that could repeat it, so a SAS token in the address stays out of `C:\Windows\Logs`. The address is in the script itself, so use a token that can only read that one file.
-- The package can be at most 20 MB, and the download gets 60 seconds. A redirect to an address that isn't HTTPS is refused.
+- The package can be at most 20 MB, and the download gets 60 seconds. The script follows up to 5 redirects. When they end at an address that isn't HTTPS, the script refuses the download and saves nothing from it.
 - The script takes only `PowerStacks.Intune.AppUsage.psd1` and `PowerStacks.Intune.AppUsage.psm1` from the top level of the package, and reads the version from the module's manifest, not from the file name.
 - The signature check is the same as for any module. A package that PowerStacks published passes with `$AppUsageModuleSigner` as released. If you sign the two module files with your own certificate, put your signed files in place of the two in the package (a `.nupkg` is a ZIP file), and set `$AppUsageModuleSigner` to your certificate's thumbprint. See [The Signer Setting](#the-signer-setting).
 
@@ -183,8 +184,8 @@ After a failed download, the script waits 4 hours before it tries again, so a de
 
 A failed download never stops the inventory, and never changes the script's exit code.
 
-- **The module isn't on the device, and the install failed.** App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, and the status is `ModuleUnavailable:InstallFailed`. Runs in the next 4 hours report the same status without trying again.
-- **A look for a newer version failed.** App Usage runs with the version on the device, and the status gets `ModuleUpdateFailed`, after anything else the run reports.
+- **No module on the device can be used, and the install failed.** That's a device with no module, or one whose only versions failed the signature or version check. App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, and the status is `ModuleUnavailable:InstallFailed`. Runs in the next 4 hours report the same status without trying again.
+- **A look for a newer version failed.** App Usage runs with the version on the device, and the status gets `ModuleUpdateFailed`, after anything else the run reports. If that version then can't be loaded, App Usage doesn't run, and the status has `ModuleUnavailable:LoadFailed` too.
 
 The script log in `C:\Windows\Logs` says why, in a line that starts with `App Usage:`.
 
@@ -432,8 +433,8 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 | `ModuleUnavailable:VersionUnsupported` | The modular script only. The module is there, but only in versions this script doesn't accept. Install a version at or above the one the script was built with. |
 | `ModuleUnavailable:SignatureInvalid` | The modular script only. The module is there, but no version passed the checks: a file isn't signed by the signer in `$AppUsageModuleSigner`, a signature isn't valid or has no time stamp, or the version folder holds something besides the module's files. The log names the reason for each version. |
 | `ModuleUnavailable:LoadFailed` | The modular script only. A module version passed the checks and didn't load. The log has the error. |
-| `ModuleUnavailable:InstallFailed` | The modular script only, with `$AppUsageInstallModule = $true`. The module isn't on the device, and the script couldn't install it, or an install failed less than 4 hours ago and the script is waiting before it tries again. App Usage didn't run, and the App Inventory was read and sent the way it is when App Usage is off. See [When a Download Fails](#when-a-download-fails). |
-| `ModuleUpdateFailed` | The modular script only, with `$AppUsageKeepModuleLatest = $true`. The script couldn't look for a newer module, or couldn't install the one it found. App Usage ran with the version on the device, so this token comes with the run's own result. See [When a Download Fails](#when-a-download-fails). |
+| `ModuleUnavailable:InstallFailed` | The modular script only, with `$AppUsageInstallModule = $true`. No module on the device could be used (none is there, or every version there failed the signature or version check), and the script couldn't install one, or an install failed less than 4 hours ago and the script is waiting before it tries again. App Usage didn't run, and the App Inventory was read and sent the way it is when App Usage is off. See [When a Download Fails](#when-a-download-fails). |
+| `ModuleUpdateFailed` | The modular script only, with `$AppUsageKeepModuleLatest = $true`. The script couldn't look for a newer module, or couldn't install the one it found. App Usage runs with the version on the device, so this token comes with the run's own result. If that version couldn't be loaded, it comes with `ModuleUnavailable:LoadFailed`, and App Usage didn't run. See [When a Download Fails](#when-a-download-fails). |
 | `MappingsUnavailable:Missing` | The PowerStacks mapping rules aren't in the script, which happens when the script that ran is the repository's source file instead of the release build. App Usage skipped. See [Deploy the Release Build](#deploy-the-release-build). |
 | `MappingsUnavailable:Invalid` | The PowerStacks mapping rules in the script didn't load. App Usage skipped. |
 | `AppUsageBusy` | App Usage couldn't get its lock, `Global\PowerStacksAppUsage`, within 60 seconds (or couldn't open it), so App Usage skipped this run. Usually that's another inventory run, but any process on the device can hold the lock. If a device reports this on every run, look for a process that holds it. |

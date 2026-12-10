@@ -322,6 +322,14 @@ Describe 'Stage, check, place: New-AUStagingFolder, Install-AUStagedModule, Remo
         @(Get-ChildItem -LiteralPath $Elsewhere -Force).Count | Should -Be 2
     }
 
+    It 'removes only versions older than the ones to keep: a newer version, and a version with another first number, stay' {
+        foreach ($Version in @('19.9.0', '20.1.0', '20.2.0', '20.2.5', '20.3.0', '20.4.0', '21.0.0')) { [void](New-TestInstalled $script:Root $Version) }
+        $Base = Join-Path $script:Root $script:ModuleName
+        Remove-AUOldModuleVersions -ModulesRoot $script:Root -Keep @([version]'20.3.0', [version]'20.2.0') -TrustedRoot $TestDrive
+        @(Get-ChildItem -LiteralPath $Base -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('19.9.0', '20.2.0', '20.2.5', '20.3.0', '20.4.0', '21.0.0')
+        @($script:Lines | Where-Object { $_ -match 'removed the older module version' }).Count | Should -Be 1
+    }
+
     It 'removes nothing when it is given nothing to keep, and never throws' {
         [void](New-TestInstalled $script:Root '20.1.0')
         { Remove-AUOldModuleVersions -ModulesRoot $script:Root -Keep @() -TrustedRoot $TestDrive } | Should -Not -Throw

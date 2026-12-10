@@ -285,6 +285,50 @@ $script:AUModuleStateKey = $env:AU_TEST_STATEKEY
         $Run.Log | Should -Match "the module couldn't be installed from the PowerShell Gallery: the test stand-in answered\."
     }
 
+    It 'a hosting switch in quotation marks downloads nothing: the PowerShell Gallery is never asked, and the row names the setting' {
+        $Dead = New-TestDeadUrl
+        $Key = New-TestStateKey
+        $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true'; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = "'true'"; AppUsageHostedModuleUrl = "'$($Dead.Url)'" }
+        $Run.Code | Should -Be 0
+        $Run.Calls | Should -BeNullOrEmpty
+        $Run.Rows.Count | Should -Be 1
+        $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:NotInstalled; ConfigInvalid:AppUsageCustomerHostedModule'
+        $Run.Log | Should -Match "\`$AppUsageCustomerHostedModule can't be used, so the script can't tell where the module comes from and downloads nothing in this run\."
+        $Run.Log | Should -Not -Match "couldn't be installed from"
+        $Run.Log.Contains($Dead.Secret) | Should -BeFalse
+        $Run.StagingLeft | Should -Be 0
+        Test-Path -LiteralPath $Key | Should -BeFalse
+    }
+
+    It 'a hosting switch whose line is missing downloads nothing either' {
+        $Key = New-TestStateKey
+        $NoLine = [regex]::Replace($Modular, '(?m)^\$AppUsageCustomerHostedModule = [^\r\n]*\r?\n', '')
+        $NoLine.Length | Should -BeLessThan $Modular.Length
+        $Staging = Join-Path $TestDrive ("staging-{0}" -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $Staging | Out-Null
+        $env:AU_TEST_STAGING = $Staging
+        $env:AU_TEST_STATEKEY = $Key
+        try { $Run = Invoke-TestScriptRun -Text $NoLine -StubText $InstallStubs -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageInstallModule = '$true' } }
+        finally { Remove-Item Env:\AU_TEST_STAGING, Env:\AU_TEST_STATEKEY -ErrorAction SilentlyContinue }
+        $Run.Code | Should -Be 0
+        $Run.Calls | Should -BeNullOrEmpty
+        $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:NotInstalled; ConfigInvalid:AppUsageCustomerHostedModule'
+        Test-Path -LiteralPath $Key | Should -BeFalse
+    }
+
+    It 'a hosting switch that can''t be used still lets a module that''s already on the device run, and no newer one is looked for' {
+        $Key = New-TestStateKey
+        $Root = Join-Path $TestDrive ("modules-{0}" -f [guid]::NewGuid().ToString('N'))
+        New-TestStandInModule $Root '20.1.0'
+        $Run = Invoke-TestInstallRun -StateKey $Key -ModulesRoot $Root -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = '1' }
+        $Run.Code | Should -Be 0
+        @($Run.Calls | Where-Object { $_ -like 'Invoke-AppUsage*' }).Count | Should -Be 1
+        @($Run.Calls | Where-Object { $_ -like 'Get-AUGalleryModule*' }).Count | Should -Be 0
+        $Run.Log | Should -Match 'App Usage status: AppUsageFailed; ConfigInvalid:AppUsageCustomerHostedModule'
+        $Run.Log | Should -Not -Match 'ModuleUpdateFailed'
+        Test-Path -LiteralPath $Key | Should -BeFalse
+    }
+
     It 'with every install setting off, nothing is downloaded and no state is written' {
         $Key = New-TestStateKey
         $Run = Invoke-TestInstallRun -StateKey $Key -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'" }
