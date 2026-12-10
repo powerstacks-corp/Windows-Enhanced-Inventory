@@ -150,6 +150,9 @@ Describe 'Measure-AUCoverage from powershell.exe -File' {
     }
 
     It 'exits 2, not 1, for an unexpected error, and says why on stderr' {
+        # A caller that stops on errors (a GitHub Actions step does) would turn the captured stderr
+        # line into a terminating error in Windows PowerShell 5.1, before the exit code is read.
+        $ErrorActionPreference = 'Continue'
         $Output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script -Path $Fixture -UsedApps 'Contoso [x64' 2>&1
         $LASTEXITCODE | Should -Be 2
         ($Output | Out-String) | Should -Match 'Measure-AUCoverage: unexpected error'
