@@ -358,7 +358,7 @@ Describe 'Build-InventoryRelease.ps1' {
             $Text = [regex]::Replace($Text, '(?ms)(^#region APPUSAGE\r?\n).*?(^#endregion APPUSAGE\r?$)', '$1$2')
             $Text = [regex]::Replace($Text, '(?ms)(^#region APPUSAGELOADER\r?\n).*?(^#endregion APPUSAGELOADER\r?$)', '$1$2')
             $Text = [regex]::Replace($Text, '(?m)^# App Usage module settings\..*\r?\n', '')
-            return [regex]::Replace($Text, '(?m)^\$AppUsageModuleSigner = .*\r?\n', '')
+            return [regex]::Replace($Text, '(?m)^\$AppUsage(?:InstallModule|KeepModuleLatest|CustomerHostedModule|HostedModuleUrl|ModuleSigner) = .*\r?\n', '')
         }
         (& $Strip $Modular) | Should -BeExactly (& $Strip $Built)
     }

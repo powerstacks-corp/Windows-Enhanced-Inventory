@@ -213,7 +213,11 @@ $CollectAppMetering = $false # Set to true to collect App Usage (software meteri
 $MinFocusSecondsForUse = 1 # App Usage: seconds of focus that count as a use.
 $AppUsageCustomerMappingsPath = 'C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json' # App Usage: your own mapping rules, if you deliver this file. Your rules win over ours.
 # BEGIN APPUSAGE MODULE SETTINGS
-# App Usage module settings. This script doesn't hold the App Usage code: it loads the PowerStacks.Intune.AppUsage module from C:\Program Files\WindowsPowerShell\Modules, and only a version signed by the signer below.
+# App Usage module settings. This script doesn't hold the App Usage code: it loads the PowerStacks.Intune.AppUsage module from C:\Program Files\WindowsPowerShell\Modules, and only a version signed by the signer below. As it is, the script downloads nothing: install the module on devices yourself, or turn on the settings below.
+$AppUsageInstallModule = $false # App Usage module: set to true to have this script install the module when it isn't on the device, from the PowerShell Gallery (and, once per device, the NuGet provider from Microsoft).
+$AppUsageKeepModuleLatest = $false # App Usage module: set to true to have this script look for a newer module, at most once every 24 hours, and install it. It doesn't install a missing module: the setting above does.
+$AppUsageCustomerHostedModule = $false # App Usage module: set to true to get the module from your own location, and never from the PowerShell Gallery. The two settings above still decide whether the script downloads.
+$AppUsageHostedModuleUrl = '' # App Usage module: the HTTPS address of the module package file (.nupkg) you host. Used only while $AppUsageCustomerHostedModule is true.
 $AppUsageModuleSigner = '<stamped by the build>' # App Usage module: who must have signed it. PowerStacks by default. Change it only if you sign the module yourself: your certificate's thumbprint.
 # END APPUSAGE MODULE SETTINGS
 
@@ -11382,6 +11386,11 @@ $script:AUSettingRules = @(
     @{ Name = 'CollectAppMetering'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
     @{ Name = 'MinFocusSecondsForUse'; Kind = 'WholeNumber'; Default = 1; DefaultText = '1' }
     @{ Name = 'AppUsageCustomerMappingsPath'; Kind = 'Text'; Default = ''; DefaultText = 'a blank value' }
+    @{ Name = 'AppUsageInstallModule'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
+    @{ Name = 'AppUsageKeepModuleLatest'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
+    # The hosting switch comes before the URL: the URL has to be right only while hosting is on.
+    @{ Name = 'AppUsageCustomerHostedModule'; Kind = 'Switch'; Default = $false; DefaultText = '$false' }
+    @{ Name = 'AppUsageHostedModuleUrl'; Kind = 'HostedUrl'; Default = ''; DefaultText = 'a blank value' }
     @{ Name = 'AppUsageModuleSigner'; Kind = 'Signer'; Default = ''; DefaultText = 'a blank value' }
 )
 
@@ -11404,8 +11413,9 @@ function Test-AUSettings
     Setting name (without $) to its value as the script has it. A name that isn't there is a setting
     whose line was deleted.
 .PARAMETER Names
-    The settings to check, of those on $script:AUSettingRules. The modular script adds
-    AppUsageModuleSigner.
+    The settings to check, of those on $script:AUSettingRules. The modular script adds the module
+    settings: AppUsageInstallModule, AppUsageKeepModuleLatest, AppUsageCustomerHostedModule,
+    AppUsageHostedModuleUrl, and AppUsageModuleSigner.
 #>
     param (
         [Collections.IDictionary]$Settings,
@@ -11423,6 +11433,7 @@ function Test-AUSettings
             if (@($Names) -notcontains $Name) { continue }
             $Values[$Name] = $Rule.Default
             $Problem = $null
+            $Warning = $null
             if (-not $Settings.Contains($Name))
             {
                 $Problem = "the setting `$$Name is missing, so the script used $($Rule.DefaultText). To fix it, restore the line from the original script."
@@ -11485,14 +11496,41 @@ function Test-AUSettings
                     elseif ($Text -match '^1\.3\.6\.1\.4\.1\.311\.97(\.[0-9]+){4,}$') { $Values[$Name] = $Text }
                     else { $Problem = "the setting `$$Name must be a certificate thumbprint (40 characters, 0 to 9 and A to F) or the ID of an Artifact Signing certificate profile, which starts with 1.3.6.1.4.1.311.97. Without it no module can be trusted, so App Usage can't load. To fix it, use the value from the script as PowerStacks published it, or your own signer." }
                 }
+                elseif ($Rule.Kind -eq 'HostedUrl')
+                {
+                    # The address of the module package a customer hosts. It can hold an access token,
+                    # so no line prints any of it. It's used only while customer hosting is on, so only
+                    # then does it have to be a full HTTPS address.
+                    $Hosting = ($Values['AppUsageCustomerHostedModule'] -eq $true)
+                    if ($Value -isnot [string]) { $Problem = "the setting `$$Name must be text in quotation marks: the HTTPS address of the module package you host, or '' for none. The script used a blank value. To fix it, put the address in quotation marks." }
+                    elseif (-not $Hosting)
+                    {
+                        $Values[$Name] = $Value.Trim()
+                        if ($Value.Trim() -ne '') { $Warning = "`$$Name is set, but `$AppUsageCustomerHostedModule is `$false, so the URL isn't used. To use it, set `$AppUsageCustomerHostedModule to `$true." }
+                    }
+                    elseif ($Value.Trim() -eq '') { $Problem = "`$AppUsageCustomerHostedModule is `$true, but `$$Name is blank, so the module can't be downloaded. To fix it, set the URL to the HTTPS address of the module package, or set `$AppUsageCustomerHostedModule to `$false." }
+                    else
+                    {
+                        $Address = $null
+                        if (-not [uri]::TryCreate($Value.Trim(), [UriKind]::Absolute, [ref]$Address) -or [string]::IsNullOrWhiteSpace($Address.Host)) { $Problem = "`$$Name isn't a full web address, so the module can't be downloaded. To fix it, set it to the HTTPS address of the module package, starting with https://." }
+                        elseif ($Address.Scheme -ne 'https') { $Problem = "`$$Name must be an HTTPS address, and it isn't, so it was refused and the module can't be downloaded. To fix it, host the module package at an address that starts with https://." }
+                        else { $Values[$Name] = $Value.Trim() }
+                    }
+                }
             }
             if ($Problem)
             {
                 $Tokens.Add("ConfigInvalid:$Name")
                 try { Write-AULog $Problem -Type 3 } catch { }
             }
+            if ($Warning) { try { Write-AULog $Warning -Type 2 } catch { } }
             # App Usage off: nothing else is used, so nothing else is checked.
             if ($Name -eq 'CollectAppMetering' -and $Values[$Name] -ne $true) { break }
+        }
+        # Valid, but worth a warning: hosting is on and nothing says to download.
+        if ($Values['CollectAppMetering'] -eq $true -and $Values['AppUsageCustomerHostedModule'] -eq $true -and $Values.ContainsKey('AppUsageInstallModule') -and $Values.ContainsKey('AppUsageKeepModuleLatest') -and $Values['AppUsageInstallModule'] -ne $true -and $Values['AppUsageKeepModuleLatest'] -ne $true)
+        {
+            try { Write-AULog "`$AppUsageCustomerHostedModule is `$true, but `$AppUsageInstallModule and `$AppUsageKeepModuleLatest are both `$false, so the script downloads nothing and the URL isn't used. To have the script get the module, set one of them to `$true." -Type 2 } catch { }
         }
     }
     catch
@@ -13587,10 +13625,15 @@ if ($CollectAppInventory)
     # PowerStacks.Intune.AppUsage module, which is trusted only when the signer below signed it.
     $AUModular = -not (Test-Path -LiteralPath function:Invoke-AppUsage)
     $AUModuleSigner = ''
+    # The modular script's install settings: all off unless the settings check passes them.
+    $AUInstallModule = $false
+    $AUKeepModuleLatest = $false
+    $AUHostedModule = $false
+    $AUHostedModuleUrl = ''
     try
     {
         $AUSettingNames = @('CollectAppMetering', 'MinFocusSecondsForUse', 'AppUsageCustomerMappingsPath')
-        if ($AUModular) { $AUSettingNames += 'AppUsageModuleSigner' }
+        if ($AUModular) { $AUSettingNames += @('AppUsageInstallModule', 'AppUsageKeepModuleLatest', 'AppUsageCustomerHostedModule', 'AppUsageHostedModuleUrl', 'AppUsageModuleSigner') }
         $AURawSettings = @{}
         foreach ($AUSettingName in $AUSettingNames)
         {
@@ -13603,7 +13646,14 @@ if ($CollectAppInventory)
         {
             $MinFocusSecondsForUse = $AUChecked.Values['MinFocusSecondsForUse']
             $AppUsageCustomerMappingsPath = $AUChecked.Values['AppUsageCustomerMappingsPath']
-            if ($AUModular) { $AUModuleSigner = [string]$AUChecked.Values['AppUsageModuleSigner'] }
+            if ($AUModular)
+            {
+                $AUModuleSigner = [string]$AUChecked.Values['AppUsageModuleSigner']
+                $AUInstallModule = ($AUChecked.Values['AppUsageInstallModule'] -eq $true)
+                $AUKeepModuleLatest = ($AUChecked.Values['AppUsageKeepModuleLatest'] -eq $true)
+                $AUHostedModule = ($AUChecked.Values['AppUsageCustomerHostedModule'] -eq $true)
+                $AUHostedModuleUrl = [string]$AUChecked.Values['AppUsageHostedModuleUrl']
+            }
         }
         $AUSettingTokens = @($AUChecked.Tokens)
     }
