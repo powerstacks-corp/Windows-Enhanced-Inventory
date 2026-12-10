@@ -12982,6 +12982,265 @@ function Find-AUInstalledModule
     }
 }#endfunction
 
+# A download is staged here, under Program Files, where only administrators and SYSTEM can write.
+# It moves to the modules folder only after the signature check passed on the staged copy.
+$script:AUStagingRelative = 'PowerStacks\AppUsageModuleStaging'
+# A staging folder older than this is what a run that was stopped left behind.
+$script:AUStagingMaxAgeMinutes = 30
+
+function Remove-AUFolderTree
+{
+    <#
+.SYNOPSIS
+    Deletes a folder and what it holds, and never follows a link: a junction or other link inside is
+    removed as a link, and what it points at is left alone. Returns $true when the folder is gone.
+    Never throws. The caller has checked that the folder is one of the script's own.
+.PARAMETER Path
+    The folder.
+#>
+    param (
+        [string]$Path
+    )
+
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.Directory]::Exists($Path)) { return $true }
+        $Info = New-Object IO.DirectoryInfo $Path
+        if (($Info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+        {
+            [IO.Directory]::Delete($Path, $false)
+            return $true
+        }
+        foreach ($Child in $Info.GetFileSystemInfos())
+        {
+            if (($Child.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
+            {
+                if (-not (Remove-AUFolderTree -Path $Child.FullName)) { return $false }
+            }
+            else
+            {
+                # PowerShellGet's note is hidden, and a file can be read-only.
+                $Child.Attributes = [IO.FileAttributes]::Normal
+                [IO.File]::Delete($Child.FullName)
+            }
+        }
+        [IO.Directory]::Delete($Path, $false)
+        return $true
+    }
+    catch { return $false }
+}#endfunction
+
+function New-AUStagingFolder
+{
+    <#
+.SYNOPSIS
+    Makes a new, empty folder to download into, and removes the folders that stopped runs left.
+    Returns its path, or $null when no trusted folder could be made. Never throws.
+.PARAMETER TrustedRoot
+    Program Files, which only administrators and SYSTEM can write. Tests give another folder.
+#>
+    param (
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($TrustedRoot)) { return $null }
+        $Base = Join-Path $TrustedRoot $script:AUStagingRelative
+        $Parent = Split-Path -Parent $Base
+        # Each level is made and then checked: a link at any level is refused, not followed.
+        foreach ($Level in @($Parent, $Base))
+        {
+            if (-not [IO.Directory]::Exists($Level)) { [void][IO.Directory]::CreateDirectory($Level) }
+            if (-not (Test-AUModuleFolderTrusted -Path $Level -Root $TrustedRoot))
+            {
+                Write-AULog "the folder for module downloads isn't used: it isn't a real folder under Program Files." -Type 2
+                return $null
+            }
+        }
+        $Oldest = [datetime]::UtcNow.AddMinutes(-$script:AUStagingMaxAgeMinutes)
+        foreach ($Left in (New-Object IO.DirectoryInfo $Base).GetDirectories())
+        {
+            if ($Left.CreationTimeUtc -lt $Oldest) { [void](Remove-AUFolderTree -Path $Left.FullName) }
+        }
+        $Staging = Join-Path $Base ([guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($Staging)
+        if (-not (Test-AUModuleFolderTrusted -Path $Staging -Root $TrustedRoot)) { return $null }
+        return $Staging
+    }
+    catch
+    {
+        try { Write-AULog "the folder for module downloads couldn't be made: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $null
+    }
+}#endfunction
+
+function Remove-AUStagingFolder
+{
+    <#
+.SYNOPSIS
+    Removes a staging folder New-AUStagingFolder made. A path that isn't in the staging place is left
+    alone. Never throws.
+.PARAMETER Path
+    The staging folder.
+.PARAMETER TrustedRoot
+    Program Files. Tests give another folder.
+#>
+    param (
+        [string]$Path,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($TrustedRoot)) { return }
+        $Under = [IO.Path]::GetFullPath((Join-Path $TrustedRoot $script:AUStagingRelative)).TrimEnd('\') + '\'
+        $Full = [IO.Path]::GetFullPath($Path)
+        if (-not $Full.StartsWith($Under, [StringComparison]::OrdinalIgnoreCase) -or $Full.Length -le $Under.Length) { return }
+        [void](Remove-AUFolderTree -Path $Full)
+    }
+    catch { }
+}#endfunction
+
+function Install-AUStagedModule
+{
+    <#
+.SYNOPSIS
+    Moves a downloaded module version into the modules folder, and only when its files pass the
+    signature check. Never throws.
+.DESCRIPTION
+    The staged copy is checked first, so a package that isn't signed by the trusted signer never
+    reaches the folder PowerShell loads modules from. The files are copied to a folder beside the
+    target, which is then renamed to the version and checked again where it is. A version that is
+    already there is kept when it passes the check, and replaced when it doesn't.
+    Returns Installed ($true when a usable copy of the version is in the modules folder), Version,
+    and Reason (why not, for the log).
+.PARAMETER StagedFolder
+    A folder named for the version, holding the module's files.
+.PARAMETER ModulesRoot
+    The modules folder (Get-AUModulesRoot).
+.PARAMETER Signer
+    The trusted signer.
+.PARAMETER TrustedRoot
+    The folder the modules folder must be under: Program Files. Tests give another folder.
+#>
+    param (
+        [string]$StagedFolder,
+        [string]$ModulesRoot,
+        [string]$Signer,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    $Result = [pscustomobject]@{ Installed = $false; Version = $null; Reason = "the downloaded module couldn't be put in place" }
+    $Temp = $null
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($StagedFolder) -or [string]::IsNullOrWhiteSpace($ModulesRoot)) { return $Result }
+        $Label = Split-Path -Leaf $StagedFolder
+        $Parsed = $null
+        if ($Label -notmatch '^\d+\.\d+\.\d+$' -or -not [version]::TryParse($Label, [ref]$Parsed)) { $Result.Reason = "the downloaded module's folder isn't named for a version"; return $Result }
+        $Result.Version = $Parsed
+        if (-not [IO.Directory]::Exists($StagedFolder)) { $Result.Reason = 'nothing was downloaded'; return $Result }
+        if (-not (Test-AUModuleSignature -Folder $StagedFolder -Signer $Signer)) { $Result.Reason = "the downloaded module, version $Label, didn't pass the signature check"; return $Result }
+
+        if (-not (Test-AUModuleFolderTrusted -Path $ModulesRoot -Root $TrustedRoot)) { $Result.Reason = "the modules folder isn't a real folder under Program Files"; return $Result }
+        $Base = Join-Path $ModulesRoot $script:AUModuleName
+        if (-not [IO.Directory]::Exists($Base)) { [void][IO.Directory]::CreateDirectory($Base) }
+        if (-not (Test-AUModuleFolderTrusted -Path $Base -Root $TrustedRoot)) { $Result.Reason = "the module folder isn't a real folder under Program Files"; return $Result }
+
+        $Target = Join-Path $Base $Label
+        if ([IO.Directory]::Exists($Target))
+        {
+            if ((Test-AUModuleFolderTrusted -Path $Target -Root $TrustedRoot) -and (Test-AUModuleSignature -Folder $Target -Signer $Signer))
+            {
+                $Result.Installed = $true
+                $Result.Reason = ''
+                return $Result
+            }
+            Write-AULog "module version $Label on the device can't be used, so the downloaded copy replaces it." -Type 2
+            if (-not (Remove-AUFolderTree -Path $Target)) { $Result.Reason = "the unusable copy of version $Label couldn't be removed"; return $Result }
+        }
+        elseif ([IO.File]::Exists($Target)) { [IO.File]::Delete($Target) }
+
+        $Temp = Join-Path $Base ("{0}.new-{1}" -f $Label, [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void][IO.Directory]::CreateDirectory($Temp)
+        foreach ($File in (@($script:AUModuleCodeFiles) + @($script:AUModuleOtherFiles)))
+        {
+            $From = Join-Path $StagedFolder $File
+            if ([IO.File]::Exists($From)) { [IO.File]::Copy($From, (Join-Path $Temp $File), $false) }
+        }
+        try { [IO.Directory]::Move($Temp, $Target) }
+        catch
+        {
+            # Another run can have put the version there in the meantime: the check below decides.
+            if (-not [IO.Directory]::Exists($Target)) { throw }
+        }
+        if ((Test-AUModuleFolderTrusted -Path $Target -Root $TrustedRoot) -and (Test-AUModuleSignature -Folder $Target -Signer $Signer))
+        {
+            $Result.Installed = $true
+            $Result.Reason = ''
+            return $Result
+        }
+        [void](Remove-AUFolderTree -Path $Target)
+        $Result.Reason = "version $Label didn't pass the signature check after it was put in place, so it was removed"
+        return $Result
+    }
+    catch
+    {
+        $Result.Installed = $false
+        $Result.Reason = "the downloaded module couldn't be put in place: $(Get-AUSafeLogText $_.Exception.Message)"
+        return $Result
+    }
+    finally
+    {
+        if ($Temp -and [IO.Directory]::Exists($Temp)) { [void](Remove-AUFolderTree -Path $Temp) }
+    }
+}#endfunction
+
+function Remove-AUOldModuleVersions
+{
+    <#
+.SYNOPSIS
+    After an update, removes the module versions on the device except the ones to keep: the new one
+    and the one that was in use before. Never throws.
+.DESCRIPTION
+    Only a plain version folder goes: one named for a version that holds files and nothing else. A
+    link, a folder with a subfolder, and anything not named for a version are left alone.
+.PARAMETER ModulesRoot
+    The modules folder (Get-AUModulesRoot).
+.PARAMETER Keep
+    The versions to keep. With none, nothing is removed.
+.PARAMETER TrustedRoot
+    Program Files. Tests give another folder.
+#>
+    param (
+        [string]$ModulesRoot,
+        [version[]]$Keep,
+        [string]$TrustedRoot = [Environment]::GetFolderPath('ProgramFiles')
+    )
+
+    try
+    {
+        if (@($Keep).Count -eq 0 -or [string]::IsNullOrWhiteSpace($ModulesRoot)) { return }
+        $Base = Join-Path $ModulesRoot $script:AUModuleName
+        if (-not (Test-AUModuleFolderTrusted -Path $Base -Root $TrustedRoot)) { return }
+        foreach ($Folder in (New-Object IO.DirectoryInfo $Base).GetDirectories())
+        {
+            $Parsed = $null
+            if ($Folder.Name -notmatch '^\d+\.\d+\.\d+$' -or -not [version]::TryParse($Folder.Name, [ref]$Parsed)) { continue }
+            if (@($Keep) -contains $Parsed) { continue }
+            if (($Folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($Folder.GetDirectories().Count -gt 0) { continue }
+            if (Remove-AUFolderTree -Path $Folder.FullName) { Write-AULog "removed the older module version $($Folder.Name)." }
+            else { Write-AULog "the older module version $($Folder.Name) couldn't be removed." -Type 2 }
+        }
+    }
+    catch
+    {
+        try { Write-AULog "older module versions couldn't be removed: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+    }
+}#endfunction
+
 function Import-AUModule
 {
     <#

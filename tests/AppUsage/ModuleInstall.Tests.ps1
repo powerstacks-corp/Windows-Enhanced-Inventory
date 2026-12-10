@@ -141,3 +141,205 @@ Describe 'When the script may try: Get-AUModuleState, Set-AUModuleState, Test-AU
         Test-AUModuleActionDue -State $null -Kind Update -Now $script:Now | Should -BeTrue
     }
 }
+
+Describe 'Stage, check, place: New-AUStagingFolder, Install-AUStagedModule, Remove-AUOldModuleVersions' {
+    BeforeAll {
+        # A staged download: a folder named for the version that holds the module files.
+        function New-TestStaged([string]$Version, [string]$ManifestVersion)
+        {
+            return Set-TestModuleFiles -Folder (Join-Path (New-TestFolder 'staged') $Version) -Version $Version -ManifestVersion $ManifestVersion
+        }
+        # A version already in a modules root.
+        function New-TestInstalled([string]$Root, [string]$Version)
+        {
+            return Set-TestModuleFiles -Folder (Join-Path (Join-Path $Root $script:ModuleName) $Version) -Version $Version
+        }
+        function New-TestJunction([string]$Link, [string]$Target)
+        {
+            $Out = cmd /c mklink /J "$Link" "$Target" 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "mklink /J failed: $Out" }
+        }
+    }
+    BeforeEach {
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+        $script:Signature = New-TestSignature
+        Mock Get-AuthenticodeSignature { $script:Signature }
+        $script:Root = New-TestFolder 'modules'
+    }
+
+    It 'places a good staged version where the loader finds it' {
+        $Staged = New-TestStaged '20.2.0'
+        $r = Install-AUStagedModule -StagedFolder $Staged -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeTrue
+        $r.Version | Should -Be ([version]'20.2.0')
+        $Found = Find-AUInstalledModule -ModulesRoot $script:Root -Interface 20 -MinimumVersion ([version]'20.1.0') -Signer $script:Thumb -TrustedRoot $TestDrive
+        $Found.Version | Should -Be ([version]'20.2.0')
+        $Target = Join-Path (Join-Path $script:Root $script:ModuleName) '20.2.0'
+        @(Get-ChildItem -LiteralPath $Target -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('PowerStacks.Intune.AppUsage.psd1', 'PowerStacks.Intune.AppUsage.psm1')
+        # Nothing is left beside it.
+        @(Get-ChildItem -LiteralPath (Join-Path $script:Root $script:ModuleName) -Force).Count | Should -Be 1
+    }
+
+    It 'carries the note PowerShellGet leaves, and nothing else' {
+        $Staged = New-TestStaged '20.2.0'
+        [IO.File]::WriteAllText((Join-Path $Staged 'PSGetModuleInfo.xml'), '<Objs />')
+        (Install-AUStagedModule -StagedFolder $Staged -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $script:Root $script:ModuleName) '20.2.0') 'PSGetModuleInfo.xml') | Should -BeTrue
+    }
+
+    It 'never places a version whose files fail the signature check: <Label> (Review Focus 2)' -ForEach @(
+        @{ Label = 'not signed'; Status = 'NotSigned'; Thumbprint = 'AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12'; Stamp = $true }
+        @{ Label = 'changed after signing'; Status = 'HashMismatch'; Thumbprint = 'AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12'; Stamp = $true }
+        @{ Label = 'signed by someone else'; Status = 'Valid'; Thumbprint = '0000000000000000000000000000000000000000'; Stamp = $true }
+        @{ Label = 'no time stamp'; Status = 'Valid'; Thumbprint = 'AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12'; Stamp = $false }
+    ) {
+        $script:Signature = New-TestSignature -Status $Status -Thumbprint $Thumbprint -TimeStamp $Stamp
+        $Staged = New-TestStaged '20.2.0'
+        $r = Install-AUStagedModule -StagedFolder $Staged -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeFalse
+        $r.Reason | Should -Not -BeNullOrEmpty
+        Test-Path -LiteralPath (Join-Path $script:Root $script:ModuleName) | Should -BeFalse
+    }
+
+    It 'refuses a staged folder that holds <Label>' -ForEach @(
+        @{ Label = 'an extra file'; Kind = 'File' }
+        @{ Label = 'a subfolder'; Kind = 'Folder' }
+    ) {
+        $Staged = New-TestStaged '20.2.0'
+        if ($Kind -eq 'File') { [IO.File]::WriteAllText((Join-Path $Staged 'extra.ps1'), 'Write-Output 1') } else { New-Item -ItemType Directory -Path (Join-Path $Staged 'sub') | Out-Null }
+        (Install-AUStagedModule -StagedFolder $Staged -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path (Join-Path $script:Root $script:ModuleName) '20.2.0') | Should -BeFalse
+    }
+
+    It 'refuses a staged folder whose name isn''t the manifest''s version, or isn''t a version' {
+        $Staged = New-TestStaged '20.2.0' '20.3.0'
+        (Install-AUStagedModule -StagedFolder $Staged -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeFalse
+        $Odd = Set-TestModuleFiles -Folder (Join-Path (New-TestFolder 'staged') 'latest') -Version '20.2.0'
+        (Install-AUStagedModule -StagedFolder $Odd -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $script:Root $script:ModuleName) | Should -BeFalse
+    }
+
+    It 'keeps a usable version that is already there, untouched (Review Focus 5)' {
+        $There = New-TestInstalled $script:Root '20.2.0'
+        $Old = [datetime]::new(2026, 1, 2, 3, 4, 5, [DateTimeKind]::Utc)
+        foreach ($File in Get-ChildItem -LiteralPath $There) { $File.LastWriteTimeUtc = $Old }
+        $r = Install-AUStagedModule -StagedFolder (New-TestStaged '20.2.0') -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeTrue
+        foreach ($File in Get-ChildItem -LiteralPath $There) { $File.LastWriteTimeUtc | Should -Be $Old }
+    }
+
+    It 'replaces a version that is already there and can''t be used (Review Focus 5)' {
+        $There = New-TestInstalled $script:Root '20.2.0'
+        [IO.File]::WriteAllText((Join-Path $There 'planted.ps1'), 'Write-Output 1')
+        $r = Install-AUStagedModule -StagedFolder (New-TestStaged '20.2.0') -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $There 'planted.ps1') | Should -BeFalse
+        (Find-AUInstalledModule -ModulesRoot $script:Root -Interface 20 -MinimumVersion ([version]'20.1.0') -Signer $script:Thumb -TrustedRoot $TestDrive).Version | Should -Be ([version]'20.2.0')
+    }
+
+    It 'writes nothing through a module folder that is a junction' {
+        $Elsewhere = New-TestFolder 'elsewhere'
+        New-TestJunction (Join-Path $script:Root $script:ModuleName) $Elsewhere
+        $r = Install-AUStagedModule -StagedFolder (New-TestStaged '20.2.0') -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeFalse
+        @(Get-ChildItem -LiteralPath $Elsewhere -Force).Count | Should -Be 0
+    }
+
+    It 'replaces a version folder that is a junction with a real folder, and leaves what the junction pointed at' {
+        $Elsewhere = Set-TestModuleFiles -Folder (Join-Path (New-TestFolder 'elsewhere') '20.2.0') -Version '20.2.0'
+        New-Item -ItemType Directory -Path (Join-Path $script:Root $script:ModuleName) | Out-Null
+        $Link = Join-Path (Join-Path $script:Root $script:ModuleName) '20.2.0'
+        New-TestJunction $Link $Elsewhere
+        $r = Install-AUStagedModule -StagedFolder (New-TestStaged '20.2.0') -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive
+        $r.Installed | Should -BeTrue
+        ((Get-Item -LiteralPath $Link -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) | Should -Be 0
+        @(Get-ChildItem -LiteralPath $Elsewhere -Force).Count | Should -Be 2
+    }
+
+    It 'refuses a modules root that isn''t under the trusted root' {
+        $Outside = Join-Path ([IO.Path]::GetTempPath()) ("au-outside-{0}" -f [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $Outside | Out-Null
+        try
+        {
+            (Install-AUStagedModule -StagedFolder (New-TestStaged '20.2.0') -ModulesRoot $Outside -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeFalse
+            @(Get-ChildItem -LiteralPath $Outside -Force).Count | Should -Be 0
+        }
+        finally { Remove-Item -LiteralPath $Outside -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'never throws, whatever it is given' {
+        { $script:r = Install-AUStagedModule -StagedFolder $null -ModulesRoot $null -Signer $null -TrustedRoot $TestDrive } | Should -Not -Throw
+        $script:r.Installed | Should -BeFalse
+        { $script:r = Install-AUStagedModule -StagedFolder (Join-Path $TestDrive 'nope\20.2.0') -ModulesRoot $script:Root -Signer $script:Thumb -TrustedRoot $TestDrive } | Should -Not -Throw
+        $script:r.Installed | Should -BeFalse
+    }
+
+    It 'removes older versions except the ones to keep, and nothing that isn''t a plain version folder' {
+        foreach ($Version in @('20.1.0', '20.2.0', '20.3.0', '20.0.5')) { [void](New-TestInstalled $script:Root $Version) }
+        $Base = Join-Path $script:Root $script:ModuleName
+        New-Item -ItemType Directory -Path (Join-Path $Base 'notes') | Out-Null
+        [void](New-TestInstalled $script:Root '20.0.7')
+        New-Item -ItemType Directory -Path (Join-Path (Join-Path $Base '20.0.7') 'sub') | Out-Null
+        $Elsewhere = Set-TestModuleFiles -Folder (Join-Path (New-TestFolder 'elsewhere') '20.0.9') -Version '20.0.9'
+        New-TestJunction (Join-Path $Base '20.0.9') $Elsewhere
+        Remove-AUOldModuleVersions -ModulesRoot $script:Root -Keep @([version]'20.3.0', [version]'20.2.0') -TrustedRoot $TestDrive
+        @(Get-ChildItem -LiteralPath $Base -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('20.0.7', '20.0.9', '20.2.0', '20.3.0', 'notes')
+        @(Get-ChildItem -LiteralPath $Elsewhere -Force).Count | Should -Be 2
+    }
+
+    It 'removes nothing when it is given nothing to keep, and never throws' {
+        [void](New-TestInstalled $script:Root '20.1.0')
+        { Remove-AUOldModuleVersions -ModulesRoot $script:Root -Keep @() -TrustedRoot $TestDrive } | Should -Not -Throw
+        { Remove-AUOldModuleVersions -ModulesRoot (Join-Path $TestDrive 'nope') -Keep @([version]'20.1.0') -TrustedRoot $TestDrive } | Should -Not -Throw
+        Test-Path -LiteralPath (Join-Path (Join-Path $script:Root $script:ModuleName) '20.1.0') | Should -BeTrue
+    }
+
+    It 'makes a new, empty staging folder under the trusted root' {
+        $Trusted = New-TestFolder 'pf'
+        $Staging = New-AUStagingFolder -TrustedRoot $Trusted
+        $Staging | Should -Match ([regex]::Escape((Join-Path $Trusted 'PowerStacks\AppUsageModuleStaging')) + '\\[0-9a-f]{32}$')
+        Test-AUModuleFolderTrusted -Path $Staging -Root $Trusted | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $Staging -Force).Count | Should -Be 0
+    }
+
+    It 'removes a staging folder an earlier run left, and keeps one a run still uses' {
+        $Trusted = New-TestFolder 'pf'
+        $Base = Join-Path $Trusted 'PowerStacks\AppUsageModuleStaging'
+        $Old = Join-Path $Base 'old'
+        New-Item -ItemType Directory -Path (Join-Path $Old 'PowerStacks.Intune.AppUsage\20.1.0') -Force | Out-Null
+        $Hidden = Join-Path $Old 'PowerStacks.Intune.AppUsage\20.1.0\PSGetModuleInfo.xml'
+        [IO.File]::WriteAllText($Hidden, '<Objs />')
+        (Get-Item -LiteralPath $Hidden).Attributes = 'Hidden, ReadOnly'
+        (Get-Item -LiteralPath $Old).CreationTimeUtc = [datetime]::UtcNow.AddHours(-2)
+        $Fresh = Join-Path $Base 'fresh'
+        New-Item -ItemType Directory -Path $Fresh | Out-Null
+        $Staging = New-AUStagingFolder -TrustedRoot $Trusted
+        Test-Path -LiteralPath $Old | Should -BeFalse
+        Test-Path -LiteralPath $Fresh | Should -BeTrue
+        Test-Path -LiteralPath $Staging | Should -BeTrue
+    }
+
+    It 'returns nothing when the staging place is a junction' {
+        $Trusted = New-TestFolder 'pf'
+        $Elsewhere = New-TestFolder 'elsewhere'
+        New-TestJunction (Join-Path $Trusted 'PowerStacks') $Elsewhere
+        New-AUStagingFolder -TrustedRoot $Trusted | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $Elsewhere -Force).Count | Should -Be 0
+    }
+
+    It 'removes a staging folder and all it holds, and nothing outside the staging place' {
+        $Trusted = New-TestFolder 'pf'
+        $Staging = New-AUStagingFolder -TrustedRoot $Trusted
+        [void](Set-TestModuleFiles -Folder (Join-Path $Staging 'PowerStacks.Intune.AppUsage\20.1.0') -Version '20.1.0')
+        $Elsewhere = New-TestFolder 'elsewhere'
+        [IO.File]::WriteAllText((Join-Path $Elsewhere 'keep.txt'), 'keep')
+        New-TestJunction (Join-Path $Staging 'link') $Elsewhere
+        Remove-AUStagingFolder -Path $Staging -TrustedRoot $Trusted
+        Test-Path -LiteralPath $Staging | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $Elsewhere 'keep.txt') | Should -BeTrue
+        # A path that isn't in the staging place is left alone.
+        Remove-AUStagingFolder -Path $Elsewhere -TrustedRoot $Trusted
+        Test-Path -LiteralPath (Join-Path $Elsewhere 'keep.txt') | Should -BeTrue
+    }
+}
