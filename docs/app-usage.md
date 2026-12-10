@@ -1,6 +1,25 @@
 # App Usage
 
-App Usage (software metering) records which installed apps people actually use, from the Windows System Resource Usage Monitor (SRUM). It's off by default. To turn it on, set `$CollectAppMetering = $true` in `Intune_Windows_Inventory.ps1`.
+App Usage (software metering) records which installed apps people actually use, from the Windows System Resource Usage Monitor (SRUM). If you used software metering in Configuration Manager (SCCM), this is the same idea for Intune-managed devices. It's off by default. To turn it on, set `$CollectAppMetering = $true` in the inventory script.
+
+## Choose Your Script
+
+A release has two inventory scripts. They collect the same inventory, have the same inventory settings, and report the same App Usage data.
+
+**If you don't plan to collect App Usage, use the modular script, `Intune_Windows_Inventory_Modular.ps1`.** It leaves the App Usage collection code out, so it's about a third of the size of the built-in script, and you upload it in the Intune admin center like any other remediation script. Leave `$CollectAppMetering = $false`. The script then needs nothing else on the device, downloads nothing, and collects the same inventory as before.
+
+| Script | Size | App Usage code | How you upload it |
+|---|---|---|---|
+| `Intune_Windows_Inventory_Modular.ps1` (the modular script) | About 150 KB | Not in the script. When App Usage is on, the script loads the signed `PowerStacks.Intune.AppUsage` module from the device. See [The App Usage Module](#the-app-usage-module). | In the Intune admin center. |
+| `Intune_Windows_Inventory.ps1` (the built-in script) | About 450 KB | All of it is in the script. There's nothing else to install on devices. | Through Microsoft Graph, with `Set-IntuneRemediationDetectionScript.ps1`, because it's over the 200,000-byte limit of the admin center's file picker. The repository's README has the steps. |
+
+Which one to use:
+
+- **No App Usage:** the modular script, with `$CollectAppMetering = $false`.
+- **App Usage, and nothing else to install on devices:** the built-in script.
+- **App Usage, with the small script:** the modular script, and the module installed on your devices.
+
+Both scripts keep the same usage history on the device (see [Usage History on the Device](#usage-history-on-the-device)), so you can move from one to the other later without losing it.
 
 ## Turn On App Usage
 
@@ -14,9 +33,10 @@ Before you turn it on:
 1. Install the BI for Intune release that reads split runs. With App Usage on, a large device can send its App Inventory data as several rows (see [How the Data Is Sent](#how-the-data-is-sent)), and earlier releases don't read those rows.
 1. Add the App Usage columns to the `PowerStacksAppInventory_CL` table and its data collection rule. Run `Update-PowerStacksAppInventorySchema.ps1` from the `postdeploy` folder of [EnhancedInventoryDeploy](https://github.com/powerstacks-corp/EnhancedInventoryDeploy). Until it reaches the main branch, the updater is on the repository's release branch, `release/app-usage-v1`. [Add the App Usage columns to an existing deployment](https://github.com/powerstacks-corp/EnhancedInventoryDeploy/blob/release/app-usage-v1/README.md#add-the-app-usage-columns-to-an-existing-deployment) has the steps, including the backup it saves and how to roll back. A deployment made from a version of EnhancedInventoryDeploy that includes App Usage already has the columns.
 1. Wait the full 30 minutes after the data collection rule changes. A change reaches the service's ingestion points unevenly. Until it reaches them all, uploads still succeed, but a row can lose its new columns without any error, and a test row that keeps them doesn't prove that every upload will. Reports ignore a row that lost its run columns, and the rest of its run.
-1. Get the release build of the script. See [Deploy the Release Build](#deploy-the-release-build).
+1. Get the release build of the script you chose. See [Deploy the Release Build](#deploy-the-release-build).
+1. With the modular script only, install the `PowerStacks.Intune.AppUsage` module on the devices. See [The App Usage Module](#the-app-usage-module).
 
-Then set `$CollectAppMetering = $true` in the release build of `Intune_Windows_Inventory.ps1`, and deploy it as before. Start with a few devices, and then the rest.
+Then set `$CollectAppMetering = $true` in the release build of the script, and deploy it as before. Start with a few devices, and then the rest.
 
 These settings, at the top of the script, control App Usage:
 
@@ -26,12 +46,72 @@ These settings, at the top of the script, control App Usage:
 | `$CollectUWPInventory` | `$false` | The existing Store app inventory setting. Store and MSIX apps are discovered, and their usage collected, only when it's `$true`, so their inventory and usage are on or off together. |
 | `$MinFocusSecondsForUse` | `1` | How many seconds of focus or input count as use. |
 | `$AppUsageCustomerMappingsPath` | `C:\ProgramData\PowerStacks\AppUsage\customer-mappings.json` | Where the script looks for your mapping rules. |
+| `$AppUsageModuleSigner` | The PowerStacks signer ID | The modular script only: who must have signed the module. Leave it as it is unless you sign the module yourself. See [The App Usage Module](#the-app-usage-module). |
+
+The script checks these settings before it uses them. A switch must be a real `$true` or `$false`: PowerShell counts any text as on, so `"False"` in quotation marks would turn a switch on. A setting with a wrong value gets its safe default (off, 1, or blank), the log gets one error line that names the setting and says how to fix it, and the status gets `ConfigInvalid:<setting>`. The value itself is never logged. A wrong `$CollectAppMetering` counts as off, and shows in the log only.
 
 To turn App Usage off, set `$CollectAppMetering = $false`. The next run sends the same data as version 19, minus the empty entries version 19 made from its own log lines: one App Inventory entry with a blank name and the `Win32` type, and several driver inventory entries with every field blank. The usage history stays on the device. If you also roll back the data collection rule, change the script first and the rule only after devices stop sending App Usage rows. The updater's `-RollbackFrom` parameter puts back the rule it saved; see [Roll back](https://github.com/powerstacks-corp/EnhancedInventoryDeploy/blob/release/app-usage-v1/README.md#roll-back).
 
 ### Deploy the Release Build
 
-Deploy the `Intune_Windows_Inventory.ps1` from a release of this repository, not the file in the repository itself. The repository file is the source. It's over the 512 KB size limit Intune puts on a remediation script, and it doesn't have the PowerStacks mapping rules built in, so App Usage would skip and report `MappingsUnavailable:Missing`. PowerStacks makes the release build from it with `Build-InventoryRelease.ps1`, which builds the rules in and removes the comments inside functions. Keep `Test-AppUsageMappings.ps1` and `customer-mappings.example.json` from the same release with it. See [What a Release Contains](#what-a-release-contains).
+Deploy a script from a release of this repository, `Intune_Windows_Inventory.ps1` or `Intune_Windows_Inventory_Modular.ps1`, not the file in the repository itself. The repository file is the source. It's over the 512 KB size limit Intune puts on a remediation script, and it doesn't have the PowerStacks mapping rules built in, so App Usage would skip and report `MappingsUnavailable:Missing`. PowerStacks makes the release build from it with `Build-InventoryRelease.ps1`, which builds the rules in and removes the comments inside functions. Keep `Test-AppUsageMappings.ps1` and `customer-mappings.example.json` from the same release with it. See [What a Release Contains](#what-a-release-contains).
+
+## The App Usage Module
+
+The modular script doesn't hold the App Usage code. When `$CollectAppMetering = $true`, it loads the code from a PowerShell module on the device, `PowerStacks.Intune.AppUsage`. The built-in script doesn't use the module, and neither script uses it while App Usage is off.
+
+| | |
+|---|---|
+| Name | `PowerStacks.Intune.AppUsage` |
+| Where it's published | The [PowerShell Gallery](https://www.powershellgallery.com/packages/PowerStacks.Intune.AppUsage) |
+| Signed by | PowerStacks Corporation, with Azure Artifact Signing. Every signature has a time stamp. |
+| Where the script loads it from | `C:\Program Files\WindowsPowerShell\Modules\PowerStacks.Intune.AppUsage\<version>`, and nowhere else |
+
+### Install the Module on Devices
+
+The modular script doesn't download or install the module. Install it for all users, in 64-bit Windows PowerShell 5.1, as an administrator or as SYSTEM:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope AllUsers -Force | Out-Null
+Install-Module -Name PowerStacks.Intune.AppUsage -Repository PSGallery -Scope AllUsers -Force
+```
+
+With Intune, deploy those lines as a platform script (**Devices** > **Scripts and remediations** > **Platform scripts**) that runs as SYSTEM in 64-bit PowerShell, or as the install command of a Win32 app. Windows PowerShell 5.1 puts an all-users module in `C:\Program Files\WindowsPowerShell\Modules`, which is where the script looks. Don't install it with PowerShell 7 or for the current user only: those go to other folders, and the script doesn't look there.
+
+To update the module, install the newer version the same way. The script uses the newest version on the device that it accepts, and older versions can stay.
+
+### What the Script Checks Before It Loads the Module
+
+On every run with App Usage on, before any module code runs, the modular script checks that:
+
+- The module is in `C:\Program Files\WindowsPowerShell\Modules`, which only administrators and SYSTEM can write, and that neither its folder nor the version folder is a link to somewhere else.
+- The version is one this script accepts: its first number is the one the script was built for (`20`), and it's at or above the version the script was built with.
+- The version folder holds only the module's two files, `PowerStacks.Intune.AppUsage.psd1` and `PowerStacks.Intune.AppUsage.psm1` (and `PSGetModuleInfo.xml`, the note the PowerShell Gallery tools leave).
+- Both files have a valid signature with a time stamp, made by the signer in `$AppUsageModuleSigner`.
+
+A version that fails a check isn't used, the log says why, and the script tries the next lower version. With no version it can use, App Usage doesn't run. The App Inventory is read and sent the way it is when App Usage is off, with the App Usage device columns added so that the status says why: `ModuleUnavailable:NotInstalled`, `ModuleUnavailable:VersionUnsupported`, `ModuleUnavailable:SignatureInvalid`, or `ModuleUnavailable:LoadFailed`. See [Collection Status](#collection-status).
+
+### The Signer Setting
+
+`$AppUsageModuleSigner`, at the top of the modular script, says who must have signed the module. In a release it's the ID of the PowerStacks signing certificate profile:
+
+```
+1.3.6.1.4.1.311.97.759273147.622674762.985930130.612854526
+```
+
+Leave it as it is. Azure Artifact Signing gives PowerStacks a new certificate every day, so a certificate thumbprint can't identify PowerStacks; this ID is in every one of those certificates, and in no one else's. To see it on a file, look at the Enhanced Key Usage list of the file's signing certificate:
+
+```powershell
+$Signature = Get-AuthenticodeSignature 'C:\Program Files\WindowsPowerShell\Modules\PowerStacks.Intune.AppUsage\20.1.0\PowerStacks.Intune.AppUsage.psm1'
+$Signature.Status
+$Signature.SignerCertificate.Subject
+$Signature.SignerCertificate.EnhancedKeyUsageList
+```
+
+The status is `Valid`, the subject starts with `CN=PowerStacks Corporation`, and the list includes the ID above.
+
+Change the setting only if you sign the module with your own certificate. Then set it to that certificate's thumbprint (40 characters, 0 to 9 and A to F). A value that's neither a thumbprint nor the ID of one signing certificate profile is refused: the script reports `ConfigInvalid:AppUsageModuleSigner` and trusts no module.
 
 ## Privacy
 
@@ -211,7 +291,7 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 |---|---|
 | `AppUsageEnabled_b` | `true`: App Usage was on for this run. |
 | `WatchingSince_t` | The earliest usage App Usage has for the device, in UTC. Blank until the device has some. |
-| `AppUsageScriptVersion_s` | The leading number of the script version, for example `20`. |
+| `AppUsageScriptVersion_s` | The version of the App Usage code that ran, for example `20.1.0`. With the modular script, that's the version of the module. Earlier builds of version 20 reported `20`. |
 | `MappingsVersion_s` | The version of the PowerStacks mapping rules built into the script. Blank when App Usage skipped before it loaded them. |
 | `CustomerMappingsHash_s` | The SHA-256 of the customer mapping file the run used. Blank when there's no file or it's invalid. |
 | `UnmatchedExeCount_d` | How many executables are unmapped. Executables that ignore rules match aren't counted. |
@@ -229,6 +309,11 @@ Row 1 of every run with App Usage on carries these columns, next to the App Inve
 | `LanguageMode:<mode>; skipped` | PowerShell isn't in Full Language mode, so App Usage skipped. You won't see this token for Constrained Language Mode: in that mode the inventory script writes no log and uploads nothing. See [Application Control](#application-control). |
 | `AppUsageFailed:OsBuild` | The Windows build number couldn't be read. App Usage skipped. |
 | `AppUsageFailed:Serial` | The serial number couldn't be read, so the usage history can't be named. App Usage skipped. A device with no serial number uses its computer name instead and isn't affected. |
+| `ConfigInvalid:<setting>` | That setting at the top of the script has a wrong value, so the script used its safe default. There's one token for each wrong setting, and the log says what's wrong and how to fix it. `ConfigInvalid:AppUsageModuleSigner` also means the modular script trusts no module. |
+| `ModuleUnavailable:NotInstalled` | The modular script only. The `PowerStacks.Intune.AppUsage` module isn't in `C:\Program Files\WindowsPowerShell\Modules`. App Usage didn't run, and the App Inventory was read and sent the way it is when App Usage is off. See [Install the Module on Devices](#install-the-module-on-devices). |
+| `ModuleUnavailable:VersionUnsupported` | The modular script only. The module is there, but only in versions this script doesn't accept. Install a version at or above the one the script was built with. |
+| `ModuleUnavailable:SignatureInvalid` | The modular script only. The module is there, but no version passed the checks: a file isn't signed by the signer in `$AppUsageModuleSigner`, a signature isn't valid or has no time stamp, or the version folder holds something besides the module's files. The log names the reason for each version. |
+| `ModuleUnavailable:LoadFailed` | The modular script only. A module version passed the checks and didn't load. The log has the error. |
 | `MappingsUnavailable:Missing` | The PowerStacks mapping rules aren't in the script, which happens when the script that ran is the repository's source file instead of the release build. App Usage skipped. See [Deploy the Release Build](#deploy-the-release-build). |
 | `MappingsUnavailable:Invalid` | The PowerStacks mapping rules in the script didn't load. App Usage skipped. |
 | `AppUsageBusy` | App Usage couldn't get its lock, `Global\PowerStacksAppUsage`, within 60 seconds (or couldn't open it), so App Usage skipped this run. Usually that's another inventory run, but any process on the device can hold the lock. If a device reports this on every run, look for a process that holds it. |
@@ -621,15 +706,19 @@ There's nothing to do for your rules. A new release replaces only the PowerStack
 
 ### What a Release Contains
 
-Each release publishes three files. You deploy the script; keep the other two with it.
+Each release publishes five files. You deploy one of the two scripts; keep the other files with it.
 
 | File | What it is |
 |---|---|
-| `Intune_Windows_Inventory.ps1` | The script you deploy, with the PowerStacks rules built in. |
+| `Intune_Windows_Inventory.ps1` | The built-in script, with all of the App Usage code and the PowerStacks rules built in. |
+| `Intune_Windows_Inventory_Modular.ps1` | The modular script: the same inventory without the App Usage collection code. Use this one if you don't plan to collect App Usage. See [Choose Your Script](#choose-your-script). |
+| `Set-IntuneRemediationDetectionScript.ps1` | The helper that uploads the built-in script through Microsoft Graph. The modular script doesn't need it. |
 | `Test-AppUsageMappings.ps1` | The validator for your rules file. Keep it in the same folder as the script. |
 | `customer-mappings.example.json` | An example rules file. Copy it, name the copy `customer-mappings.json`, and replace the examples with your rules. |
 
 A release never contains a file named `customer-mappings.json`, so it can't replace yours.
+
+The `PowerStacks.Intune.AppUsage` module isn't a release file. It's published to the PowerShell Gallery, and it holds the PowerStacks rules of its own version. See [The App Usage Module](#the-app-usage-module).
 
 The `Intune_Windows_Inventory.ps1` in the repository itself is the source, not the file you deploy: it's over Intune's 512 KB limit and has no PowerStacks rules built in. PowerStacks builds the release file from it with `Build-InventoryRelease.ps1`.
 
