@@ -410,6 +410,20 @@ Describe 'Build-InventoryRelease.ps1' {
         Test-Path (Split-Path $Out) | Should -BeFalse
     }
 
+    It 'stops when the Gallery worker holds a double quotation mark, which would cut the child''s command short (D56)' {
+        $Path = New-TestSource 'bad-worker'
+        $Text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+        $Anchor = "[Console]::Out.WriteLine('AUSAVED=1')"
+        $Text.Contains($Anchor) | Should -BeTrue
+        $Text = $Text.Replace($Anchor, '[Console]::Out.WriteLine("AUSAVED=1")')
+        [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+        $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
+        $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
+        $r.ExitCode | Should -Be 2
+        $r.Output | Should -Match 'double quotation mark'
+        Test-Path (Split-Path $Out) | Should -BeFalse
+    }
+
     It 'an over-limit build leaves nothing that looks like a release' {
         # App Usage code outside core is in the built-in script and not in the modular script, so
         # 100 KB of it pushes only the built-in script over its limit.

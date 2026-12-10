@@ -455,6 +455,11 @@ $RegionNow = [regex]::Match($Output, $RegionPattern).Groups[1]
 $Modular = $Output.Substring(0, $RegionNow.Index) + $CoreText + $Output.Substring($RegionNow.Index + $RegionNow.Length)
 $Modular = [regex]::Replace($Modular, "(?m)^(?:$([regex]::Escape($SettingsBegin))|$([regex]::Escape($SettingsEnd)))\r?\n", '')
 if ([regex]::Matches($Modular, [regex]::Escape($SignerLine)).Count -ne 1) { Stop-Build 2 "The settings block must have exactly one line that starts with $SignerLine." }
+# The loader passes the Gallery worker to a child PowerShell as one command-line argument in
+# double quotation marks, so the worker itself can't hold one.
+$WorkerMatches = [regex]::Matches($Modular, "(?ms)^\`$script:AUGalleryWorker = @'\r?\n(.*?)^'@\r?$")
+if ($WorkerMatches.Count -ne 1) { Stop-Build 2 "$SourcePath needs exactly one `$script:AUGalleryWorker here-string in the loader." }
+if ($WorkerMatches[0].Groups[1].Value.Contains('"')) { Stop-Build 2 'The Gallery worker ($script:AUGalleryWorker) holds a double quotation mark. It is passed to a child PowerShell as one argument, so use single quotation marks only.' }
 if ($StampSigner) { $Modular = $Modular.Replace($SignerLine, "`$AppUsageModuleSigner = '$StampSigner'") }
 $Output = [regex]::Replace($Output, $SettingsPattern, '')
 $LoaderNow = [regex]::Match($Output, $LoaderPattern).Groups[1]

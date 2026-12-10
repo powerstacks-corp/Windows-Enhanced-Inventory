@@ -13241,6 +13241,216 @@ function Remove-AUOldModuleVersions
     }
 }#endfunction
 
+# All PowerShell Gallery work of one run shares this time limit. The Gallery commands have no time
+# limit of their own, so they run in a child PowerShell that this script ends at the limit. (A second
+# runspace in this process can't be used: one blocked in a network call can't be stopped, and it keeps
+# the process alive after the script ends.)
+$script:AUGalleryLimitSeconds = 180
+# The Gallery commands need the NuGet provider at this version or later. When it's missing the child
+# installs it, from Microsoft, not from the Gallery.
+$script:AUNuGetMinimum = '2.8.5.201'
+# What the child runs. It's passed as one command-line argument, so it holds no double quotation
+# mark and no comment; what it needs comes in environment variables. It turns TLS 1.2 on, makes sure
+# the NuGet provider and the Gallery registration are there, finds the version, and saves it to the
+# staging folder unless the device already has it. It uses only parameters that PowerShellGet 1.0.0.1
+# and 2.2.5 share. It prints AUVERSION=<version> and AUSAVED=1 or 0, or AUERROR=<why>.
+$script:AUGalleryWorker = @'
+$ErrorActionPreference = 'Stop'
+try
+{
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $Provider = @(Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]$env:AU_NUGET_MINIMUM })
+    if ($Provider.Count -eq 0) { Install-PackageProvider -Name NuGet -MinimumVersion $env:AU_NUGET_MINIMUM -Scope AllUsers -Force | Out-Null }
+    if (-not (Get-PSRepository -Name $env:AU_REPOSITORY -ErrorAction SilentlyContinue))
+    {
+        if ($env:AU_REPOSITORY -ne 'PSGallery') { throw 'The repository is not registered.' }
+        Register-PSRepository -Default
+    }
+    $Find = @{ Name = $env:AU_MODULE; Repository = $env:AU_REPOSITORY }
+    if ($env:AU_EXACT) { $Find.RequiredVersion = $env:AU_EXACT }
+    else { $Find.MinimumVersion = $env:AU_MINIMUM; $Find.MaximumVersion = $env:AU_MAXIMUM }
+    $Found = @(Find-Module @Find)[0]
+    if (-not $Found) { throw 'No version was found.' }
+    $Version = [version][string]$Found.Version
+    [Console]::Out.WriteLine('AUVERSION=' + $Version)
+    if ($env:AU_NEWER_THAN -and $Version -le [version]$env:AU_NEWER_THAN)
+    {
+        [Console]::Out.WriteLine('AUSAVED=0')
+        exit 0
+    }
+    Save-Module -Name $env:AU_MODULE -Repository $env:AU_REPOSITORY -RequiredVersion ([string]$Found.Version) -Path $env:AU_STAGING -Force
+    [Console]::Out.WriteLine('AUSAVED=1')
+    exit 0
+}
+catch
+{
+    [Console]::Out.WriteLine('AUERROR=' + (([string]$_.Exception.Message) -split '[\r\n]')[0])
+    exit 1
+}
+'@
+
+function Invoke-AUChildPowerShell
+{
+    <#
+.SYNOPSIS
+    Runs a command in a child Windows PowerShell and ends the child when it runs past a time limit.
+    Never throws.
+.DESCRIPTION
+    Returns ExitCode (-1 when the child didn't start or was ended), TimedOut, and Output (the lines
+    the child wrote to its output). The command is passed as one -Command argument in plain text, so
+    it can't hold a double quotation mark or end with a backslash.
+.PARAMETER Command
+    The text the child runs.
+.PARAMETER Environment
+    Environment variables to give the child, name to value.
+.PARAMETER Seconds
+    The time limit.
+#>
+    param (
+        [string]$Command,
+        [Collections.IDictionary]$Environment,
+        [int]$Seconds
+    )
+
+    $Result = [pscustomobject]@{ ExitCode = -1; TimedOut = $false; Output = @() }
+    $Process = $null
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($Command) -or $Command.Contains('"') -or $Command.TrimEnd().EndsWith('\')) { return $Result }
+        if ($Seconds -lt 1) { $Seconds = 1 }
+        $Info = New-Object Diagnostics.ProcessStartInfo
+        $Info.FileName = Join-Path $PSHOME 'powershell.exe'
+        $Info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + $Command + '"'
+        $Info.UseShellExecute = $false
+        $Info.CreateNoWindow = $true
+        $Info.RedirectStandardInput = $true
+        $Info.RedirectStandardOutput = $true
+        $Info.RedirectStandardError = $true
+        if ($Environment)
+        {
+            foreach ($Name in @($Environment.Keys)) { $Info.EnvironmentVariables[[string]$Name] = [string]$Environment[$Name] }
+        }
+        $Process = [Diagnostics.Process]::Start($Info)
+        $Process.StandardInput.Close()
+        # Both streams are read while the child runs, so a child that writes a lot never blocks.
+        $OutTask = $Process.StandardOutput.ReadToEndAsync()
+        $ErrTask = $Process.StandardError.ReadToEndAsync()
+        if (-not $Process.WaitForExit($Seconds * 1000))
+        {
+            $Result.TimedOut = $true
+            try { $Process.Kill() } catch { }
+            try { [void]$Process.WaitForExit(5000) } catch { }
+            return $Result
+        }
+        $Process.WaitForExit()
+        [void]$OutTask.Wait(5000)
+        [void]$ErrTask.Wait(5000)
+        $Result.ExitCode = $Process.ExitCode
+        if ($OutTask.IsCompleted -and -not $OutTask.IsFaulted) { $Result.Output = @(([string]$OutTask.Result) -split '\r?\n' | Where-Object { $_ -ne '' }) }
+        return $Result
+    }
+    catch
+    {
+        $Result.ExitCode = -1
+        return $Result
+    }
+    finally
+    {
+        if ($Process) { try { $Process.Dispose() } catch { } }
+    }
+}#endfunction
+
+function Get-AUGalleryModule
+{
+    <#
+.SYNOPSIS
+    Asks the PowerShell Gallery for a module version and saves it to the staging folder, in a child
+    PowerShell with a time limit. Never throws.
+.DESCRIPTION
+    Without -ExactVersion it takes the newest version whose first number is the interface number and
+    that is at or above the minimum. With -NewerThan it downloads only a version above that one.
+    Returns Ok ($true when the Gallery answered with a version this script accepts), Version,
+    StagedFolder (the downloaded version's folder; $null when nothing newer was there), and Reason
+    (why not, for the log). The download isn't trusted yet: Install-AUStagedModule checks it.
+.PARAMETER StagingRoot
+    The folder New-AUStagingFolder made.
+.PARAMETER Interface
+    $script:AUInterface.
+.PARAMETER MinimumVersion
+    $script:AUVersion: the module version this script was built with.
+.PARAMETER ExactVersion
+    The one version to get.
+.PARAMETER NewerThan
+    The version the device has.
+.PARAMETER Repository
+    The registered repository's name. Tests give a local folder repository.
+.PARAMETER Seconds
+    The time limit for all of it.
+#>
+    param (
+        [string]$StagingRoot,
+        [int]$Interface,
+        [version]$MinimumVersion,
+        [version]$ExactVersion,
+        [version]$NewerThan,
+        [string]$Repository = 'PSGallery',
+        [int]$Seconds = $script:AUGalleryLimitSeconds
+    )
+
+    $Result = [pscustomobject]@{ Ok = $false; Version = $null; StagedFolder = $null; Reason = "the PowerShell Gallery request failed" }
+    try
+    {
+        if ([string]::IsNullOrWhiteSpace($StagingRoot) -or -not [IO.Directory]::Exists($StagingRoot)) { $Result.Reason = "there's no folder to download into"; return $Result }
+        $Environment = @{
+            AU_REPOSITORY    = $Repository
+            AU_MODULE        = $script:AUModuleName
+            AU_MINIMUM       = [string]$MinimumVersion
+            AU_MAXIMUM       = "$Interface.999999.999999"
+            AU_EXACT         = $(if ($ExactVersion) { [string]$ExactVersion } else { '' })
+            AU_NEWER_THAN    = $(if ($NewerThan) { [string]$NewerThan } else { '' })
+            AU_STAGING       = $StagingRoot
+            AU_NUGET_MINIMUM = $script:AUNuGetMinimum
+        }
+        $Child = Invoke-AUChildPowerShell -Command $script:AUGalleryWorker -Environment $Environment -Seconds $Seconds
+        if ($Child.TimedOut) { $Result.Reason = "the PowerShell Gallery work didn't finish within $Seconds seconds, so it was stopped"; return $Result }
+        $Answer = @{}
+        foreach ($Line in @($Child.Output))
+        {
+            if ([string]$Line -match '^(AUVERSION|AUSAVED|AUERROR)=(.*)$') { $Answer[$Matches[1]] = $Matches[2] }
+        }
+        if ($Child.ExitCode -ne 0 -or $Answer.ContainsKey('AUERROR') -or -not $Answer.ContainsKey('AUVERSION'))
+        {
+            $Why = ''
+            if ($Answer.ContainsKey('AUERROR')) { $Why = [string]$Answer['AUERROR'] }
+            if ($Why.Length -gt 200) { $Why = $Why.Substring(0, 200) }
+            if ($Why) { $Result.Reason = "the PowerShell Gallery request failed: $(Get-AUSafeLogText $Why)" }
+            return $Result
+        }
+        $Parsed = $null
+        if (-not [version]::TryParse([string]$Answer['AUVERSION'], [ref]$Parsed)) { $Result.Reason = "the PowerShell Gallery answered with something that isn't a version"; return $Result }
+        $Result.Version = $Parsed
+        $Accepted = ($Parsed.Major -eq $Interface -and $Parsed -ge $MinimumVersion)
+        if ($ExactVersion) { $Accepted = ($Accepted -and $Parsed -eq $ExactVersion) }
+        if (-not $Accepted) { $Result.Reason = "the PowerShell Gallery answered with version $Parsed, which this script doesn't accept"; return $Result }
+        if ([string]$Answer['AUSAVED'] -eq '1')
+        {
+            $Folder = Join-Path (Join-Path $StagingRoot $script:AUModuleName) $Parsed.ToString()
+            if (-not [IO.Directory]::Exists($Folder)) { $Result.Reason = "version $Parsed wasn't downloaded"; return $Result }
+            $Result.StagedFolder = $Folder
+        }
+        $Result.Ok = $true
+        $Result.Reason = ''
+        return $Result
+    }
+    catch
+    {
+        $Result.Ok = $false
+        $Result.StagedFolder = $null
+        $Result.Reason = "the PowerShell Gallery request failed: $(Get-AUSafeLogText $_.Exception.Message)"
+        return $Result
+    }
+}#endfunction
+
 function Import-AUModule
 {
     <#

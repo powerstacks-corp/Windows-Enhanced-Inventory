@@ -43,6 +43,40 @@ BeforeAll {
         [IO.File]::WriteAllText((Join-Path $Folder "$($script:ModuleName).psm1"), $Body)
         return $Folder
     }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    # A module package as the PowerShell Gallery serves it: a zip that holds the manifest, the code
+    # file, and a .nuspec. Entries: entry name to text, added to or replacing those three; a $null
+    # value leaves that entry out. Returns the file's path.
+    function New-TestPackage([string]$Folder, [string]$Version, [string]$ManifestVersion, [hashtable]$Entries = @{}, [string]$FileName)
+    {
+        if (-not $ManifestVersion) { $ManifestVersion = $Version }
+        if (-not $FileName) { $FileName = "$($script:ModuleName).$Version.nupkg" }
+        $Files = [ordered]@{
+            "$($script:ModuleName).nuspec" = "<?xml version=`"1.0`" encoding=`"utf-8`"?><package xmlns=`"http://schemas.microsoft.com/packaging/2011/08/nuspec.xsd`"><metadata><id>$($script:ModuleName)</id><version>$Version</version><authors>Test</authors><owners>Test</owners><requireLicenseAcceptance>false</requireLicenseAcceptance><description>Test module</description><tags>PSModule</tags></metadata></package>"
+            "$($script:ModuleName).psd1"   = "@{ RootModule = 'PowerStacks.Intune.AppUsage.psm1'; ModuleVersion = '$ManifestVersion'; GUID = 'd82a37b6-2b95-44a5-a31b-7e606f971b79'; Author = 'Test'; Description = 'Test module'; FunctionsToExport = @('Initialize-AUModule') }"
+            "$($script:ModuleName).psm1"   = "function Initialize-AUModule { param ([scriptblock]`$Log) [pscustomobject]@{ Version = '$Version'; Interface = 20 } }`r`nExport-ModuleMember -Function Initialize-AUModule"
+            '[Content_Types].xml'          = '<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types" />'
+            'package/services/metadata/core-properties/x.psmdcp' = '<coreProperties />'
+        }
+        foreach ($Key in $Entries.Keys) { $Files[$Key] = $Entries[$Key] }
+        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        $Path = Join-Path $Folder $FileName
+        $Zip = [IO.Compression.ZipFile]::Open($Path, 'Create')
+        try
+        {
+            foreach ($Name in $Files.Keys)
+            {
+                if ($null -eq $Files[$Name]) { continue }
+                $Writer = New-Object IO.StreamWriter($Zip.CreateEntry($Name).Open())
+                try { $Writer.Write([string]$Files[$Name]) } finally { $Writer.Dispose() }
+            }
+        }
+        finally { $Zip.Dispose() }
+        return $Path
+    }
 }
 
 Describe 'When the script may try: Get-AUModuleState, Set-AUModuleState, Test-AUModuleActionDue' {
@@ -341,5 +375,173 @@ Describe 'Stage, check, place: New-AUStagingFolder, Install-AUStagedModule, Remo
         # A path that isn't in the staging place is left alone.
         Remove-AUStagingFolder -Path $Elsewhere -TrustedRoot $Trusted
         Test-Path -LiteralPath (Join-Path $Elsewhere 'keep.txt') | Should -BeTrue
+    }
+}
+
+Describe 'A child PowerShell with a time limit: Invoke-AUChildPowerShell' {
+    BeforeEach {
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+    }
+
+    It 'runs the command with the given environment and returns its exit code and output' {
+        $r = Invoke-AUChildPowerShell -Command '[Console]::Out.WriteLine(''A='' + $env:AU_X); [Console]::Out.WriteLine(''second''); exit 3' -Environment @{ AU_X = 'value 1' } -Seconds 60
+        $r.TimedOut | Should -BeFalse
+        $r.ExitCode | Should -Be 3
+        @($r.Output) | Should -Be @('A=value 1', 'second')
+    }
+
+    It 'runs a command of several lines' {
+        $Command = "`$a = 2`r`n`$b = 3`r`nif (`$a -lt `$b)`r`n{`r`n    [Console]::Out.WriteLine('sum=' + (`$a + `$b))`r`n}`r`nexit 0"
+        $r = Invoke-AUChildPowerShell -Command $Command -Seconds 60
+        $r.ExitCode | Should -Be 0
+        @($r.Output) | Should -Be @('sum=5')
+    }
+
+    It 'kills a child that runs past the limit, and comes back (Review Focus 1)' {
+        $Marker = "au-test-$([guid]::NewGuid().ToString('N'))"
+        $Watch = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-AUChildPowerShell -Command "`$marker = '$Marker'; [Threading.Thread]::Sleep(60000); exit 0" -Seconds 2
+        $Watch.Stop()
+        $r.TimedOut | Should -BeTrue
+        $r.ExitCode | Should -Not -Be 0
+        $Watch.Elapsed.TotalSeconds | Should -BeLessThan 15
+        Start-Sleep -Milliseconds 500
+        @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like "*$Marker*" }).Count | Should -Be 0
+    }
+
+    It 'doesn''t block on a child that writes a lot to both streams' {
+        $r = Invoke-AUChildPowerShell -Command '$t = ''x'' * 200000; [Console]::Out.WriteLine($t); [Console]::Error.WriteLine($t); [Console]::Out.WriteLine(''end''); exit 0' -Seconds 60
+        $r.TimedOut | Should -BeFalse
+        $r.ExitCode | Should -Be 0
+        @($r.Output)[-1] | Should -BeExactly 'end'
+    }
+
+    It 'refuses a command with a double quotation mark, which would end the argument early' {
+        $r = Invoke-AUChildPowerShell -Command '[Console]::Out.WriteLine("x"); exit 0' -Seconds 60
+        $r.ExitCode | Should -Not -Be 0
+        @($r.Output).Count | Should -Be 0
+    }
+
+    It 'never throws' {
+        { $script:r = Invoke-AUChildPowerShell -Command $null -Seconds 5 } | Should -Not -Throw
+        $script:r.ExitCode | Should -Not -Be 0
+    }
+}
+
+Describe 'The PowerShell Gallery, through a local folder repository: Get-AUGalleryModule' {
+    BeforeAll {
+        # The Gallery commands need the NuGet provider. Without it the tests are skipped: installing
+        # it is a download from Microsoft, which no test may make.
+        $script:HasNuGet = $false
+        try { $script:HasNuGet = @(Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]'2.8.5.201' }).Count -gt 0 } catch { }
+        $script:Repository = $null
+        if ($script:HasNuGet)
+        {
+            $script:RepoFolder = New-TestFolder 'repo'
+            foreach ($Version in @('20.1.0', '20.2.0', '21.0.0')) { [void](New-TestPackage -Folder $script:RepoFolder -Version $Version) }
+            $script:Repository = 'AUTest' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+            Register-PSRepository -Name $script:Repository -SourceLocation $script:RepoFolder -InstallationPolicy Trusted
+        }
+        function Get-TestGallery([hashtable]$More = @{})
+        {
+            $Arguments = @{ StagingRoot = (New-TestFolder 'staging'); Interface = 20; MinimumVersion = [version]'20.1.0'; Repository = $script:Repository; Seconds = 120 }
+            foreach ($Key in $More.Keys) { $Arguments[$Key] = $More[$Key] }
+            $script:LastStaging = $Arguments.StagingRoot
+            return Get-AUGalleryModule @Arguments
+        }
+    }
+    AfterAll {
+        if ($script:Repository) { Unregister-PSRepository -Name $script:Repository -ErrorAction SilentlyContinue }
+    }
+    BeforeEach {
+        if (-not $script:HasNuGet) { Set-ItResult -Skipped -Because 'the NuGet provider (2.8.5.201 or later) is not on this machine' }
+        $script:Lines = New-Object 'System.Collections.Generic.List[string]'
+        Mock Write-CMTraceLog { $script:Lines.Add([string]$Message) }
+    }
+
+    It 'has the limits the design gives: 180 seconds, NuGet provider 2.8.5.201' {
+        $script:AUGalleryLimitSeconds | Should -Be 180
+        $script:AUNuGetMinimum | Should -BeExactly '2.8.5.201'
+    }
+
+    It 'finds the newest version with the same first number, and stages its files' {
+        $r = Get-TestGallery
+        $r.Ok | Should -BeTrue -Because ($script:Lines -join ' | ')
+        $r.Version | Should -Be ([version]'20.2.0')
+        $r.StagedFolder | Should -BeExactly (Join-Path (Join-Path $script:LastStaging $script:ModuleName) '20.2.0')
+        Test-Path -LiteralPath (Join-Path $r.StagedFolder "$($script:ModuleName).psd1") | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $r.StagedFolder "$($script:ModuleName).psm1") | Should -BeTrue
+    }
+
+    It 'stages a download the placing step accepts' {
+        $r = Get-TestGallery
+        Mock Get-AuthenticodeSignature { New-TestSignature }
+        $Root = New-TestFolder 'modules'
+        (Install-AUStagedModule -StagedFolder $r.StagedFolder -ModulesRoot $Root -Signer $script:Thumb -TrustedRoot $TestDrive).Installed | Should -BeTrue
+    }
+
+    It 'gets the exact version when one is asked for' {
+        $r = Get-TestGallery @{ ExactVersion = [version]'20.1.0' }
+        $r.Ok | Should -BeTrue -Because ($script:Lines -join ' | ')
+        $r.Version | Should -Be ([version]'20.1.0')
+        $r.StagedFolder | Should -BeExactly (Join-Path (Join-Path $script:LastStaging $script:ModuleName) '20.1.0')
+    }
+
+    It 'downloads nothing when the device already has the newest' {
+        $r = Get-TestGallery @{ NewerThan = [version]'20.2.0' }
+        $r.Ok | Should -BeTrue -Because ($script:Lines -join ' | ')
+        $r.Version | Should -Be ([version]'20.2.0')
+        $r.StagedFolder | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $script:LastStaging -Force).Count | Should -Be 0
+    }
+
+    It 'downloads the newer version when the device has an older one' {
+        $r = Get-TestGallery @{ NewerThan = [version]'20.1.0' }
+        $r.Ok | Should -BeTrue
+        $r.StagedFolder | Should -Not -BeNullOrEmpty
+    }
+
+    It 'fails, with a reason, when <Label>' -ForEach @(
+        @{ Label = 'the repository isn''t registered'; More = @{ Repository = 'AUNoSuchRepository' } }
+        @{ Label = 'no version is in the accepted range'; More = @{ MinimumVersion = [version]'20.5.0' } }
+        @{ Label = 'the exact version isn''t there'; More = @{ ExactVersion = [version]'20.1.7' } }
+    ) {
+        $r = Get-TestGallery $More
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Not -BeNullOrEmpty
+        $r.StagedFolder | Should -BeNullOrEmpty
+    }
+
+    It 'gives up at the time limit and says so' {
+        $Real = $script:AUGalleryWorker
+        try
+        {
+            $script:AUGalleryWorker = '[Threading.Thread]::Sleep(60000); exit 0'
+            $Watch = [Diagnostics.Stopwatch]::StartNew()
+            $r = Get-TestGallery @{ Seconds = 2 }
+            $Watch.Stop()
+        }
+        finally { $script:AUGalleryWorker = $Real }
+        $r.Ok | Should -BeFalse
+        $r.Reason | Should -Match '2 seconds'
+        $Watch.Elapsed.TotalSeconds | Should -BeLessThan 15
+    }
+
+    It 'refuses an answer that isn''t a version this script accepts' {
+        $Real = $script:AUGalleryWorker
+        try
+        {
+            $script:AUGalleryWorker = '[Console]::Out.WriteLine(''AUVERSION=21.0.0''); [Console]::Out.WriteLine(''AUSAVED=1''); exit 0'
+            $r = Get-TestGallery
+        }
+        finally { $script:AUGalleryWorker = $Real }
+        $r.Ok | Should -BeFalse
+    }
+
+    It 'keeps the worker free of double quotation marks, so it can be passed as one argument' {
+        $script:AUGalleryWorker | Should -Not -Match '"'
+        $script:AUGalleryWorker | Should -Match 'Tls12'
+        $script:AUGalleryWorker | Should -Match 'Register-PSRepository -Default'
     }
 }
