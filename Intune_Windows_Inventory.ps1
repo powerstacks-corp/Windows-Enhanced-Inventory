@@ -12662,6 +12662,120 @@ $script:AUModuleCodeFiles = @('PowerStacks.Intune.AppUsage.psd1', 'PowerStacks.I
 $script:AUModuleOtherFiles = @('PSGetModuleInfo.xml')
 # Manifest keys that would make PowerShell load something besides the module's own .psm1.
 $script:AUModuleForbiddenKeys = @('ScriptsToProcess', 'NestedModules', 'RequiredAssemblies', 'RequiredModules', 'TypesToProcess', 'FormatsToProcess')
+# Install and keep latest (the settings $AppUsageInstallModule and $AppUsageKeepModuleLatest). The
+# script records two times, in a key only administrators and SYSTEM can write: when it last looked
+# for a newer module, and when a download last failed. It looks for a newer module at most once in
+# AUUpdateCheckHours, and after any failed attempt it doesn't try again for AURetryHours.
+$script:AUModuleStateKey = 'HKLM:\SOFTWARE\PowerStacks\AppUsage'
+$script:AUUpdateCheckHours = 24
+$script:AURetryHours = 4
+
+function Get-AUModuleState
+{
+    <#
+.SYNOPSIS
+    Reads when the script last looked for a newer module and when a download last failed. Never throws.
+.DESCRIPTION
+    Returns CheckedUtc and FailedUtc, each a UTC time or $null. A value that's missing, isn't a time,
+    or is more than 5 minutes in the future (the clock was set back) counts as no record, so a
+    damaged value can never make a device wait forever.
+.PARAMETER KeyPath
+    The registry key. Tests give a key under TestRegistry.
+.PARAMETER Now
+    The current time. Tests give a fixed time.
+#>
+    param (
+        [string]$KeyPath = $script:AUModuleStateKey,
+        [datetime]$Now = [datetime]::UtcNow
+    )
+
+    $State = [pscustomobject]@{ CheckedUtc = $null; FailedUtc = $null }
+    try
+    {
+        if (-not (Test-Path -LiteralPath $KeyPath)) { return $State }
+        $Key = Get-ItemProperty -LiteralPath $KeyPath -ErrorAction Stop
+        $Latest = $Now.ToUniversalTime().AddMinutes(5)
+        foreach ($Pair in @(@('CheckedUtc', 'ModuleCheckedUtc'), @('FailedUtc', 'ModuleFailedUtc')))
+        {
+            $Property = $Key.PSObject.Properties[$Pair[1]]
+            if ($null -eq $Property -or $Property.Value -isnot [string]) { continue }
+            $Parsed = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact($Property.Value, 'o', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$Parsed)) { continue }
+            $Utc = $Parsed.ToUniversalTime()
+            if ($Utc -gt $Latest) { continue }
+            $State.($Pair[0]) = $Utc
+        }
+    }
+    catch { }
+    return $State
+}#endfunction
+
+function Set-AUModuleState
+{
+    <#
+.SYNOPSIS
+    Records when the script looked for a newer module, or when a download failed. Returns $true when
+    it was written. Never throws.
+.PARAMETER KeyPath
+    The registry key. Tests give a key under TestRegistry.
+.PARAMETER Checked
+    The time of a look that worked.
+.PARAMETER Failed
+    The time of an attempt that failed.
+.PARAMETER ClearFailed
+    Removes the failure time: the last attempt worked.
+#>
+    param (
+        [string]$KeyPath = $script:AUModuleStateKey,
+        [object]$Checked,
+        [object]$Failed,
+        [switch]$ClearFailed
+    )
+
+    try
+    {
+        if (-not (Test-Path -LiteralPath $KeyPath)) { New-Item -Path $KeyPath -Force -ErrorAction Stop | Out-Null }
+        if ($Checked -is [datetime]) { Set-ItemProperty -LiteralPath $KeyPath -Name 'ModuleCheckedUtc' -Value $Checked.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) -Type String -ErrorAction Stop }
+        if ($Failed -is [datetime]) { Set-ItemProperty -LiteralPath $KeyPath -Name 'ModuleFailedUtc' -Value $Failed.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) -Type String -ErrorAction Stop }
+        elseif ($ClearFailed) { Remove-ItemProperty -LiteralPath $KeyPath -Name 'ModuleFailedUtc' -ErrorAction SilentlyContinue }
+        return $true
+    }
+    catch
+    {
+        try { Write-AULog "the module download times couldn't be recorded, so the next run may try again sooner: $(Get-AUSafeLogText $_.Exception.Message)" -Type 2 } catch { }
+        return $false
+    }
+}#endfunction
+
+function Test-AUModuleActionDue
+{
+    <#
+.SYNOPSIS
+    Tests whether this run may download: not within AURetryHours of a failed attempt, and for an
+    update not within AUUpdateCheckHours of the last look. An install never waits on the last look.
+.PARAMETER State
+    What Get-AUModuleState returned.
+.PARAMETER Kind
+    Install (no module on the device can be used) or Update (look for a newer one).
+.PARAMETER Now
+    The current time. Tests give a fixed time.
+#>
+    param (
+        [object]$State,
+        [string]$Kind,
+        [datetime]$Now = [datetime]::UtcNow
+    )
+
+    try
+    {
+        if ($null -eq $State) { return $true }
+        $NowUtc = $Now.ToUniversalTime()
+        if ($State.FailedUtc -is [datetime] -and $NowUtc -lt $State.FailedUtc.AddHours($script:AURetryHours)) { return $false }
+        if ($Kind -eq 'Update' -and $State.CheckedUtc -is [datetime] -and $NowUtc -lt $State.CheckedUtc.AddHours($script:AUUpdateCheckHours)) { return $false }
+        return $true
+    }
+    catch { return $true }
+}#endfunction
 
 function Get-AUModulesRoot
 {
