@@ -119,7 +119,7 @@
 
 Bugfix in HP warranty
 
-20 - unreleased
+20 - December 14, 2026
 - Added App Usage (software metering), off by default ($CollectAppMetering).
 
 ########### LEGAL DISCLAIMER ###########
@@ -133,7 +133,7 @@ Bugfix in HP warranty
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # Current script version. ALWAYS UPDATE MANUALLY!
-$ScriptVersion = '19 - August 10, 2026'
+$ScriptVersion = '20 - December 14, 2026'
 
 
 # Current date/time
@@ -12190,7 +12190,7 @@ function Clear-AUResultData
 # (D56). The module's manifest carries the same version; the interface number changes only when
 # the functions the script calls change.
 # BEGIN APPUSAGE CORE
-$script:AUVersion = '20.1.0'
+$script:AUVersion = '20.1.1'
 $script:AUInterface = 20
 
 function New-AUDeviceColumns

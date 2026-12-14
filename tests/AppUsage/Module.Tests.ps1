@@ -8,7 +8,7 @@ BeforeAll {
     $Out = Join-Path $TestDrive 'release'
     $BuildOutput = @(& $PowerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $RepoRoot 'Build-InventoryRelease.ps1') -SourceScript $SourceScript -MappingsPath (Join-Path $RepoRoot 'powerstacks-mappings.json') -OutFile (Join-Path $Out 'Intune_Windows_Inventory.ps1') 2>&1 | ForEach-Object { "$_" })
     $BuildExit = $LASTEXITCODE
-    $ModuleDir = Join-Path $Out 'PowerStacks.Intune.AppUsage\20.1.0'
+    $ModuleDir = Join-Path $Out 'PowerStacks.Intune.AppUsage\20.1.1'
     $Manifest = Join-Path $ModuleDir 'PowerStacks.Intune.AppUsage.psd1'
     $Exports = @('Add-AUAppFields', 'ConvertTo-AUExeUsageJson', 'Format-AUInventoryResponse', 'Initialize-AUModule', 'Invoke-AppUsage', 'Send-AUInventoryRun', 'Test-AUPermanentStatus')
 
@@ -41,9 +41,9 @@ Describe 'The PowerStacks.Intune.AppUsage module (D56)' {
         $Lines | Should -Contain ('exports=' + ($Exports -join ','))
     }
 
-    It 'has the version of the App Usage code, 20.1.0, in the manifest and in Initialize-AUModule''s answer' {
+    It 'has the version of the App Usage code, 20.1.1, in the manifest and in Initialize-AUModule''s answer' {
         $Lines = Invoke-TestChild "Import-Module '$Manifest' -Force -ErrorAction Stop`r`n`$i = Initialize-AUModule -Log { }`r`n'answer=' + `$i.Version + '|' + `$i.Interface + '|' + (Get-Module PowerStacks.Intune.AppUsage).Version"
-        $Lines | Should -Contain 'answer=20.1.0|20|20.1.0'
+        $Lines | Should -Contain 'answer=20.1.1|20|20.1.1'
     }
 
     It 'logs through the host script''s own logger when the host is started <Case> (Review Focus 3)' -ForEach @(
@@ -100,7 +100,7 @@ Describe 'The core blocks of the App Usage code (D56)' {
         $Core.Length | Should -BeGreaterThan 1000
         $Tail = "`r`n`$r = New-AUFailedResult -RunId '' -LogAPIMode 'LogIngestionAPI' -ScriptVersion '20' -StatusTokens @('ModuleUnavailable:NotInstalled')`r`n'status=' + `$r.Status + '|' + `$r.DeviceColumns['AppUsageCollectionStatus_s'] + '|' + `$r.DeviceColumns['AppUsageScriptVersion_s'] + '|' + `$script:AUMaxRowBytes + '|' + `$script:AUInterface"
         $Lines = Invoke-TestChild ("function Write-CMTraceLog { }`r`n" + $Core + $Tail)
-        $Lines | Should -Be @('status=ModuleUnavailable:NotInstalled|ModuleUnavailable:NotInstalled|20.1.0|943718|20')
+        $Lines | Should -Be @('status=ModuleUnavailable:NotInstalled|ModuleUnavailable:NotInstalled|20.1.1|943718|20')
     }
 
     It 'New-AUFailedResult still answers AppUsageFailed when it is given no tokens' {

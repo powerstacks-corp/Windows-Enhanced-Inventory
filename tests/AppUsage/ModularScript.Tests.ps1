@@ -31,7 +31,7 @@ function Get-AuthenticodeSignature { param ($LiteralPath)
 
     # A stand-in module: it loads, logs through the host, records that Invoke-AppUsage was called,
     # and returns nothing, so the script falls back to its own upload as it does for any failed run.
-    function New-TestStandInModule([string]$Root, [string]$Version = '20.1.0')
+    function New-TestStandInModule([string]$Root, [string]$Version = '20.1.1')
     {
         $Folder = Join-Path (Join-Path $Root 'PowerStacks.Intune.AppUsage') $Version
         New-Item -ItemType Directory -Path $Folder -Force | Out-Null
@@ -96,7 +96,7 @@ Describe 'The modular script, run whole (D56)' {
         $Row = $Run.Rows[0]
         $Row.AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:NotInstalled'
         $Row.AppUsageEnabled_b | Should -BeTrue
-        $Row.AppUsageScriptVersion_s | Should -BeExactly '20.1.0'
+        $Row.AppUsageScriptVersion_s | Should -BeExactly '20.1.1'
         $Row.InstalledApps1_s | Should -Not -BeNullOrEmpty
         $Row.PSObject.Properties['RunId_g'] | Should -BeNullOrEmpty
         $Row.ComputerName_s | Should -Not -BeNullOrEmpty
@@ -117,7 +117,7 @@ Describe 'The modular script, run whole (D56)' {
         $Run.Code | Should -Be 0
         $Run.Calls.Count | Should -Be 0
         $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:SignatureInvalid'
-        $Run.Log | Should -Match "module version 20\.1\.0 isn't used: the signature of PowerStacks\.Intune\.AppUsage\.psd1 is HashMismatch"
+        $Run.Log | Should -Match "module version 20\.1\.1 isn't used: the signature of PowerStacks\.Intune\.AppUsage\.psd1 is HashMismatch"
     }
 
     It 'with only a module of another interface number, the row says VersionUnsupported' {
@@ -130,7 +130,7 @@ Describe 'The modular script, run whole (D56)' {
 
     It 'loads a signed module, hands it the script''s logger, and calls its Invoke-AppUsage with the inventory''s settings' {
         $Root = Join-Path $TestDrive ("modules-{0}" -f [guid]::NewGuid().ToString('N'))
-        New-TestStandInModule $Root '20.1.0'
+        New-TestStandInModule $Root '20.1.1'
         New-TestStandInModule $Root '20.4.0'
         $Run = Invoke-TestScriptRun -Text $Modular -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; MinFocusSecondsForUse = '7' } -ModulesRoot $Root
         $Run.Code | Should -Be 0
@@ -176,7 +176,7 @@ $script:AUModuleStateKey = $env:AU_TEST_STATEKEY
             $Port = $Listener.LocalEndpoint.Port
             $Listener.Stop()
             $Secret = 'ausecret' + [guid]::NewGuid().ToString('N')
-            return [pscustomobject]@{ Url = "https://localhost:$Port/$Secret/PowerStacks.Intune.AppUsage.20.1.0.nupkg?sig=$Secret"; Port = $Port; Secret = $Secret }
+            return [pscustomobject]@{ Url = "https://localhost:$Port/$Secret/PowerStacks.Intune.AppUsage.20.1.1.nupkg?sig=$Secret"; Port = $Port; Secret = $Secret }
         }
 
         function New-TestStateKey { return (Join-Path $StateParent ([guid]::NewGuid().ToString('N'))) }
@@ -248,10 +248,10 @@ $script:AUModuleStateKey = $env:AU_TEST_STATEKEY
         $Dead = New-TestDeadUrl
         $Key = New-TestStateKey
         $Root = Join-Path $TestDrive ("modules-{0}" -f [guid]::NewGuid().ToString('N'))
-        New-TestStandInModule $Root '20.1.0'
+        New-TestStandInModule $Root '20.1.1'
         $Run = Invoke-TestInstallRun -StateKey $Key -ModulesRoot $Root -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = '$true'; AppUsageHostedModuleUrl = "'$($Dead.Url)'" }
         $Run.Code | Should -Be 0
-        $Run.Log | Should -Match "a newer module couldn't be looked for or installed from the address in \`$AppUsageHostedModuleUrl: .* App Usage runs with version 20\.1\.0\."
+        $Run.Log | Should -Match "a newer module couldn't be looked for or installed from the address in \`$AppUsageHostedModuleUrl: .* App Usage runs with version 20\.1\.1\."
         $Run.Log | Should -Match 'App Usage: the stand-in module ran\.'
         @($Run.Calls | Where-Object { $_ -like 'Invoke-AppUsage*' }).Count | Should -Be 1
         @($Run.Calls | Where-Object { $_ -like 'Get-AUGalleryModule*' }).Count | Should -Be 0
@@ -279,7 +279,7 @@ $script:AUModuleStateKey = $env:AU_TEST_STATEKEY
         $Run.Code | Should -Be 0
         @($Run.Calls).Count | Should -Be 1
         $Run.Calls[0] | Should -Match '^Get-AUGalleryModule '
-        $Run.Calls[0] | Should -Match '-ExactVersion:? 20\.1\.0'
+        $Run.Calls[0] | Should -Match '-ExactVersion:? 20\.1\.1'
         $Run.Calls[0] | Should -Match '-Repository:? PSGallery'
         $Run.Rows[0].AppUsageCollectionStatus_s | Should -BeExactly 'ModuleUnavailable:InstallFailed'
         $Run.Log | Should -Match "the module couldn't be installed from the PowerShell Gallery: the test stand-in answered\."
@@ -319,7 +319,7 @@ $script:AUModuleStateKey = $env:AU_TEST_STATEKEY
     It 'a hosting switch that can''t be used still lets a module that''s already on the device run, and no newer one is looked for' {
         $Key = New-TestStateKey
         $Root = Join-Path $TestDrive ("modules-{0}" -f [guid]::NewGuid().ToString('N'))
-        New-TestStandInModule $Root '20.1.0'
+        New-TestStandInModule $Root '20.1.1'
         $Run = Invoke-TestInstallRun -StateKey $Key -ModulesRoot $Root -Settings @{ CollectAppMetering = '$true'; AppUsageModuleSigner = "'$Thumb'"; AppUsageKeepModuleLatest = '$true'; AppUsageCustomerHostedModule = '1' }
         $Run.Code | Should -Be 0
         @($Run.Calls | Where-Object { $_ -like 'Invoke-AppUsage*' }).Count | Should -Be 1

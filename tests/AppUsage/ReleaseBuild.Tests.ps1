@@ -265,7 +265,7 @@ Describe 'Build-InventoryRelease.ps1' {
     It 'stops when the manifest version isn''t $script:AUVersion (D56)' {
         $Path = New-TestSource 'bad-version'
         $ManifestCopy = Join-Path (Split-Path $Path) 'AppUsage\PowerStacks.Intune.AppUsage.psd1'
-        [IO.File]::WriteAllText($ManifestCopy, [IO.File]::ReadAllText($ManifestCopy).Replace("ModuleVersion     = '20.1.0'", "ModuleVersion     = '20.9.9'"))
+        [IO.File]::WriteAllText($ManifestCopy, [IO.File]::ReadAllText($ManifestCopy).Replace("ModuleVersion     = '20.1.1'", "ModuleVersion     = '20.9.9'"))
         $Out = Join-Path (Split-Path $Path) 'out\Intune_Windows_Inventory.ps1'
         $r = Invoke-TestBuild $Path (Join-Path (Split-Path $Path) 'powerstacks-mappings.json') $Out
         $r.ExitCode | Should -Be 2
@@ -346,7 +346,7 @@ Describe 'Build-InventoryRelease.ps1' {
         foreach ($Name in @('Invoke-AppUsage', 'Send-AUInventoryRun', 'Add-AUAppFields', 'Get-AUMappings', 'Read-AULedger', 'Merge-AUSrumRecords', 'Initialize-AUModule')) { $Names | Should -Not -Contain $Name }
         $Modular | Should -Not -Match 'APPUSAGE CORE'
         $Modular | Should -Not -Match 'AppUsageMappingsEmbedded'
-        $Modular | Should -Match "(?m)^\`$script:AUVersion = '20\.1\.0'\r?`$"
+        $Modular | Should -Match "(?m)^\`$script:AUVersion = '20\.1\.1'\r?`$"
         $Modular | Should -Match "(?m)^\`$AppUsageModuleSigner = '<stamped by the build>' # App Usage module: "
         $Modular | Should -Not -Match 'APPUSAGE MODULE SETTINGS'
         (Get-TestRegionLines $Modular) | Should -Be (Get-TestRegionLines $Source)

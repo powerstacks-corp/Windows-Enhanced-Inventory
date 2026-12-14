@@ -2,7 +2,7 @@
 # the inventory script's App Usage code; the release build checks it.
 @{
     RootModule        = 'PowerStacks.Intune.AppUsage.psm1'
-    ModuleVersion     = '20.1.0'
+    ModuleVersion     = '20.1.1'
     GUID              = 'd82a37b6-2b95-44a5-a31b-7e606f971b79'
     Author            = 'PowerStacks'
     CompanyName       = 'PowerStacks Corporation'

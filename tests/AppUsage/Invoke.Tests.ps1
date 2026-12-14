@@ -735,7 +735,7 @@ Describe 'Invoke-AppUsage results' {
         $Result.Status | Should -BeExactly 'OK'
         @($Result.DeviceColumns.Keys) | Should -Be @('AppUsageEnabled_b', 'WatchingSince_t', 'AppUsageScriptVersion_s', 'MappingsVersion_s', 'CustomerMappingsHash_s',
             'UnmatchedExeCount_d', 'ProfilesFound_d', 'ProfilesRead_d', 'AppUsageCollectionStatus_s')
-        $Result.DeviceColumns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.0'
+        $Result.DeviceColumns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.1'
         $Result.DeviceColumns['MappingsVersion_s'] | Should -BeExactly '2026.11.22.9'
         $Result.DeviceColumns['CustomerMappingsHash_s'] | Should -Match '^[0-9a-f]{64}$'
         $Result.DeviceColumns['WatchingSince_t'] | Should -BeExactly '2026-10-01T08:00:00.0000000Z'
@@ -753,8 +753,8 @@ Describe 'Invoke-AppUsage results' {
         @{ Version = '' }
     ) {
         $Columns = New-AUDeviceColumns -Result (New-AUFailedResult -RunId $script:Run -LogAPIMode 'LogIngestionAPI' -ScriptVersion $Version) -LogAPIMode 'LogIngestionAPI' -ScriptVersion $Version
-        $Columns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.0'
-        $script:AUVersion | Should -BeExactly '20.1.0'
+        $Columns['AppUsageScriptVersion_s'] | Should -BeExactly '20.1.1'
+        $script:AUVersion | Should -BeExactly '20.1.1'
         $script:AUInterface | Should -Be 20
     }
 
