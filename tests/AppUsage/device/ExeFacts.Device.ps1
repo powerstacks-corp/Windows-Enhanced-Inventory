@@ -11,7 +11,7 @@
       - Probe: each distinct Resource kernel path under \Device\HarddiskVolumeN\ probed by existence
         under every fixed drive, the way Task 0.4 counted it (translated, ambiguous, not found)
       - Verify: of the translated paths whose exe has a Win32 fingerprint in the timeline, how many
-        Resolve-AUKernelPath verifies, and the volume-to-drive map it cached
+        the probe verifies (Get-AUKernelProbe, Select-AUVerifiedPath), and the volume-to-drive map it cached
       - Entries: Find-AUExePath for every user and Win32 build in the timeline (verified, updated in
         place, none, no candidate), and Get-AUExeFacts for the found ones (verified, PathEvidence,
         subsystem, Installer owner, service binary), with one read budget for the run
@@ -41,6 +41,13 @@ function Write-CMTraceLog
     if ($Type -ge 2) { $Log.Add("[$Type] $Message") }
 }
 . ([scriptblock]::Create($Region.Groups[1].Value))
+
+# One kernel path through the probe, as Find-AUExePath runs it for each candidate: the one verified
+# path (which caches the volume's drive), or $null when none, or more than one, verifies.
+function Resolve-TestKernelPath([string]$KernelPath, $ExeInfo, $VolumeCache, $ReadBudget)
+{
+    return (Select-AUVerifiedPath (Get-AUKernelProbe $KernelPath $ExeInfo $VolumeCache $ReadBudget) $KernelPath $VolumeCache)
+}
 
 function Get-Short([string]$Value, [int]$Max = 90)
 {
@@ -111,7 +118,7 @@ try
         if (-not $InfoByExe.ContainsKey($Exe)) { continue }
         $Verify.WithFingerprint++
         $Path = $null
-        foreach ($Info in $InfoByExe[$Exe].Values) { $Path = Resolve-AUKernelPath $Kernel $Info $Cache $Budget; if ($Path) { break } }
+        foreach ($Info in $InfoByExe[$Exe].Values) { $Path = Resolve-TestKernelPath $Kernel $Info $Cache $Budget; if ($Path) { break } }
         if ($Path) { $Verify.Verified++ } else { $Verify.Mismatch++; if ($Mismatch.Count -lt 4) { $Mismatch.Add((Get-Short $Kernel 70)) } }
     }
     $Out.Probe = $Probe
@@ -176,9 +183,9 @@ try
         $Own = Get-AUPeFingerprint $ProbeFile
         $OwnInfo = ConvertFrom-AUExeInfo ('!!probeone.exe!{0}!{1}!' -f $Own.LinkTimeUtc.ToString('yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), $Own.CheckSum.ToString('x'))
         $FreshCache = @{}
-        $Second.OwnFingerprintResolved = Resolve-AUKernelPath '\Device\HarddiskVolume99\probe\ProbeOnE.exe' $OwnInfo $FreshCache
+        $Second.OwnFingerprintResolved = Resolve-TestKernelPath '\Device\HarddiskVolume99\probe\ProbeOnE.exe' $OwnInfo $FreshCache
         $Second.FreshCache = @($FreshCache.Keys | ForEach-Object { "$_=$($FreshCache[$_])" }) -join ','
-        $Second.WrongBuildResolved = Resolve-AUKernelPath '\Device\HarddiskVolume98\probe\ProbeOnE.exe' (ConvertFrom-AUExeInfo '!!probeone.exe!2001/01/01:00:00:00!1!') @{}
+        $Second.WrongBuildResolved = Resolve-TestKernelPath '\Device\HarddiskVolume98\probe\ProbeOnE.exe' (ConvertFrom-AUExeInfo '!!probeone.exe!2001/01/01:00:00:00!1!') @{}
         $ProbeFacts = Get-AUExeFacts $ProbeFile $OwnInfo $Msi $Services 'S-1-5-18' -ReadBudget $Budget
         $Second.Facts = '{0} | {1} | {2}' -f $ProbeFacts.FactsVerified, $ProbeFacts.Subsystem, $ProbeFacts.LocationClass
     }

@@ -2,28 +2,6 @@ BeforeAll { . "$PSScriptRoot\_Import.ps1" }
 
 # Should -Be on datetimes compares ticks only, so every test also asserts Kind (F61).
 
-Describe 'ConvertFrom-AUFileTime' {
-    It 'converts a FILETIME to a Utc date' {
-        $ft = ConvertFrom-AUFileTime ([datetime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc).ToFileTimeUtc())
-        $ft.ToString('o') | Should -Be '2026-11-01T06:30:00.0000000Z'
-        $ft.Kind | Should -Be 'Utc'
-    }
-
-    It 'returns null for 0 without throwing' {
-        { ConvertFrom-AUFileTime 0 } | Should -Not -Throw
-        ConvertFrom-AUFileTime 0 | Should -BeNullOrEmpty
-    }
-
-    It 'returns null for a negative value' {
-        ConvertFrom-AUFileTime -1 | Should -BeNullOrEmpty
-    }
-
-    It 'returns null for a value past the last representable date' {
-        { ConvertFrom-AUFileTime ([long]::MaxValue) } | Should -Not -Throw
-        ConvertFrom-AUFileTime ([long]::MaxValue) | Should -BeNullOrEmpty
-    }
-}
-
 Describe 'ConvertFrom-AUOleDate' {
     It 'treats the OLE date as UTC' {
         $d = ConvertFrom-AUOleDate 46327.25
@@ -74,6 +52,6 @@ Describe 'Format-AUDate' {
 
     It 'round-trips a converted FILETIME' {
         $ft = [datetime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc).ToFileTimeUtc()
-        Format-AUDate (ConvertFrom-AUFileTime $ft) | Should -Be '2026-11-01T06:30:00.0000000Z'
+        Format-AUDate ([datetime]::FromFileTimeUtc($ft)) | Should -Be '2026-11-01T06:30:00.0000000Z'
     }
 }

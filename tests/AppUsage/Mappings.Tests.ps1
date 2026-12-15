@@ -176,6 +176,70 @@ Describe 'Test-AUMappings' {
         $e[0] | Should -Match "'ps-arp-compare'.*identityRules"
     }
 
+    Context 'Component rules (D53 e, Ruling 15)' {
+        BeforeAll {
+            function New-TestComponentRule([string]$Id, [string]$Publisher = 'Contoso*')
+            {
+                $Rule = [pscustomobject]@{ id = $Id; type = 'component'; description = 'A runtime.'; target = [pscustomobject]@{ displayName = 'Contoso Runtime*'; publisher = $Publisher } }
+                return $Rule
+            }
+        }
+
+        It 'accepts a valid componentRules array in a PowerStacks file and in a customer file' {
+            $m = Read-TestJson 'mappings-powerstacks-valid.json'
+            $m.powerStacks | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'ps-comp-contoso-1'), (New-TestComponentRule 'ps-comp-contoso-2' ''))
+            (Test-AUMappings $m -Kind PowerStacks).Count | Should -Be 0
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'c-comp-contoso-1'))
+            (Test-AUMappings $m -Kind Customer).Count | Should -Be 0
+        }
+
+        It 'gives the wrong-family error for a component rule in identityRules' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer.identityRules += New-TestComponentRule 'c-comp-contoso-1'
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("Rule 'c-comp-contoso-1': a 'component' rule belongs in componentRules, not identityRules."))
+        }
+
+        It 'gives the wrong-family error for another type in componentRules' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($m.customer.classificationRules[0])
+            $m.customer.classificationRules = @($m.customer.classificationRules[1])
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("Rule 'c-class-updater': a 'classification' rule belongs in classificationRules, not componentRules."))
+        }
+
+        It 'needs target.publisher on a component rule' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $Rule = New-TestComponentRule 'c-comp-contoso-1'
+            $Rule.target.PSObject.Properties.Remove('publisher')
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($Rule)
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("'target' needs 'publisher'"))
+        }
+
+        It 'gives the duplicate error for a component ID equal to an identity ID' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @((New-TestComponentRule 'c-timesheets-1'))
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match "duplicate rule ID 'c-timesheets-1'"
+        }
+
+        It 'rejects a field a component rule doesn''t have' {
+            $m = Read-TestJson 'mappings-customer-valid.json'
+            $Rule = New-TestComponentRule 'c-comp-contoso-1'
+            $Rule | Add-Member -NotePropertyName when -NotePropertyValue ([pscustomobject]@{ exeName = 'x.exe' })
+            $m.customer | Add-Member -NotePropertyName componentRules -NotePropertyValue @($Rule)
+            $e = Test-AUMappings $m -Kind Customer
+            $e.Count | Should -Be 1
+            $e[0] | Should -Match ([regex]::Escape("'when' isn't a field of a 'component' rule."))
+        }
+    }
+
     It 'rejects schemaVersion other than 1' {
         $m = Read-TestJson 'mappings-customer-valid.json'
         $m.schemaVersion = 2
@@ -204,6 +268,70 @@ Describe 'Test-AUMappings' {
         $e = Test-AUMappings $m -Kind PowerStacks
         $e.Count | Should -Be 1
         $e[0] | Should -Match 'ps-own-msi'
+    }
+
+    It 'accepts the folder ownership source (D53 b)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0].source = 'folder'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 0
+    }
+
+    It 'names the rule and lists msi, store, or folder for another source (D53 b)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0].source = 'path'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match "'ps-own-msi'"
+        $e[0] | Should -Match 'msi, store, or folder'
+    }
+
+    It 'ships ps-own-folder directly after ps-own-store and before ps-arp-compare (Ruling 11)' {
+        $m = [IO.File]::ReadAllText((Join-Path $RepoRoot 'powerstacks-mappings.json')) | ConvertFrom-Json
+        $Ids = @($m.powerStacks.identityRules | ForEach-Object { [string]$_.id })
+        $At = [array]::IndexOf($Ids, 'ps-own-folder')
+        $At | Should -BeGreaterThan 0
+        $Ids[$At - 1] | Should -BeExactly 'ps-own-store'
+        $Ids[$At + 1] | Should -BeExactly 'ps-arp-compare'
+        $Rule = $m.powerStacks.identityRules[$At]
+        $Rule.type | Should -BeExactly 'ownership'
+        $Rule.source | Should -BeExactly 'folder'
+    }
+
+    It 'accepts backgroundUse true or false on an identity rule (D53 d)' {
+        foreach ($Value in @($true, $false))
+        {
+            $m = Read-TestJson 'mappings-powerstacks-valid.json'
+            $m.powerStacks.identityRules[1] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue $Value
+            $e = Test-AUMappings $m -Kind PowerStacks
+            $e.Count | Should -Be 0 -Because "backgroundUse $Value"
+        }
+    }
+
+    It 'rejects a backgroundUse that isn''t true or false (D53 d)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[1] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue 'yes'
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match "'ps-7zip-1'"
+        $e[0] | Should -Match 'backgroundUse must be true or false'
+    }
+
+    It 'rejects backgroundUse on an ownership rule (Ruling 13)' {
+        $m = Read-TestJson 'mappings-powerstacks-valid.json'
+        $m.powerStacks.identityRules[0] | Add-Member -NotePropertyName backgroundUse -NotePropertyValue $true
+        $e = Test-AUMappings $m -Kind PowerStacks
+        $e.Count | Should -Be 1
+        $e[0] | Should -Match ([regex]::Escape("'backgroundUse' isn't a field of a 'ownership' rule."))
+    }
+
+    It 'ships ps-onedrive-2 with backgroundUse as the first identity rule (Ruling 11)' {
+        $m = [IO.File]::ReadAllText((Join-Path $RepoRoot 'powerstacks-mappings.json')) | ConvertFrom-Json
+        $Rule = $m.powerStacks.identityRules[0]
+        $Rule.id | Should -BeExactly 'ps-onedrive-2'
+        $Rule.type | Should -BeExactly 'identity'
+        $Rule.when.exeName | Should -BeExactly 'OneDrive.exe'
+        $Rule.backgroundUse | Should -BeExactly $true
     }
 
     It 'rejects extra fields on an arpCompare rule' {
@@ -381,6 +509,27 @@ Describe 'Get-AUMappings' {
         foreach ($Id in 'ps-own-msi', 'ps-7zip-1', 'ps-arp-compare', 'ps-class-windows', 'ps-ignore-noise', 'c-timesheets-1', 'c-class-updater', 'c-ignore-kiosk') { $r.RuleIds.Contains($Id) | Should -BeTrue }
         $r.RuleIds.Count | Should -Be 15
         $r.RuleIds.Contains('PS-OWN-MSI') | Should -BeTrue
+    }
+
+    It 'carries componentRules for both sections, with their IDs in RuleIds (D53 e)' {
+        $Dir = New-TestDir 'components'
+        $Ours = '{ "schemaVersion": 1, "powerStacks": { "version": "1", "identityRules": [], "componentRules": [ { "id": "ps-comp-a", "type": "component", "target": { "displayName": "Contoso Runtime*", "publisher": "Contoso*" } } ] } }'
+        $Theirs = '{ "schemaVersion": 1, "customer": { "componentRules": [ { "id": "c-comp-b", "type": "component", "target": { "displayName": "Fabrikam Driver*", "publisher": "" } } ] } }'
+        [IO.File]::WriteAllText((Join-Path $Dir 'powerstacks-mappings.json'), $Ours)
+        [IO.File]::WriteAllText((Join-Path $Dir 'customer-mappings.json'), $Theirs)
+        $r = Get-AUMappings -Embedded '' -BesideDir $Dir -CustomerPath (Join-Path $Dir 'customer-mappings.json')
+        $r.Errors.Count | Should -Be 0
+        $r.CustomerSource | Should -Be 'File'
+        @($r.Mappings.powerStacks.componentRules).Count | Should -Be 1
+        $r.Mappings.powerStacks.componentRules[0].id | Should -BeExactly 'ps-comp-a'
+        @($r.Mappings.customer.componentRules).Count | Should -Be 1
+        $r.Mappings.customer.componentRules[0].target.publisher | Should -BeExactly ''
+        $r.RuleIds.Contains('ps-comp-a') | Should -BeTrue
+        $r.RuleIds.Contains('c-comp-b') | Should -BeTrue
+        $r.RuleIds.Count | Should -Be ($script:AUReservedRuleIds.Count + 2)
+        $none = Get-AUMappings -Embedded '' -BesideDir (New-TestDir 'components-none') -CustomerPath $Absent
+        @($none.Mappings.powerStacks.componentRules).Count | Should -Be 0
+        @($none.Mappings.customer.componentRules).Count | Should -Be 0
     }
 
     It 'uses valid embedded text over a beside file' {
@@ -748,6 +897,12 @@ Describe 'Test-AppUsageMappings.ps1' {
         $After.Hash | Should -Be $Before.Hash
         $After.Written | Should -Be $Before.Written
         $After.Created | Should -Be $Before.Created
+    }
+
+    It 'counts each rule family, component rules included, for a valid file (D53 e)' {
+        $r = Invoke-Validator @('-Path', (Join-Path $RepoRoot 'customer-mappings.example.json'))
+        $r.ExitCode | Should -Be 0 -Because $r.Output
+        $r.Output | Should -Match ([regex]::Escape('is valid: 3 identity rules, 2 classification rules, and 1 component rules.'))
     }
 
     It 'exits 1 for an invalid file, prints the rule ID, and leaves it unchanged' {

@@ -134,7 +134,7 @@ try
         FocusRows     = @($Timeline | Where-Object { $_.FocusSeconds -gt 0 }).Count
         Users         = @($Timeline | ForEach-Object { $_.UserSid } | Where-Object { $_ } | Sort-Object -Unique).Count
         NullEndTime   = @($Timeline | Where-Object { $null -eq $_.EndTimeUtc }).Count
-        NonUtcDates   = @($Timeline | Where-Object { $null -ne $_.EndTimeUtc -and $_.EndTimeUtc.Kind -ne 'Utc' }).Count + @($Srum.Resource | Where-Object { $null -ne $_.TimeStampUtc -and $_.TimeStampUtc.Kind -ne 'Utc' }).Count
+        NonUtcDates   = @($Timeline | Where-Object { $null -ne $_.EndTimeUtc -and $_.EndTimeUtc.Kind -ne 'Utc' }).Count
         NewestEndUtc  = $(($Timeline | Where-Object { $_.EndTimeUtc } | Sort-Object EndTimeUtc | Select-Object -Last 1).EndTimeUtc.ToString('o'))
         KernelPaths   = @($Srum.Resource | Where-Object { $_.KernelPath -like '\Device\*' }).Count
     }

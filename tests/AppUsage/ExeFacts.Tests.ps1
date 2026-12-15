@@ -56,6 +56,13 @@ BeforeAll {
     }
 
     function Get-TestVersionInfo([string]$Path) { [Diagnostics.FileVersionInfo]::GetVersionInfo($Path) }
+
+    # One kernel path through the probe, as Find-AUExePath runs it for each candidate: the one verified
+    # path (which caches the volume's drive), or $null when none, or more than one, verifies.
+    function Resolve-TestKernelPath([string]$KernelPath, $ExeInfo, $VolumeCache, $ReadBudget)
+    {
+        return (Select-AUVerifiedPath (Get-AUKernelProbe $KernelPath $ExeInfo $VolumeCache $ReadBudget) $KernelPath $VolumeCache)
+    }
 }
 
 Describe 'Get-AUPeFingerprint' {
@@ -121,7 +128,7 @@ Describe 'Get-AUPeFingerprint' {
     }
 }
 
-Describe 'Resolve-AUKernelPath' {
+Describe 'Kernel path probing (Get-AUKernelProbe and Select-AUVerifiedPath)' {
     BeforeAll {
         $script:RootC = Join-Path (Get-AULongPath $TestDrive) 'VolC'
         $script:RootE = Join-Path (Get-AULongPath $TestDrive) 'VolE'
@@ -138,7 +145,7 @@ Describe 'Resolve-AUKernelPath' {
     It 'returns the drive path whose fingerprint matches and caches the volume' {
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        $path = Resolve-AUKernelPath $script:Kernel $script:Info $cache
+        $path = Resolve-TestKernelPath $script:Kernel $script:Info $cache
         $path | Should -BeExactly (Join-Path $script:RootE $script:Rest)
         $path | Should -Not -Match '^\\\\\?\\|\\Device\\'
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
@@ -147,38 +154,38 @@ Describe 'Resolve-AUKernelPath' {
     It 'rejects a single candidate whose fingerprint does not match, and caches nothing' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:NewBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache.Count | Should -Be 0
     }
 
     It 'rejects a candidate with the right link time and the wrong CheckSum' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5151
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'returns $null when the same build verifies under two drives (ambiguous), and caches nothing' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache.Count | Should -Be 0
     }
 
     It 'picks the one drive that verifies when the file is on two drives with different builds' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:NewBuild 0x9999
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeExactly (Join-Path $script:RootE $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeExactly (Join-Path $script:RootE $script:Rest)
     }
 
     It 'returns $null when the file is on no drive' {
-        Resolve-AUKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'tries only the cached drive when the file there verifies' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:OldBuild 0x5150
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootE $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootE $script:Rest)
         Should -Invoke Get-AUFixedDrives -Times 0
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
     }
@@ -186,21 +193,21 @@ Describe 'Resolve-AUKernelPath' {
     It 'falls back to every drive when nothing verifies on the cached drive, and corrects the cache' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
         Should -Invoke Get-AUFixedDrives -Times 1 -Exactly
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
     }
 
     It 'keeps the cache when the fallback finds nothing or is ambiguous' {
         $cache = @{ 'harddiskvolume3' = $script:RootE }
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
         New-TestPe (Join-Path $script:RootE $script:Rest) $script:NewBuild 0x9999
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $other = Join-Path (Get-AULongPath $TestDrive) 'VolF'
         Mock Get-AUFixedDrives { @($script:RootC, $script:RootE, (Join-Path (Get-AULongPath $TestDrive) 'VolF')) }
         New-TestPe (Join-Path $other $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootE
     }
 
@@ -209,28 +216,28 @@ Describe 'Resolve-AUKernelPath' {
         $cache = @{ 'harddiskvolume6' = $script:RootC }
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         # C:'s own volume (3) still finds its file on C:.
-        Resolve-AUKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $cache | Should -BeExactly (Join-Path $script:RootC $script:Rest)
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
         # And volume 6's file, really on E:, is found there once C: has no verified copy.
         $restE = 'probe\ProbeOnE.exe'
         $infoE = New-TestExeInfo 'probeone.exe' $script:NewBuild 0x6
         New-TestPe (Join-Path $script:RootE $restE) $script:NewBuild 0x6
-        Resolve-AUKernelPath ('\Device\HarddiskVolume6\' + $restE) $infoE $cache | Should -BeExactly (Join-Path $script:RootE $restE)
+        Resolve-TestKernelPath ('\Device\HarddiskVolume6\' + $restE) $infoE $cache | Should -BeExactly (Join-Path $script:RootE $restE)
         $cache['harddiskvolume6'] | Should -BeExactly $script:RootE
     }
 
     It 'works without a cache' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
-        Resolve-AUKernelPath $script:Kernel $script:Info $null | Should -BeExactly (Join-Path $script:RootC $script:Rest)
+        Resolve-TestKernelPath $script:Kernel $script:Info $null | Should -BeExactly (Join-Path $script:RootC $script:Rest)
     }
 
     It 'never probes for a Package or Other entry, or a Win32 entry without a fingerprint' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         foreach ($text in @('Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe', 'C:\Program Files\Contoso\tool.exe', '!!tool.exe!not a date!zz!'))
         {
-            Resolve-AUKernelPath $script:Kernel (ConvertFrom-AUExeInfo $text) @{} | Should -BeNullOrEmpty
+            Resolve-TestKernelPath $script:Kernel (ConvertFrom-AUExeInfo $text) @{} | Should -BeNullOrEmpty
         }
-        Resolve-AUKernelPath $script:Kernel $null @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $script:Kernel $null @{} | Should -BeNullOrEmpty
         Should -Invoke Get-AUFixedDrives -Times 0
     }
 
@@ -240,19 +247,19 @@ Describe 'Resolve-AUKernelPath' {
                 '\Device\HarddiskVolume3\Program Files\..\Program Files\Contoso\tool.exe', '\Device\HarddiskVolume3\Program Files\.\Contoso\tool.exe',
                 '\Device\HarddiskVolume3\Program Files\Contoso\\tool.exe', '\Device\HarddiskVolume3\Program Files\Contoso\tool.exe:evil'))
         {
-            Resolve-AUKernelPath $kernel $script:Info @{} | Should -BeNullOrEmpty
+            Resolve-TestKernelPath $kernel $script:Info @{} | Should -BeNullOrEmpty
         }
     }
 
     It 'rejects a file whose name is not the entry''s exe name, even when the fingerprint matches' {
         New-TestPe (Join-Path $script:RootC 'Program Files\Contoso\other.exe') $script:OldBuild 0x5150
-        Resolve-AUKernelPath '\Device\HarddiskVolume3\Program Files\Contoso\other.exe' $script:Info @{} | Should -BeNullOrEmpty
+        Resolve-TestKernelPath '\Device\HarddiskVolume3\Program Files\Contoso\other.exe' $script:Info @{} | Should -BeNullOrEmpty
     }
 
     It 'matches the volume name and the drive path ignoring case' {
         New-TestPe (Join-Path $script:RootC $script:Rest) $script:OldBuild 0x5150
         $cache = @{}
-        Resolve-AUKernelPath '\device\HARDDISKVOLUME3\program files\contoso\TOOL.EXE' $script:Info $cache | Should -Not -BeNullOrEmpty
+        Resolve-TestKernelPath '\device\HARDDISKVOLUME3\program files\contoso\TOOL.EXE' $script:Info $cache | Should -Not -BeNullOrEmpty
         $cache['harddiskvolume3'] | Should -BeExactly $script:RootC
     }
 }
@@ -271,7 +278,7 @@ Describe 'Get-AUFixedDrives and probing on this machine' {
         if ($path.Substring(0, 2).ToUpperInvariant() -notin @(Get-AUFixedDrives)) { Set-ItResult -Skipped -Because 'TestDrive is not on a fixed drive'; return }
         New-TestPe $path $script:OldBuild 0x77
         $cache = @{}
-        Resolve-AUKernelPath ('\Device\HarddiskVolume42\' + $path.Substring(3)) (New-TestExeInfo 'tool.exe' $script:OldBuild 0x77) $cache | Should -BeExactly $path
+        Resolve-TestKernelPath ('\Device\HarddiskVolume42\' + $path.Substring(3)) (New-TestExeInfo 'tool.exe' $script:OldBuild 0x77) $cache | Should -BeExactly $path
         $cache['harddiskvolume42'] | Should -BeExactly $path.Substring(0, 2).ToUpperInvariant()
     }
 }
@@ -314,6 +321,21 @@ Describe 'Find-AUExePath' {
         $found.Verified | Should -BeTrue
         @($found.PSObject.Properties.Name) | Should -Be @('Path', 'Verified')
         (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:NewBuild 0x64) @{}).Path | Should -BeExactly $script:Sys32
+    }
+
+    It 'lists the fixed drives once for a run, however many kernel paths and entries are probed' {
+        New-TestPe $script:Sys32 $script:NewBuild 0x64
+        New-TestPe $script:Wow64 $script:OldBuild 0x32
+        $budget = New-AUReadBudget
+        try
+        {
+            (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:OldBuild 0x32) @{} $budget).Path | Should -BeExactly $script:Wow64
+            (Find-AUExePath $script:Kernels (New-TestExeInfo 'tool.exe' $script:NewBuild 0x64) @{} $budget).Path | Should -BeExactly $script:Sys32
+            Should -Invoke Get-AUFixedDrives -Times 1 -Exactly
+            # Both entries name the same two files: each was read once.
+            $budget.Reads | Should -Be 2
+        }
+        finally { Close-AUReadBudget $budget }
     }
 
     It 'returns $null when one kernel path verifies on two drives and another verifies once (D24)' {
@@ -413,7 +435,7 @@ Describe 'Find-AUExePath' {
         # The per-executable output labels it as current-file evidence (sample 11).
         $entry = New-AULedgerEntry $script:TestSid $text
         $entry.Facts = $facts
-        $entry | Add-Member -NotePropertyMembers @{ Target = [pscustomobject]@{ MatchSection = 'None'; CandidateTargets = $null }; Classification = $null; Role = 'Unmatched'; UserType = 'Local'; InstallStatus = 'Unmatched' }
+        $entry | Add-Member -NotePropertyMembers @{ Target = [pscustomobject]@{ MatchSection = 'None'; CandidateTargets = $null }; Classification = $null; Role = 'Unmapped'; UserType = 'Local'; InstallStatus = 'Unmapped' }
         $usage = @(ConvertTo-AUExeUsage @($entry))
         $usage.Count | Should -Be 1
         $usage[0].RunPath | Should -BeExactly $path
@@ -493,7 +515,9 @@ Describe 'Timed reads' {
         $budget.RemainingMs | Should -Be 120000
     }
 
-    It 'reads a user-writable file in a runspace, reuses the runspace, and verifies the build' {
+    It 'reads a user-writable file in a runspace, reuses the runspace for the next file, and verifies the build' {
+        $second = Join-Path (Split-Path $script:Path) 'second.exe'
+        New-TestPe $second $script:OldBuild 0x10
         $budget = New-AUReadBudget
         try
         {
@@ -502,13 +526,86 @@ Describe 'Timed reads' {
             $facts.Subsystem | Should -BeExactly 'GUI'
             $runspace = $budget.Runspace
             $runspace | Should -Not -BeNullOrEmpty
-            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            (Get-AUExeFacts $second (New-TestExeInfo 'second.exe' $script:OldBuild 0x10) @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
             [object]::ReferenceEquals($budget.Runspace, $runspace) | Should -BeTrue
             $budget.Reads | Should -Be 2
             $budget.RemainingMs | Should -BeLessThan 120000
         }
         finally { Close-AUReadBudget $budget }
         $budget.Runspace | Should -BeNullOrEmpty
+    }
+
+    It 'runs the read script once in a runspace, however many files are read there' {
+        # The real script, plus a count of how often the runspace ran it.
+        $counting = (Get-AUFileReadScript) + "`n" + '$global:AUTestScriptRuns = [int]$global:AUTestScriptRuns + 1'
+        Mock Get-AUFileReadScript { $counting }
+        $budget = New-AUReadBudget
+        try
+        {
+            foreach ($path in @($script:Path, $script:Notepad, $script:Where))
+            {
+                (Read-AUFile $path -WithVersion -ReadBudget $budget).Status | Should -BeExactly 'OK' -Because $path
+            }
+            $budget.Reads | Should -Be 3
+            $budget.Runspace.SessionStateProxy.GetVariable('AUTestScriptRuns') | Should -Be 1
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'reads a file once in a run, however many entries name it, and gives each the same result' {
+        $budget = New-AUReadBudget
+        try
+        {
+            $first = Read-AUFile $script:Path -ReadBudget $budget
+            $first.Status | Should -BeExactly 'OK'
+            $left = $budget.RemainingMs
+            # The same file, named in another casing by another entry.
+            $again = Read-AUFile $script:Path.ToUpperInvariant() -ReadBudget $budget
+            [object]::ReferenceEquals($again, $first) | Should -BeTrue
+            $budget.Reads | Should -Be 1
+            $budget.RemainingMs | Should -Be $left
+            # Both entries get the facts.
+            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            (Get-AUExeFacts $script:Path $script:Info @{} @{} $script:TestSid -ReadBudget $budget).FactsVerified | Should -BeTrue
+            $budget.Reads | Should -Be 2
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'reads the file again when a read asks for more: the version info or the owner' {
+        $budget = New-AUReadBudget
+        try
+        {
+            (Read-AUFile $script:Notepad -ReadBudget $budget).Info | Should -BeNullOrEmpty
+            (Read-AUFile $script:Notepad -WithVersion -ReadBudget $budget).Info | Should -Not -BeNullOrEmpty
+            (Read-AUFile $script:Notepad -WithVersion -WithOwner -ReadBudget $budget).Owner | Should -Not -BeNullOrEmpty
+            $budget.Reads | Should -Be 3
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'still gives a kept read after the budget is spent, without reading' {
+        $budget = New-AUReadBudget
+        try
+        {
+            (Read-AUFile $script:Path -ReadBudget $budget).Status | Should -BeExactly 'OK'
+            $budget.RemainingMs = 0
+            (Read-AUFile $script:Path -ReadBudget $budget).Status | Should -BeExactly 'OK'
+            (Read-AUFile $script:Notepad -ReadBudget $budget).Status | Should -BeExactly 'Skipped'
+            $budget.Reads | Should -Be 1
+        }
+        finally { Close-AUReadBudget $budget }
+    }
+
+    It 'does not keep a read of a file that is not there, or is not a PE image, any differently: Status OK, no fingerprint' {
+        $budget = New-AUReadBudget
+        try
+        {
+            $missing = Read-AUFile (Join-Path $TestDrive 'nothing\here.exe') -ReadBudget $budget
+            $missing.Status | Should -BeExactly 'OK'
+            $missing.Before | Should -BeNullOrEmpty
+        }
+        finally { Close-AUReadBudget $budget }
     }
 
     It 'gives up on a slow read after the per-file timeout: unverified, no evidence, logged, runspace let go' {
@@ -558,7 +655,7 @@ Describe 'Timed reads' {
         $budget = New-AUReadBudget -FileTimeoutSeconds 0.4
         $kernel = '\Device\HarddiskVolume3\Users\alice\AppData\Local\Contoso\app.exe'
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        Resolve-AUKernelPath $kernel $script:Info @{} $budget | Should -BeNullOrEmpty
+        Resolve-TestKernelPath $kernel $script:Info @{} $budget | Should -BeNullOrEmpty
         $found = Find-AUExePath @($kernel) $script:Info @{} $budget
         $timer.ElapsedMilliseconds | Should -BeLessThan 4000
         $found.Path | Should -BeExactly $script:Path
@@ -736,6 +833,19 @@ Describe 'Get-AUExeFacts' {
         Should -Invoke Get-AUPeFingerprint -Times 0
     }
 
+    It 'gives a packaged SRUM ID its exe name and package family and reads no file (D53 a)' {
+        Mock Read-AUFile { throw 'must not be called' }
+        $text = 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!'
+        $info = ConvertFrom-AUExeInfo $text
+        $info.Kind | Should -BeExactly 'Package'
+        $facts = Get-AUExeFacts $script:Path $info @{} @{} $script:TestSid -ExeInfoText $text
+        $facts.ExeName | Should -BeExactly 'msedgewebview2.exe'
+        $facts.PackageFamily | Should -BeExactly 'MSTeams_8wekyb3d8bbwe'
+        $facts.RunPath | Should -Be $null
+        $facts.FactsVerified | Should -BeFalse
+        Should -Invoke Read-AUFile -Times 0
+    }
+
     It 'keeps a failing version read''s message in Error' {
         New-TestPe $script:Path $script:OldBuild 0x10
         Mock Get-AUVersionInfo { throw 'boom' }
@@ -757,6 +867,33 @@ Describe 'Get-AUExeFacts' {
         $facts.FactsVerified | Should -BeFalse
         $facts.RunPath | Should -BeExactly $script:Path
         Should -Invoke Write-CMTraceLog -ParameterFilter { $Message -match 'boom' -and $Type -eq 2 }
+    }
+
+    It 'gives an exe no rule maps the Unmapped role and install status, MappingSection None, and no MappingRuleId in the output (D52)' {
+        New-TestPe $script:Path $script:OldBuild 0x10
+        $text = '!!app.exe!{0}!10!' -f $script:OldBuild.ToString('yyyy/MM/dd:HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+        $facts = Get-AUExeFacts $script:Path (New-TestExeInfo 'app.exe' $script:OldBuild 0x10) @{} @{} $script:TestSid
+        $facts.FactsVerified | Should -BeTrue
+        # TestDrive is under the Temp folder, which makes any exe an Installer; place it in Program Files.
+        $facts.LocationClass = 'ProgramFiles'
+        $target = [pscustomobject]@{ MatchSection = 'None'; MatchRuleId = $null; CandidateTargets = $null }
+        $role = Get-AURole $facts $target $null @()
+        $role | Should -BeExactly 'Unmapped'
+        $status = Get-AUInstallStatus $target @() @{ Machine = 'Read'; $script:TestSid = 'Read' } $script:TestSid
+        $status | Should -BeExactly 'Unmapped'
+
+        $entry = New-AULedgerEntry $script:TestSid $text
+        $entry.Facts = $facts
+        $entry | Add-Member -NotePropertyMembers @{ Target = $target; Classification = $null; Role = $role; UserType = 'Local'; InstallStatus = $status }
+        $usage = @(ConvertTo-AUExeUsage @($entry))
+        $usage.Count | Should -Be 1
+        $usage[0].Role | Should -BeExactly 'Unmapped'
+        $usage[0].InstallStatus | Should -BeExactly 'Unmapped'
+        $usage[0].MappingSection | Should -BeExactly 'None'
+        $usage[0].MappingRuleId | Should -BeNullOrEmpty
+        @($usage[0].PSObject.Properties.Name) | Should -Contain 'MappingRuleId'
+        @($usage[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchSection'
+        @($usage[0].PSObject.Properties.Name) | Should -Not -Contain 'MatchRuleId'
     }
 }
 
@@ -921,6 +1058,10 @@ Describe 'ConvertTo-AUPackageFamily' {
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_11.2405.2.0_neutral_split.scale-100_8wekyb3d8bbwe' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
         ConvertTo-AUPackageFamily 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' | Should -BeExactly 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'
+    }
+
+    It 'derives the family name from a packaged SRUM ID (D53 a)' {
+        ConvertTo-AUPackageFamily 'MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe!MSTeams!msedgewebview2.exe!2026/11/13:11:35:07!45a984!' | Should -BeExactly 'MSTeams_8wekyb3d8bbwe'
     }
 
     It 'returns $null for a Win32 or Other value' {

@@ -8,7 +8,7 @@ The script provides granular control over the type of inventory collected, inclu
 
 For implementation guidance and integration with the BI for Intune reporting solution, refer to the documentation below.
 
-[Windows Inventory Collection Script: PowerStacks BI for Intune Documentation](https://docs.powerstacks.com/bi-for-intune/installation/custom-inventory/windows-inventory-collection-script/)
+[Windows Inventory Collection Script: PowerStacks BI for Intune Documentation](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/windows-inventory-collection-script/)
 
 ## Features
 
@@ -75,9 +75,42 @@ $BrokerClientId = "<inventoryIdentityClientId>"
 
 ## Usage
 
-Set the variables at the top of `Intune_Windows_Inventory.ps1`, and then deploy it. With Intune, deploy it as the detection script of a remediation that runs as SYSTEM in 64-bit PowerShell, once a day.
+A release has two inventory scripts. They collect the same inventory and have the same inventory settings. Choose one, set the variables at the top of it, and then deploy it. With Intune, deploy it as the detection script of a remediation that runs as SYSTEM in 64-bit PowerShell, once a day.
 
-**Deploy the release build, not the file in this repository.** Download `Intune_Windows_Inventory.ps1` from a release of this repository. The file in the repository is the source: it's over the 512 KB size limit Intune puts on a remediation script, and it doesn't have the PowerStacks App Usage mapping rules built in. PowerStacks makes the release build from it with `Build-InventoryRelease.ps1`, which builds the rules in and removes the comments inside functions. Each release also has `Test-AppUsageMappings.ps1` and `customer-mappings.example.json`; keep them with the script. See [What a Release Contains](docs/app-usage.md#what-a-release-contains).
+### Choose Your Script
+
+**If you don't plan to collect App Usage, use the modular script, `Intune_Windows_Inventory_Modular.ps1`.** It leaves the App Usage collection code out, so it's less than half the size of the built-in script, and you upload it in the Intune admin center like any other remediation script. Leave `$CollectAppMetering = $false`. The script then needs nothing else on the device and collects the same inventory as before.
+
+| Script | Size | Use it when |
+|---|---|---|
+| `Intune_Windows_Inventory_Modular.ps1` (the modular script) | About 190 KB | You don't plan to collect App Usage. Also when you want App Usage with the small script: App Usage then runs from the signed `PowerStacks.Intune.AppUsage` module on the device. The script can install it from the PowerShell Gallery, you can install it yourself, or you can host it yourself. See [Install the Module on Devices](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#install-the-module-on-devices). |
+| `Intune_Windows_Inventory.ps1` (the built-in script) | About 455 KB | You want App Usage with nothing else to install on devices. All of the App Usage code is in the script. It's too large for the Intune admin center's file picker, so you upload it through Microsoft Graph. See [Upload the Built-In Script to Intune](#upload-the-built-in-script-to-intune). |
+
+Both scripts report the same data and keep the same usage history on the device, so you can move from one to the other later.
+
+**Deploy a release build, not the file in this repository.** Download the script from a release of this repository. The `Intune_Windows_Inventory.ps1` in the repository is the source: it's over the 512 KB size limit Intune puts on a remediation script, and it doesn't have the PowerStacks App Usage mapping rules built in. PowerStacks makes both release scripts from it with `Build-InventoryRelease.ps1`, which builds the rules in and removes the comments inside functions. Each release also has `Set-IntuneRemediationDetectionScript.ps1`, `Test-AppUsageMappings.ps1`, and `customer-mappings.example.json`; keep them with the script. See [What a Release Contains](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#what-a-release-contains).
+
+### Upload the Built-In Script to Intune
+
+The Intune admin center's file picker accepts a remediation script of up to 200,000 bytes, and `Intune_Windows_Inventory.ps1` is larger than that. Microsoft Graph accepts a detection script of up to 524,288 bytes, so until the file picker's limit changes, upload the script through Graph with `Set-IntuneRemediationDetectionScript.ps1`, which comes with every release.
+
+1. In the Intune admin center, create the remediation as usual, with any small detection script as a placeholder. Set it to run as SYSTEM in 64-bit PowerShell, and assign it.
+2. On your own computer, install the Graph sign-in module once:
+
+   ```powershell
+   Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
+   ```
+
+3. Run the helper with the remediation's name, or with its ID (the GUID after `/id/` in the remediation's admin center address). Sign in with an account that can manage remediations, such as an Intune Administrator.
+
+   ```powershell
+   .\Set-IntuneRemediationDetectionScript.ps1 -Path .\Intune_Windows_Inventory.ps1 -RemediationName "PowerStacks Inventory" -TenantId contoso.onmicrosoft.com
+   .\Set-IntuneRemediationDetectionScript.ps1 -Path .\Intune_Windows_Inventory.ps1 -RemediationId <remediation ID>
+   ```
+
+The helper checks the file, saves the remediation's current detection script to a backup file, replaces only the detection script, and then reads the remediation back to confirm the stored script matches the file. Nothing else on the remediation changes: the remediation script, the run-as account, the 64-bit setting, the assignments, and the schedule stay as they are. Add `-WhatIf` to see what it would do without changing anything. Keep the backup file as safe as the script itself, because a configured script holds your settings.
+
+The modular script, `Intune_Windows_Inventory_Modular.ps1`, is under the file picker's limit and doesn't need this step.
 
 ### Optional Vendor Configuration
 
@@ -103,20 +136,27 @@ The script prints one line, the upload summary, with each table's result and pay
 
 ## App Usage
 
-App Usage (software metering) records which installed apps people actually use, from the Windows System Resource Usage Monitor (SRUM), and adds that to the App Inventory data in `PowerStacksAppInventory_CL`. It's off by default. [docs/app-usage.md](docs/app-usage.md) covers it in full: what it reports, every field and status token, and the mapping rules.
+App Usage (software metering) records which installed apps people actually use, from the Windows System Resource Usage Monitor (SRUM), and adds that to the App Inventory data in `PowerStacksAppInventory_CL`. It's off by default. The [App Usage guide](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/) on the PowerStacks documentation site covers it in full: what it reports, every field and status token, and the mapping rules.
 
+- **Two scripts:** the built-in script has all of the App Usage code. The modular script has none of it and loads the signed `PowerStacks.Intune.AppUsage` module from the device instead. If you don't plan to collect App Usage, use the modular script: it's much smaller, and with `$CollectAppMetering = $false` it needs no module. See [Choose Your Script](#choose-your-script) and [The App Usage Module](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#the-app-usage-module).
 - **Turn it on:** set `$CollectAppMetering = $true` in the release build, after these steps, in order:
   1. Install the BI for Intune release that reads split runs.
   1. Add the App Usage columns to the `PowerStacksAppInventory_CL` table and its data collection rule with `Update-PowerStacksAppInventorySchema.ps1` from the `postdeploy` folder of [EnhancedInventoryDeploy](https://github.com/powerstacks-corp/EnhancedInventoryDeploy). Until it reaches the main branch, the updater is on the repository's release branch, `release/app-usage-v1`. [Add the App Usage columns to an existing deployment](https://github.com/powerstacks-corp/EnhancedInventoryDeploy/blob/release/app-usage-v1/README.md#add-the-app-usage-columns-to-an-existing-deployment) has the steps, the backup, and the rollback.
   1. Wait the full 30 minutes after the data collection rule changes. Until the change reaches the whole service, uploads still succeed, but rows can lose the new columns without any error.
-  1. Deploy the release build (see [Usage](#usage)), not the file in this repository.
+  1. Deploy a release build (see [Usage](#usage)), not the file in this repository. With the modular script, also decide how the `PowerStacks.Intune.AppUsage` module gets on the devices.
+- **The module, with the modular script:** as released, the modular script downloads nothing. There are three ways to get the module on devices. See [Install the Module on Devices](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#install-the-module-on-devices).
+  - **The script installs it:** set `$AppUsageInstallModule = $true`, and `$AppUsageKeepModuleLatest = $true` to have the script install newer versions too (it looks at most once every 24 hours). Devices then contact the PowerShell Gallery.
+  - **You install it:** deploy the three install lines with Intune, as a platform script or a Win32 app.
+  - **You host it:** put the module package (`.nupkg`) at an HTTPS address of yours, and set `$AppUsageCustomerHostedModule = $true` and `$AppUsageHostedModuleUrl`. The script then never contacts the PowerShell Gallery.
+
+  Every downloaded copy must pass the same signature check as a module you install yourself, before it goes in the modules folder. A failed download never stops the inventory: the status reports `ModuleUnavailable:InstallFailed` or `ModuleUpdateFailed`, and the script tries again after 4 hours.
 - **Supported devices:** Windows 11 25H2 (build 26200) or later, in 64-bit Windows PowerShell 5.1 as SYSTEM. On other devices App Usage skips and reports why (for example `UnsupportedOS`); the inventory runs as before.
-- **Application control:** App Usage can't run in Constrained Language Mode, and neither can the inventory script: in that mode it writes no log and uploads nothing, whether App Usage is on or off, and nothing about App Usage is logged. On devices that enforce App Control for Business (WDAC) script rules, your policy must allow the script, for example because you signed it, so it runs in Full Language mode. See [Application Control](docs/app-usage.md#application-control).
-- **Privacy:** usage reporting is activity monitoring, and some organizations need approval first, for example from a works council. Everyone with access to the BI for Intune app sees all of its data, because template apps don't support row-level security. App Usage sends no user names or SIDs as fields, and its user fields are counts. But `RunPath`, and `ExeInfo` for some executables, can include a profile folder path such as `C:\Users\<profile folder>\...`, which often contains the user's name, so treat them as data that can identify a user in your reports. See [Privacy](docs/app-usage.md#privacy).
+- **Application control:** App Usage can't run in Constrained Language Mode, and neither can the inventory script: in that mode it writes no log and uploads nothing, whether App Usage is on or off, and nothing about App Usage is logged. On devices that enforce App Control for Business (WDAC) script rules, your policy must allow the script, for example because you signed it, so it runs in Full Language mode. See [Application Control](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#application-control).
+- **Privacy:** usage reporting is activity monitoring, and some organizations need approval first, for example from a works council. Everyone with access to the BI for Intune app sees all of its data, because template apps don't support row-level security. App Usage sends no user names or SIDs as fields, and its user fields are counts. But `RunPath`, and `ExeInfo` for some executables, can include a profile folder path such as `C:\Users\<profile folder>\...`, which often contains the user's name, so treat them as data that can identify a user in your reports. See [Privacy](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#privacy).
 - **Store apps:** Store and MSIX app usage follows `$CollectUWPInventory`, which is off by default. It's collected only when Store app inventory is.
 - **Expanded inventory:** with App Usage on, the App Inventory lists the installed apps of every profile on the device, including users who aren't signed in, still one entry per app name with the newest version. If that read fails on a run, the run uses the earlier read.
-- **Mapping rules:** PowerStacks rules are built into the release build. Your own rules go in a separate `customer-mappings.json` that you deliver to devices yourself; your rules always win. Check the file with `Test-AppUsageMappings.ps1` before you deploy it, and use `CustomerMappingsHash_s` to see which devices have it. See [Mapping Rules](docs/app-usage.md#mapping-rules).
-- **Status:** each run reports `AppUsageCollectionStatus_s`: `OK`, or tokens such as `SrumReadFailed:EsentMissing; ProfileUnread:1`. The full list, with what each one means, is in [Collection Status](docs/app-usage.md#collection-status).
+- **Mapping rules:** PowerStacks rules are built into the release build. Your own rules go in a separate `customer-mappings.json` that you deliver to devices yourself; your rules always win. Check the file with `Test-AppUsageMappings.ps1` before you deploy it, and use `CustomerMappingsHash_s` to see which devices have it. See [Mapping Rules](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#mapping-rules).
+- **Status:** each run reports `AppUsageCollectionStatus_s`: `OK`, or tokens such as `SrumReadFailed:EsentMissing; ProfileUnread:1`. The full list, with what each one means, is in [Collection Status](https://powerstacks.com/docs/bi-for-intune/installation/custom-inventory/app-usage/#collection-status).
 - **On the device:** the usage history is in `C:\Windows\AppUsage_<Serial>.json`, unsent rows wait in `C:\Windows\AppUsage_<Serial>_outbox\`, and the work folder is `C:\Windows\PowerStacksAppUsage`. Only SYSTEM and administrators can open them. If the work folder isn't a folder that only SYSTEM and administrators control (owned by SYSTEM or Administrators, with protected permissions that list only SYSTEM and Administrators), including a folder an administrator made by hand, App Usage reports `SrumReadFailed:WorkDirUntrusted` and skips on every run until an administrator deletes `C:\Windows\PowerStacksAppUsage`. The next run creates it again.
 - **Locks:** App Usage and its unsent rows each use a lock, `Global\PowerStacksAppUsage` and `Global\PowerStacksAppUsageOutbox`. Any process on the device can hold one. A run that couldn't get a lock within 60 seconds (or couldn't open it) reports `AppUsageBusy` or `OutboxSkipped`.
 - **No effect on the inventory:** no App Usage problem stops or changes the inventory, its exit code, or the one-line summary, apart from the App Inventory part reporting `OK` only when every row of the run was sent. With App Usage off, the script sends the same data as version 19, minus the empty entries version 19 made from its own log lines: one App Inventory entry with a blank name and the `Win32` type, and several driver inventory entries with every field blank.
