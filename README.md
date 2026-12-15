@@ -177,7 +177,9 @@ App Usage (software metering) records which installed apps people actually use, 
 
 ## License
 
-MIT License
+The scripts are licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+Portions come from [IntuneEnhancedInventory](https://github.com/MSEndpointMgr/IntuneEnhancedInventory) by MSEndpointMgr, which uses the MIT License. See [NOTICE](NOTICE).
 
 This script is provided as-is without warranty. Test thoroughly before deploying in production.
 
